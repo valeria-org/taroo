@@ -334,14 +334,19 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     }();
     (void)initialized;
     const image::BinaryImage &image = program.image();
-    CleanDiffReport report;
+
+    // Acquire program module
+    auto lift_context = std::make_unique<llvm::LLVMContext>();
+    auto mod = analysis::lift_program(*lift_context, program);
+    if (!mod) return std::unexpected(mod.error());
 
     // The clean module, and its functions that qualify.
+    CleanDiffReport report;
     auto clean_context = std::make_unique<llvm::LLVMContext>();
     analysis::CleanOptions clean_options;
     clean_options.trap_foreign_calls = true;
     clean_options.report_stops = true;
-    auto clean = analysis::lift_clean(*clean_context, program, facts, clean_options);
+    auto clean = analysis::lift_clean(*clean_context, program, *mod, facts, clean_options);
     if (!clean) return std::unexpected(clean.error());
     llvm::Module &clean_module = *clean->module;
     std::vector<std::pair<std::uint64_t, std::string>> candidates;

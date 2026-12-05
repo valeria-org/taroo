@@ -22,6 +22,7 @@
 //   - Register values stay guest addresses; the stack and pointer parameters
 //     are host pointers.
 
+#include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/facts.hpp"
 #include "taroo/core/error.hpp"
 #include "taroo/discover/program.hpp"
@@ -64,6 +65,7 @@ struct CleanProgram {
 
 // `facts` must come from analyze() over the same program.
 Result<CleanProgram> lift_clean(llvm::LLVMContext &context, const discover::Program &program,
-                                const ProgramFacts &facts, const CleanOptions &options = {});
+                                ProgramModule &mod, const ProgramFacts &facts,
+                                const CleanOptions &clean_options, const ProgramLiftOptions &lift_options = {});
 
 } // namespace taroo::analysis
