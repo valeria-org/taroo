@@ -17,6 +17,22 @@ endif()
 # toolchain for every supported format x arch.
 find_program(TAROO_CLANG clang HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
 find_program(TAROO_LIPO llvm-lipo HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+# Fixtures link with lld's ELF, COFF and Mach-O drivers. The clang found above
+# need not sit next to lld (e.g. a distro /usr/bin/clang with lld only under
+# LLVM's tool directory), so locate the drivers here and point clang at them
+# with -B rather than relying on its own search.
+cmake_path(GET TAROO_CLANG PARENT_PATH _clang_dir)
+find_program(TAROO_LD_LLD ld.lld HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}" REQUIRED)
+find_program(TAROO_LLD_LINK lld-link HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}" REQUIRED)
+find_program(TAROO_LD64_LLD ld64.lld HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}" REQUIRED)
+set(_lld_dirs)
+foreach(lld IN ITEMS "${TAROO_LD_LLD}" "${TAROO_LLD_LINK}" "${TAROO_LD64_LLD}")
+    cmake_path(GET lld PARENT_PATH dir)
+    list(APPEND _lld_dirs "${dir}")
+endforeach()
+list(REMOVE_DUPLICATES _lld_dirs)
+list(TRANSFORM _lld_dirs PREPEND "-B" OUTPUT_VARIABLE _fixture_link)
+list(PREPEND _fixture_link -fuse-ld=lld)
 set(_fixture_src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample.c")
 set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 file(MAKE_DIRECTORY "${_fixture_dir}")
@@ -24,7 +40,7 @@ set(_fixtures)
 function(taroo_fixture output triple)
     set(out "${_fixture_dir}/${output}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O1 -nostdlib -fuse-ld=lld ${ARGN}
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O1 -nostdlib ${_fixture_link} ${ARGN}
                 -o "${out}" "${_fixture_src}"
         DEPENDS "${_fixture_src}"
         COMMENT "Building fixture ${output}"
@@ -41,7 +57,7 @@ taroo_fixture(sample-a64.dylib arm64-apple-macos11 -shared -Wl,-undefined,dynami
 function(taroo_program_fixture output triple)
     set(out "${_fixture_dir}/${output}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib -fuse-ld=lld ${ARGN}
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
                 -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
         COMMENT "Building fixture ${output}"
@@ -55,7 +71,7 @@ taroo_program_fixture(program-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noent
 # imports.c: IAT tail call (links kernel32.lib from the Windows SDK).
 if(WIN32)
     add_custom_command(OUTPUT "${_fixture_dir}/imports-x64.dll"
-        COMMAND "${TAROO_CLANG}" --target=x86_64-pc-windows-msvc -O2 -nostdlib -fuse-ld=lld -shared
+        COMMAND "${TAROO_CLANG}" --target=x86_64-pc-windows-msvc -O2 -nostdlib ${_fixture_link} -shared
                 -Wl,-noentry -o "${_fixture_dir}/imports-x64.dll"
                 "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c" -lkernel32
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c"
@@ -69,7 +85,7 @@ foreach(fixture IN ITEMS "callbacks-x64.so;x86_64-linux-gnu;-fPIC;-shared"
     list(POP_FRONT fixture output triple)
     set(out "${_fixture_dir}/${output}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib -fuse-ld=lld ${fixture}
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
                 -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
         COMMENT "Building fixture ${output}"
@@ -82,7 +98,7 @@ endforeach()
 function(taroo_eh_fixture output triple source)
     set(out "${_fixture_dir}/${output}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib -fuse-ld=lld ${ARGN}
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
                 -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
         COMMENT "Building fixture ${output}"
@@ -147,7 +163,7 @@ foreach(fixture IN ITEMS "strings-x64.so;x86_64-linux-gnu;-fPIC;-shared"
     list(POP_FRONT fixture output triple)
     set(out "${_fixture_dir}/${output}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib -fuse-ld=lld ${fixture}
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
                 -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
         COMMENT "Building fixture ${output}"
@@ -292,4 +308,9 @@ if(Python3_Interpreter_FOUND)
             --taroo "$<TARGET_FILE:taroo-cli>" --clang "${TAROO_CLANG}"
             --work "${CMAKE_CURRENT_BINARY_DIR}/live-replay")
     endif()
+    # The scripts link with `clang -fuse-ld=lld`; put the lld drivers on PATH.
+    get_property(_python_tests DIRECTORY PROPERTY TESTS)
+    list(FILTER _python_tests INCLUDE REGEX "^devirt\\.")
+    list(TRANSFORM _lld_dirs PREPEND "PATH=path_list_prepend:" OUTPUT_VARIABLE _lld_path)
+    set_tests_properties(${_python_tests} PROPERTIES ENVIRONMENT_MODIFICATION "${_lld_path}")
 endif()
