@@ -82,7 +82,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | **CMake** | Yes | `>= 3.28` | Build configuration (`Ninja` recommended; presets in `CMakePresets.json`). |
 | **C++23 Compiler** | Yes | Clang 21 (`clang-cl` + `lld-link` on Windows) | Must support C++23 (`<expected>`, `<print>`, `<format>`) and 128-bit integers (`__int128`, used in `src/testing/jit_runtime.cpp`; pure `cl.exe` is not supported for tests). |
-| **LLVM** | Yes | **`21.x`** (exact major version `21`) | Core IR, optimization pipelines, `llvm::object` binary parsers, MC, and ORC `LLJIT`. On Windows, must be a static `/MT`, no-RTTI Release build (`_ITERATOR_DEBUG_LEVEL=0`), accompanied by Visual Studio's Windows SDK and **DIA SDK** (`diaguids.lib`). Building tests also requires `clang`, `lld`, `llvm-lipo`, `opt`, and (on Windows) `llvm-lib` in LLVM's tool directory. |
+| **LLVM** | Yes | **`21.x`** (exact major version `21`) | Core IR, optimization pipelines, `llvm::object` binary parsers, MC, and ORC `LLJIT`. On Windows, must be a static `/MT`, no-RTTI Release build (`_ITERATOR_DEBUG_LEVEL=0`), accompanied by Visual Studio's Windows SDK and **DIA SDK** (`diaguids.lib`). Building tests also requires `clang`, `lld` (`ld.lld`, `lld-link`, `ld64.lld`), `llvm-lipo`, `opt`, and (on Windows) `llvm-lib` in LLVM's tool directory; `clang` and `lld` may instead come from `PATH` (on most Linux distributions `lld` is a separate package). |
 | **[Architectura](https://github.com/valeria-org/architectura)** | Yes | C ABI `4.9` (or later `4.x`), pinned commit `de926f9730f9...` (v0.1.0+) | Instruction decoding, typed RTL semantics, and reference interpreter (`archsem-capi`; compiles `.asem` semantics at build time via `build.rs`). Fetched via CMake `FetchContent` and built with Cargo unless `-DARCHSEM_DIR=<path>` is provided. |
 | **Rust + Cargo** | Yes | `>= 1.100` with `bitwright`, else `>= 1.88` | Compiles the `archsem-capi` and `bitwright-ffi` Rust `staticlib` crates (`+crt-static` on Windows). |
 | **[bitwright](https://github.com/valeria-org/bitwright)** | Optional (`ON` by default) | `v0.32.36`, C ABI `2` | Bit-vector simplification, MBA deobfuscation, symbolic expression arena, and translation validation (`bitwright-ffi`). Controlled by `-DTAROO_WITH_BITWRIGHT=ON/OFF` or local `-DBITWRIGHT_DIR=<path>`. Offline proof scripts in `tools/` also invoke the standalone `bitwright` CLI (`bitwright tv`). |
@@ -145,6 +145,7 @@ ctest --test-dir build/release --output-on-failure
 | `TAROO_CARGO_PROFILE` | `"release"` | Cargo `--profile` used when compiling `archsem-capi` and `bitwright-ffi` (`"dev"` outputs to `debug/`). |
 | `TAROO_Z3_INCLUDE_DIR` / `TAROO_Z3_LIBRARY` | *(auto)* | Explicit path to `z3++.h` and `z3`/`libz3` when `TAROO_WITH_Z3=ON`. |
 | `TAROO_DIAGUIDS_LIB` | *(auto)* | Windows override for `DIA SDK/lib/amd64/diaguids.lib` if `vswhere` detection cannot locate Visual Studio. |
+| `TAROO_LD_LLD` / `TAROO_LLD_LINK` / `TAROO_LD64_LLD` | *(auto)* | Explicit paths to lld's ELF, COFF, and Mach-O drivers used to link test fixtures (searched in LLVM's tool directory, next to `clang`, then `PATH`). |
 
 ### Running the Test Suite
 
