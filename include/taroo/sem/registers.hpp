@@ -7,7 +7,7 @@
 // resolve() maps that onto a parent register of taroo's table, which is what
 // the translator reads and writes in the LLVM state struct. check_registers()
 // and RegisterSweep verify that the hand-written tables cover every access
-// archsem produces; `taroo regsweep` and a test use them to detect drift when
+// archsem produces; `taroo regcheck` and a test use them to detect drift when
 // Architectura changes.
 
 #include "taroo/arch/register_file.hpp"

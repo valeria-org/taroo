@@ -72,7 +72,7 @@ struct SymbolicArena {
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::array<bw::Expr, 4>> cpuid_values;
     std::uint64_t environment_reads = 0;
     // Time-stamp reads by (selector, instruction, the path's read sequence
-    // number, ByteStore::timestamp_reads_): each dynamic read is its own
+    // number from ByteStore::timestamp_reads_): each dynamic read is its own
     // input; replays of the same path prefix meet the same one.
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, bw::Expr> timestamp_values;
     using FiniteValues = std::optional<std::vector<llvm::APInt>>;

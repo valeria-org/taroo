@@ -254,8 +254,8 @@ add_executable(taroo-tests
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
     taroo::analysis taroo::devirt taroo::bitwright GTest::gtest_main)
-# tools/ (added before tests/) always defines taroo-cli-hash; the test skips
-# itself when no SHA-256 provider is available.
+# tools/ (added before tests/) always defines taroo-cli-hash. The >= 512 MiB
+# test skips itself without a system SHA-256 provider (BCrypt / OpenSSL).
 target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
 target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
 target_compile_definitions(taroo-tests PRIVATE TAROO_FIXTURE_DIR="${_fixture_dir}")

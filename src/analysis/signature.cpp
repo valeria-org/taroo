@@ -631,7 +631,7 @@ private:
             // A lane built from 32 bits is a float even when the bits do not
             // come straight from one: archsem models x86 NaN propagation, so
             // `addss` writes select(NaN input ? quieted input : sum).
-            if (zext->getSrcTy()->getIntegerBitWidth() <= 32) return 32;
+            if (zext->getSrcTy()->getIntegerBitWidth() == 32) return 32;
             return float_bits(zext->getOperand(0), depth + 1);
         }
         if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(v);

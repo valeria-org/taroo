@@ -285,7 +285,7 @@ taroo-vmcfg <image> <export|0xHEX> <output-prefix> [options...]
 | **Modes** | *(default)* | worklist CFG | Writes `<prefix>.cfg.json`, `<prefix>.cfg.dot`, and `<prefix>.timing.json`. |
 | | `--semantics` | `false` | When CFG is complete, also writes `<prefix>.blocks.meta.json` and `<prefix>.blocks.jsonl`. |
 | | `--memory-semantics` | `false` | Implies `--semantics` and records ordered runtime memory accesses (`ordered_memory_accesses: true`). |
-| | `--trace` | `false` | Exploration-tree trace projection mode (`.trace.jsonl`, `.tree.json`, `.cfg.json`, `.cfg.dot`, `.timing.json`). |
+| | `--trace` | `false` | Exploration-tree trace projection mode (`.trace.jsonl`, `.tree.json`, `.cfg.json`, `.cfg.dot`, `.timing.json`). Refuses (exit 1) the worklist-only options: `--watch-join-address`, `--profile-states`, `--profile-handler-allocations`, `--profile-join-allocations`, `--finite-word-values`, `--partition-image-rvas`, `--failure-diagnostics`, `--split-indexed-forks`, `--max-pointer-contexts`, `--thread-environment`, `--external-calls`, `--fault-exits`, `--max-states`, `--loop-data-word-values`, `--semantics`. |
 | **Domain & Budgets** | `--entry-rsp=<N\|0xHEX>` | `0x7ffe0008` | Concrete initial `rsp` (Windows x64 post-`CALL` alignment). |
 | | `--max-evals=<N>` | `30000` | Maximum handler evaluations. |
 | | `--max-states=<N>` | `16384` | Maximum abstract worklist states. |

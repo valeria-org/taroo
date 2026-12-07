@@ -17,7 +17,7 @@ namespace taroo::devirt {
 struct BlockOutcome {
     EvalStop stop = EvalStop::Budget;
     std::optional<std::uint64_t> next;        // the handler it dispatched to
-    std::optional<BytecodeDispatch> dispatch; // the guest instruction that names
+    std::optional<BytecodeDispatch> dispatch; // the guest instruction it dispatched to
     // The successor block, when the caller resolved `next` against its CFG.
     // recover_block_semantics leaves this unset.
     std::optional<std::size_t> target_block;
