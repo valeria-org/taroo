@@ -54,13 +54,17 @@ std::optional<Access> access_kind(const llvm::CallInst &call, std::uint64_t *siz
     return std::nullopt;
 }
 
+// How far above the stack pointer at a guest call its callee may access
+// guest memory (bytes); nullopt when unknown.
+using CalleeReach = std::function<std::optional<std::int64_t>(const llvm::CallInst &)>;
+
 class Promoter {
 public:
     Promoter(llvm::Function &fn, std::uint64_t entry, std::uint64_t sp_field,
              std::vector<std::uint64_t> frame_fields, std::int64_t callee_adjust,
-             std::int64_t outgoing_area, std::function<bool(const llvm::CallInst &)> stack_args)
+             std::int64_t outgoing_area, CalleeReach callee_reach)
         : fn_(fn), sp_(fn, entry, sp_field, callee_adjust, std::move(frame_fields)),
-          outgoing_area_(outgoing_area), stack_args_(std::move(stack_args)) {}
+          outgoing_area_(outgoing_area), callee_reach_(std::move(callee_reach)) {}
 
     void trace(std::string_view why) const {
         if (std::getenv("TAROO_DEBUG_PROMOTE"))
@@ -71,18 +75,21 @@ public:
     std::size_t run() {
         if (!collect()) return trace("escape"), 0;
 
-        // Promotable window: below the entry SP, and with calls above the
-        // lowest call-site SP plus the outgoing area (home space and stack
-        // arguments the callees read and write through guest memory).
+        // Promotable window: below the entry SP, and with calls above every
+        // callee's area: the highest of call-site SP plus what the callee
+        // reaches above it (the return-address slot, home space and stack
+        // arguments, which it reads and writes through guest memory). Each
+        // call's area must stay in guest memory, not only the deepest one's.
+        const std::int64_t boundary = 0;
         std::optional<std::int64_t> floor;
         for (const auto &[call, sp] : sp_.at_calls()) {
             if (!sp.is_const()) return trace("unknown SP at a call"), 0;
-            // Above the call's SP: the return-address slot (x86-64) and home
-            // space, plus stack arguments when the callee reads them.
-            std::int64_t limit = sp.value + outgoing_area_ + (stack_args_(*call) ? 128 : 0);
-            floor = floor ? std::min(*floor, limit) : limit;
+            std::optional<std::int64_t> reach = callee_reach_(*call);
+            if (!reach) return trace("a callee reaches the stack at an unknown offset"), 0;
+            std::int64_t limit = wrapping_add(sp.value, std::max(outgoing_area_, *reach));
+            floor = floor ? std::max(*floor, limit) : limit;
         }
-        const std::int64_t boundary = 0;
+        if (floor && *floor >= boundary) return trace("callees reach the entry SP"), 0;
         std::vector<StackAccess> promoted;
         std::int64_t low = boundary;
         for (const StackAccess &a : accesses_) {
@@ -209,9 +216,103 @@ private:
     llvm::Function &fn_;
     StackPointerAnalysis sp_;
     std::int64_t outgoing_area_;
-    std::function<bool(const llvm::CallInst &)> stack_args_;
+    CalleeReach callee_reach_;
     std::vector<StackAccess> accesses_;
 };
+
+// Bytes an unknown callee (an import, an indirect call) is assumed to access
+// above the return-address slot and home space: its first 16 stack
+// arguments. A heuristic: nothing bounds what such a callee reads.
+constexpr std::int64_t kUnknownCalleeStackArgBytes = 16 * 8;
+
+// Rounds of the reach fixpoint before functions still growing (recursion at
+// an SP above its entry) are given up on as unknown.
+constexpr int kReachRounds = 64;
+
+// What a lifted function itself accesses above its entry stack pointer, and
+// the guest calls through which it may reach further.
+struct ReachSummary {
+    // Highest byte (exclusive) above the entry SP it accesses through guest
+    // memory, 0 for none; nullopt when it accesses the stack at an unknown
+    // offset.
+    std::optional<std::int64_t> own = 0;
+    // Each guest call's target and the SP at it (the callee's entry SP);
+    // nullopt when unknown.
+    std::vector<std::pair<const llvm::Function *, std::optional<std::int64_t>>> calls;
+};
+
+// Limitation: a stack address the function passes elsewhere (`lea rcx,
+// [rsp+0x28]` handed to a callee) is not followed.
+ReachSummary summarize_reach(const llvm::Function &fn, const StackPointerAnalysis &sp) {
+    ReachSummary out;
+    for (const llvm::BasicBlock &block : fn)
+        for (const llvm::Instruction &inst : block) {
+            const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            if (call == nullptr || call->getCalledFunction() == nullptr || call->arg_size() < 2) continue;
+            std::uint64_t size = 0;
+            std::optional<Access> kind = access_kind(*call, &size);
+            llvm::StringRef name = call->getCalledFunction()->getName();
+            const bool byte_copy =
+                name == llvm::StringRef(lift::runtime::kReadBytes.data(), lift::runtime::kReadBytes.size()) ||
+                name == llvm::StringRef(lift::runtime::kWriteBytes.data(), lift::runtime::kWriteBytes.size());
+            if (!kind && !byte_copy) continue;
+            SpValue at = sp.offset(call->getArgOperand(1));
+            // A stack access at an unknown offset, or of unknown length.
+            if (at.kind == SpValue::Bottom || (at.is_const() && !kind)) return {std::nullopt, {}};
+            if (at.is_const() && out.own)
+                out.own = std::max(*out.own, wrapping_add(at.value, static_cast<std::int64_t>(size)));
+        }
+    for (const auto &[call, at] : sp.at_calls())
+        out.calls.emplace_back(call->getCalledFunction(), at.is_const() ? std::optional(at.value) : std::nullopt);
+    return out;
+}
+
+// Each lifted function's reach above its entry SP: what it accesses there
+// itself, or through a callee called at a known SP (a thunk, a tail call
+// forwarding stack arguments): that callee's reach (at least the outgoing
+// area) plus the SP at the call. A least fixpoint over the call graph;
+// nullopt for unknown.
+//
+// A callee without a summary (an import, an indirect call) reads the stack
+// arguments its caller wrote for it, which are the caller's own accesses,
+// except in a tail call (made at the caller's entry SP, `jmp [__imp_X]`):
+// there it reads those of the caller's caller, assumed as for a direct call.
+std::map<const llvm::Function *, std::optional<std::int64_t>>
+stack_reach(const std::map<const llvm::Function *, ReachSummary> &summaries, std::int64_t outgoing_area) {
+    std::map<const llvm::Function *, std::optional<std::int64_t>> reach;
+    for (const auto &[fn, summary] : summaries) reach[fn] = summary.own;
+    auto target_reach = [&](const llvm::Function *target, std::int64_t at) -> std::optional<std::int64_t> {
+        auto it = reach.find(target);
+        if (it == reach.end()) return outgoing_area + (at >= 0 ? kUnknownCalleeStackArgBytes : 0);
+        if (!it->second) return std::nullopt;
+        return std::max(outgoing_area, *it->second);
+    };
+    for (int round = 0;; ++round) {
+        std::vector<const llvm::Function *> changed;
+        for (const auto &[fn, summary] : summaries) {
+            std::optional<std::int64_t> &mine = reach[fn];
+            if (!mine) continue;
+            std::optional<std::int64_t> next = mine;
+            for (const auto &[target, at] : summary.calls) {
+                std::optional<std::int64_t> inner = at ? target_reach(target, *at) : std::nullopt;
+                if (!inner) {
+                    next = std::nullopt;
+                    break;
+                }
+                next = std::max(*next, wrapping_add(*at, *inner));
+            }
+            if (next != mine) {
+                mine = next;
+                changed.push_back(fn);
+            }
+        }
+        if (changed.empty()) return reach;
+        // Still growing: unknown from now on (each such round settles at
+        // least one function for good, so this ends).
+        if (round >= kReachRounds)
+            for (const llvm::Function *fn : changed) reach[fn] = std::nullopt;
+    }
+}
 
 } // namespace
 
@@ -227,28 +328,22 @@ StackPromotionStats promote_stack(llvm::Module &module, const discover::Program 
     // Frame pointers, tracked as callee-saved holders of stack addresses.
     std::vector<std::uint64_t> frame_fields{
         layout.offset_of(*file.find(image.arch() == Arch::X86_64 ? "rbp" : "x29"))};
-    // Stack arguments start above the return address (x86-64) and home space.
-    const std::int64_t incoming_start = adjust + (cc == CallingConv::Win64 ? 32 : 0);
-    std::map<const llvm::Function *, bool> reads_incoming;
-    auto callee_reads_stack_args = [&](const llvm::CallInst &call) {
-        const llvm::Function *callee = call.getCalledFunction();
-        if (callee == nullptr || callee->isDeclaration()) return true; // unknown: assume it does
-        auto [it, inserted] = reads_incoming.try_emplace(callee, false);
-        if (!inserted) return it->second;
-        std::uint64_t callee_entry = 0;
-        if (!callee->getName().starts_with("sub_") ||
-            callee->getName().drop_front(4).getAsInteger(16, callee_entry))
-            return it->second = true;
-        StackPointerAnalysis callee_sp(*callee, callee_entry, layout.offset_of(file.stack_pointer()),
-                                       adjust, frame_fields);
-        for (const llvm::BasicBlock &block : *callee)
-            for (const llvm::Instruction &inst : block)
-                if (const auto *access = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-                    std::uint64_t size = 0;
-                    if (!access_kind(*access, &size)) continue;
-                    SpValue at = callee_sp.offset(access->getArgOperand(1));
-                    if (at.is_const() && at.value >= incoming_start) return it->second = true;
-                }
+    // What each lifted function reaches above its entry SP, from before any
+    // frame is rewritten. A callee not lifted here (an import, an indirect
+    // call) is assumed to read its first stack arguments.
+    std::map<const llvm::Function *, ReachSummary> summaries;
+    for (const llvm::Function &fn : module) {
+        std::uint64_t fn_entry = 0;
+        if (fn.isDeclaration() || !fn.getName().starts_with("sub_") ||
+            fn.getName().drop_front(4).getAsInteger(16, fn_entry))
+            continue;
+        StackPointerAnalysis fn_sp(fn, fn_entry, layout.offset_of(file.stack_pointer()), adjust, frame_fields);
+        summaries.emplace(&fn, summarize_reach(fn, fn_sp));
+    }
+    const std::map<const llvm::Function *, std::optional<std::int64_t>> reach = stack_reach(summaries, outgoing);
+    auto callee_reach = [&](const llvm::CallInst &call) -> std::optional<std::int64_t> {
+        auto it = reach.find(call.getCalledFunction());
+        if (it == reach.end()) return outgoing + kUnknownCalleeStackArgBytes;
         return it->second;
     };
 
@@ -258,7 +353,7 @@ StackPromotionStats promote_stack(llvm::Module &module, const discover::Program 
         if (fn == nullptr || fn->isDeclaration()) continue;
         ++stats.functions;
         std::size_t rewritten = Promoter(*fn, entry, layout.offset_of(file.stack_pointer()),
-                                         frame_fields, adjust, outgoing, callee_reads_stack_args)
+                                         frame_fields, adjust, outgoing, callee_reach)
                                     .run();
         if (rewritten != 0) {
             ++stats.promoted;

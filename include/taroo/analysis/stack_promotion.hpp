@@ -2,18 +2,25 @@
 
 // Stack promotion: rewrites a lifted function's accesses to its own stack
 // frame (guest memory below the entry stack pointer) into accesses to a
-// local alloca, which SROA / mem2reg then turn into SSA values. Pushes and
-// pops of saved registers and spills disappear; locals become values.
+// local alloca named `frame`, which SROA / mem2reg then turn into SSA values.
+// Pushes and pops of saved registers and spills disappear; locals become
+// values. It runs on the optimized program module, after lifting, and uses
+// StackPointerAnalysis (stack_pointer.hpp) to resolve addresses.
 //
 // Sound only when the frame does not escape. A function is promoted when
-// every value derived from the stack pointer is used as a load/store address
-// at a constant offset from the entry stack pointer, or written back to the
-// SP. Nothing may be stored to memory, passed in another register, compared,
-// or indexed. Kept in guest memory:
+// every value derived from the stack pointer is used as a guest memory
+// access address at a constant offset from the entry stack pointer, as more
+// stack arithmetic, or written back to the SP or a frame-pointer register.
+// Nothing may be stored to memory, passed to a call, compared, or indexed.
+// Kept in guest memory:
 //   - everything at or above the entry SP (return address, incoming
 //     arguments, home space);
-//   - the outgoing-argument area above the lowest call-site SP (callees
-//     read and write it through guest memory).
+//   - at each guest call, the area its callee reaches above the SP at the
+//     call: the return-address slot and home space, and the stack arguments
+//     it (or a callee it forwards them to) reads. Only accesses above the
+//     highest such area are promoted. A callee not lifted in the module (an
+//     import, an indirect call) is assumed to read its first 16 stack
+//     arguments.
 
 #include "taroo/analysis/signature.hpp"
 #include "taroo/discover/program.hpp"
@@ -32,6 +39,9 @@ struct StackPromotionStats {
     std::size_t accesses = 0;  // guest memory accesses rewritten
 };
 
+// Promotes the frames of every function of `program` lifted into `module`
+// (named sub_<entry>), with `cc` deciding the home space (Win64) above each
+// call's return address.
 StackPromotionStats promote_stack(llvm::Module &module, const discover::Program &program,
                                   CallingConv cc);
 
