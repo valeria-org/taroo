@@ -211,6 +211,34 @@ TEST(NativeCallRegion, VectorStackRoundTripEliminatesBufferTraffic) {
         }
 }
 
+TEST(NativeCallRegion, StackForwardsPastAReadOfUnknownMemory) {
+    // PUSH 0x1234; MOV RCX,[RDX]; POP RAX; JMP RAX. The read through RDX
+    // (unknown) cannot touch the stack window as far as forwarding goes, so
+    // the pushed value still reaches the dispatch.
+    auto image = image::load_raw({0x68,0x34,0x12,0,0, 0x48,0x8b,0x0a, 0x58, 0xff,0xe0}, Arch::X86_64, 0x1000);
+    auto lifter = sem::Lifter::create(image.arch());
+    ASSERT_TRUE(lifter);
+    auto region = devirt::recover_region(*lifter, image, 0x1000);
+    ASSERT_TRUE(region);
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "unknown_read", image.arch());
+    lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
+    devirt::RegionLiftOptions options;
+    options.concrete = devirt::concrete_registers(layout, {{"rsp", 0x9008}});
+    auto fn = devirt::lift_region(*module, layout, *lifter, image, *region, "unknown_read", options);
+    ASSERT_TRUE(fn);
+    ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    std::string ir;
+    llvm::raw_string_ostream(ir) << **fn;
+    std::vector<const llvm::ReturnInst *> returns;
+    for (const auto &block : **fn)
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) returns.push_back(ret);
+    ASSERT_EQ(returns.size(), 1u) << ir;
+    auto *target = llvm::dyn_cast<llvm::ConstantInt>(returns.front()->getReturnValue());
+    ASSERT_NE(target, nullptr) << ir;
+    EXPECT_EQ(target->getZExtValue(), 0x1234u) << ir;
+}
+
 TEST(NativeCallRegion, OpaqueOperationPreservesUnpassedRegisterState) {
     llvm::LLVMContext context;
     auto module = lift::create_module(context, "opaque", Arch::X86_64);

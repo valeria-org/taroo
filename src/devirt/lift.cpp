@@ -120,25 +120,35 @@ struct WindowAccess {
     std::uint64_t size = 0;   // bytes
 };
 
-// `call` as an access wholly inside [low, high) at a constant address, or
-// nothing. A byte-buffer call whose buffer lies in the window or its entry
-// snapshot (the entry seed, however the optimizer reshaped it) is never
-// rewritten: on the window itself it would become a self-copy.
-std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t low, std::uint64_t high,
-                                          const llvm::Value *window, const llvm::Value *snapshot) {
+// A runtime read or write call (scalar or byte-buffer) and what is known of
+// its extent. A byte-buffer call whose buffer lies in the window or its entry
+// snapshot (the entry seed, however the optimizer reshaped it) is not one:
+// rewritten onto the window it would become a self-copy.
+struct RuntimeAccess {
+    llvm::CallInst *call = nullptr;
+    WindowAccess::Kind kind = WindowAccess::Kind::Read;
+    std::optional<std::uint64_t> address; // when constant
+    std::optional<std::uint64_t> size;    // bytes, when constant
+    bool writes() const {
+        return kind == WindowAccess::Kind::Write || kind == WindowAccess::Kind::WriteBytes;
+    }
+};
+
+std::optional<RuntimeAccess> runtime_access(llvm::CallInst &call, const llvm::Value *window,
+                                            const llvm::Value *snapshot) {
     const llvm::Function *callee = call.getCalledFunction();
     if (callee == nullptr) return std::nullopt;
     const llvm::StringRef name = callee->getName();
-    WindowAccess access{&call};
+    RuntimeAccess access{&call};
     if (name == runtime_name(lift::runtime::kReadBytes) || name == runtime_name(lift::runtime::kWriteBytes)) {
         access.kind = name == runtime_name(lift::runtime::kWriteBytes) ? WindowAccess::Kind::WriteBytes
                                                                        : WindowAccess::Kind::ReadBytes;
         if (call.arg_size() != 4 || !call.getArgOperand(2)->getType()->isPointerTy()) return std::nullopt;
         const llvm::Value *buffer = llvm::getUnderlyingObject(call.getArgOperand(2));
         if (buffer != nullptr && (buffer == window || buffer == snapshot)) return std::nullopt;
-        const auto *length = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
-        if (length == nullptr || length->getValue().getActiveBits() > 64) return std::nullopt;
-        access.size = length->getZExtValue();
+        if (const auto *length = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
+            length != nullptr && length->getValue().getActiveBits() <= 64)
+            access.size = length->getZExtValue();
     } else {
         llvm::StringRef width = name;
         if (width.consume_front(kWritePrefix)) access.kind = WindowAccess::Kind::Write;
@@ -146,33 +156,54 @@ std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t lo
         else return std::nullopt;
         unsigned bits = 0;
         if (width.getAsInteger(10, bits) || bits == 0 || bits % 8 != 0) return std::nullopt;
-        const bool writing = access.kind == WindowAccess::Kind::Write;
-        if (call.arg_size() < (writing ? 3u : 2u)) return std::nullopt;
-        if (!writing && !call.getType()->isIntegerTy()) return std::nullopt;
+        if (call.arg_size() < (access.writes() ? 3u : 2u)) return std::nullopt;
         access.size = bits / 8;
     }
-    const auto *address = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(1));
-    if (address == nullptr) return std::nullopt;
-    const std::uint64_t at = address->getZExtValue();
-    if (!access.size || at < low || at >= high || high - at < access.size) return std::nullopt;
-    access.offset = at - low;
+    if (const auto *address = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(1)))
+        access.address = address->getZExtValue();
     return access;
 }
 
-// Whether `fn` still has a runtime read or write call (scalar or byte-buffer)
-// whose address is not a constant. Such a call may touch the window once its
-// address folds, but until then LLVM sees it only as inaccessible memory.
-bool has_unresolved_runtime_access(const llvm::Function &fn) {
-    for (const llvm::BasicBlock &block : fn)
-        for (const llvm::Instruction &inst : block) {
-            const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-            const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
-            if (callee == nullptr) continue;
-            const llvm::StringRef name = callee->getName();
-            if (name != runtime_name(lift::runtime::kReadBytes) && name != runtime_name(lift::runtime::kWriteBytes) &&
-                !name.starts_with(kReadPrefix) && !name.starts_with(kWritePrefix))
-                continue;
-            if (call->arg_size() < 2 || !llvm::isa<llvm::ConstantInt>(call->getArgOperand(1))) return true;
+// `call` as an access wholly inside [low, high) at a constant address, which
+// can become a load, store or memmove on the window, or nothing.
+std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t low, std::uint64_t high,
+                                          const llvm::Value *window, const llvm::Value *snapshot) {
+    auto access = runtime_access(call, window, snapshot);
+    if (!access || !access->address || !access->size || *access->size == 0) return std::nullopt;
+    // The rewrite replaces a read with an integer load.
+    if (access->kind == WindowAccess::Kind::Read && !call.getType()->isIntegerTy()) return std::nullopt;
+    const std::uint64_t at = *access->address, size = *access->size;
+    if (at < low || at >= high || high - at < size) return std::nullopt;
+    return WindowAccess{&call, access->kind, at - low, size};
+}
+
+// Whether some runtime access in `fn` keeps the window from being a faithful
+// mirror of the guest stack, so that no access may move onto it yet:
+//  - a write whose address is not a constant. It may fold onto a window slot
+//    later, but until then LLVM sees it as touching inaccessible memory
+//    only, so -O2 would forward a window store past it to a later window
+//    load and keep the stale value. (A read at an unknown address does no
+//    harm: should its address fold into the window, a later round rewrites
+//    it, where it stands, onto the window.)
+//  - a write of unknown length, which may reach into the window;
+//  - an access at a constant address that straddles an edge of the window,
+//    or a read the rewrite cannot replace: either would bypass the mirror.
+// Waiting is all it takes: the rounds stop once nothing changes, and the
+// window then stays unused.
+bool blocks_window(llvm::Function &fn, std::uint64_t low, std::uint64_t high, const llvm::Value *window,
+                   const llvm::Value *snapshot) {
+    for (llvm::BasicBlock &block : fn)
+        for (llvm::Instruction &inst : block) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            auto access = call ? runtime_access(*call, window, snapshot) : std::nullopt;
+            if (!access) continue;
+            if (access->writes() && (!access->address || !access->size)) return true;
+            if (!access->address || !access->size || *access->size == 0) continue;
+            const std::uint64_t at = *access->address, size = *access->size;
+            const bool starts_inside = at >= low && at < high;
+            const bool reaches_in = at < low && low - at < size;
+            if (reaches_in || (starts_inside && high - at < size)) return true;
+            if (starts_inside && !window_access(*call, low, high, window, snapshot)) return true;
         }
     return false;
 }
@@ -222,22 +253,23 @@ constexpr llvm::StringLiteral kStackKeepAlive = "taroo.devirt.stack_window_keepa
 //    rewritten in one round is still there for a load whose address only
 //    becomes constant in a later round.
 //  - It is held by identity, never looked up again by name.
-//  - No access moves onto it while any runtime read or write in the function
-//    still has a non-constant address. Such a write might later fold onto a
-//    window slot, but until then it touches only inaccessible memory as far
-//    as LLVM knows, so -O2 would forward a window read past it to the entry
-//    snapshot and keep the stale value. Accesses are rewritten only once
-//    every address has folded.
+//  - No access moves onto it while blocks_window() finds a runtime write
+//    whose address has not folded yet, or an access straddling an edge of
+//    the window (see there).
+// It is a private mirror: stores to it are not written back to runtime
+// memory, and runtime calls other than reads and writes (indirect calls,
+// opaque intrinsics) neither see nor change it. A region lifted with the
+// window is meant to be read, with the stack as the region's scratch space.
 // finish() removes the keep-alive calls and optimizes once more, so SROA can
-// promote the window. If no read of an unwritten slot survives, the snapshot
-// and its runtime read are dropped too.
+// promote the window. If no read of an unwritten slot survives, the seed
+// read is dropped too, with the snapshot or the window it was folded into.
 class StackWindow {
 public:
     StackWindow(llvm::Function &fn, std::uint64_t low, std::uint64_t high) : fn_(fn), low_(low), high_(high) {}
 
     // One rewriting round; returns how many accesses moved onto the window.
     std::size_t lower() {
-        if (has_unresolved_runtime_access(fn_)) return 0;
+        if (blocks_window(fn_, low_, high_, window_, snapshot_)) return 0;
         std::vector<WindowAccess> accesses;
         for (llvm::BasicBlock &block : fn_)
             for (llvm::Instruction &inst : block)
@@ -303,21 +335,30 @@ private:
         snapshot_ = snapshot;
     }
 
-    // The snapshot is needed only while something still reads a window slot
-    // the region did not write first.
+    // The seed is needed only while something still reads a window slot the
+    // region did not write first. -O2 may have folded the snapshot into the
+    // window (memcpy forwarding makes the seed read straight into
+    // `vm.stack`), so check whichever of the two allocas survives: one whose
+    // only users are seed reads into it is never read, and goes with them.
     void drop_unread_snapshot() {
-        auto *snapshot = llvm::dyn_cast_or_null<llvm::AllocaInst>(static_cast<llvm::Value *>(snapshot_));
-        if (snapshot == nullptr) return;
-        llvm::CallInst *seed = nullptr;
-        for (llvm::User *user : snapshot->users()) {
-            auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+        for (llvm::Value *held : {static_cast<llvm::Value *>(snapshot_), static_cast<llvm::Value *>(window_)})
+            if (auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(held)) drop_if_only_seeded(*alloca);
+    }
+
+    static void drop_if_only_seeded(llvm::AllocaInst &alloca) {
+        std::vector<llvm::CallInst *> seeds;
+        for (llvm::Use &use : alloca.uses()) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
             const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
-            if (seed != nullptr || callee == nullptr || callee->getName() != runtime_name(lift::runtime::kReadBytes))
+            // The seed is read_bytes(mem, low, alloca, size): the alloca only
+            // as its destination, argument 2.
+            if (callee == nullptr || callee->getName() != runtime_name(lift::runtime::kReadBytes) ||
+                use.getOperandNo() != 2)
                 return;
-            seed = call;
+            seeds.push_back(call);
         }
-        if (seed != nullptr) seed->eraseFromParent();
-        snapshot->eraseFromParent();
+        for (llvm::CallInst *seed : seeds) seed->eraseFromParent();
+        alloca.eraseFromParent();
     }
 
     llvm::Function &fn_;
