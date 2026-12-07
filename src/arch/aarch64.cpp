@@ -1,12 +1,18 @@
-// AArch64 register file. cids mirror architectura/src/arm64/regmap.rs; banks and
-// widths mirror architectura/src/arm64/manifest.rs.
+// AArch64 register table: every parent register taroo keeps in its lifted
+// state, with the archsem identity a lifted access names it by and the rules
+// for its sub-registers (Wn of Xn, B/H/S/D/Q of Zn, ...).
+//
+// cids mirror architectura/src/arm64/regmap.rs; banks and widths mirror
+// architectura/src/arm64/manifest.rs, at the Architectura commit pinned by
+// TAROO_ARCHSEM_TAG. The arch_test.cpp test AgreesWithArchsemEnumeration
+// compares this table with the enumeration archsem itself exports.
 
 #include "taroo/arch/register_file.hpp"
 
+#include "tables.hpp"
+
 #include <array>
 #include <format>
-#include <initializer_list>
-#include <tuple>
 
 namespace taroo::arch {
 
@@ -18,6 +24,33 @@ constexpr std::uint32_t kFlagBase = 0x80; // N, Z, C, V
 constexpr std::uint32_t kVecBase = 0x100;
 constexpr std::uint32_t kFpcr = 0x200;
 constexpr std::uint32_t kFpsr = 0x201;
+constexpr std::uint32_t kFpmr = 0x202;
+constexpr std::uint32_t kPredBase = 0x300; // SVE P0..P15
+constexpr std::uint32_t kFfr = 0x310;
+constexpr std::uint32_t kZaRowBase = 0x400; // SME ZA, one register per row
+constexpr std::uint32_t kZt0 = 0x500;
+constexpr std::uint32_t kAmxXBase = 0x600; // Apple AMX X, Y, Z register banks
+constexpr std::uint32_t kAmxYBase = 0x608;
+constexpr std::uint32_t kAmxZBase = 0x620;
+
+// Single System-role state registers (SME streaming state, PAC, Apple AMX,
+// TINDEX, MTE random tag generation).
+struct StateRegister {
+    const char *name;
+    std::uint32_t cid;
+    std::uint16_t bits;
+};
+constexpr std::array<StateRegister, 9> kStateRegisters{{
+    {"streaming", 0x501, 1},
+    {"za_enabled", 0x502, 1},
+    {"pacm", 0x503, 1},
+    {"amx_enabled", 0x660, 1},
+    {"tindex", 0x670, 7},
+    {"saved_tindex", 0x671, 7},
+    {"tenter_return", 0x672, 64},
+    {"rgsr_seed", 0x680, 16},
+    {"rgsr_tag", 0x681, 4},
+}};
 } // namespace
 
 RegisterFile make_aarch64_register_file() {
@@ -51,19 +84,16 @@ RegisterFile make_aarch64_register_file() {
         for (unsigned i = 0; i < count; ++i)
             file.add(std::format("{}{}", name, i), role, first + i, width, cls, AliasRule::Exact);
     };
-    bank("p", Physical, 0x300, 16, 256, RegClass::Mask);
-    bank("za_row", System, 0x400, 256, 2048, RegClass::Tile);
-    bank("amx_x", System, 0x600, 8, 512, RegClass::Tile);
-    bank("amx_y", System, 0x608, 8, 512, RegClass::Tile);
-    bank("amx_z", System, 0x620, 64, 512, RegClass::Tile);
-    file.add("ffr", System, 0x310, 256, RegClass::Mask, AliasRule::Exact);
-    file.add("zt0", System, 0x500, 512, RegClass::Tile, AliasRule::Exact);
-    file.add("fpmr", System, 0x202, 64, RegClass::FpControl, AliasRule::Exact);
-    for (auto [name, cid, width] : std::initializer_list<std::tuple<const char *, unsigned, std::uint16_t>>{
-             {"streaming", 0x501, 1}, {"za_enabled", 0x502, 1}, {"pacm", 0x503, 1},
-             {"amx_enabled", 0x660, 1}, {"tindex", 0x670, 7}, {"saved_tindex", 0x671, 7},
-             {"tenter_return", 0x672, 64}, {"rgsr_seed", 0x680, 16}, {"rgsr_tag", 0x681, 4}})
-        file.add(name, System, cid, width, RegClass::Control, AliasRule::Exact);
+    bank("p", Physical, kPredBase, 16, 256, RegClass::Mask);
+    bank("za_row", System, kZaRowBase, 256, 2048, RegClass::Tile);
+    bank("amx_x", System, kAmxXBase, 8, 512, RegClass::Tile);
+    bank("amx_y", System, kAmxYBase, 8, 512, RegClass::Tile);
+    bank("amx_z", System, kAmxZBase, 64, 512, RegClass::Tile);
+    file.add("ffr", System, kFfr, 256, RegClass::Mask, AliasRule::Exact);
+    file.add("zt0", System, kZt0, 512, RegClass::Tile, AliasRule::Exact);
+    file.add("fpmr", System, kFpmr, 64, RegClass::FpControl, AliasRule::Exact);
+    for (const StateRegister &reg : kStateRegisters)
+        file.add(reg.name, System, reg.cid, reg.bits, RegClass::Control, AliasRule::Exact);
 
     file.set_zero_register(RegKey{kBank, Physical, kXzr});
     file.finalize();

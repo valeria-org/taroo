@@ -1,7 +1,15 @@
-// x86-64 register file. cids mirror architectura/src/x86/regmap.rs; banks and
-// widths mirror architectura/src/x86/manifest.rs (BANKS).
+// x86-64 register table: every parent register taroo keeps in its lifted
+// state, with the archsem identity a lifted access names it by and the rules
+// for its sub-registers (EAX/AX/AL/AH of RAX, XMM/YMM of ZMM, ...).
+//
+// cids mirror architectura/src/x86/regmap.rs; banks and widths mirror
+// architectura/src/x86/manifest.rs (BANKS), at the Architectura commit pinned
+// by TAROO_ARCHSEM_TAG. The arch_test.cpp test AgreesWithArchsemEnumeration
+// compares this table with the enumeration archsem itself exports.
 
 #include "taroo/arch/register_file.hpp"
+
+#include "tables.hpp"
 
 #include <array>
 #include <format>
@@ -47,6 +55,12 @@ constexpr std::uint32_t kA20m = 0x282;     // A20M, EFER_LMA
 constexpr std::uint32_t kAceControl = 0x290; // then ACE_KEY_BASE..+16
 constexpr std::uint32_t kCyrixSmhr = 0x2a1;
 constexpr std::uint32_t kUif = 0x2c0;
+
+// ES, CS, SS, DS, FS, GS: the order of the segment-register cids.
+constexpr std::array<const char *, 6> kSegments{"es", "cs", "ss", "ds", "fs", "gs"};
+// Only ES/CS/SS/DS have a hidden-cache base register; the FS/GS bases are
+// fs_base/gs_base.
+constexpr std::size_t kSegmentsWithCacheBase = 4;
 } // namespace
 
 RegisterFile make_x86_64_register_file() {
@@ -97,7 +111,8 @@ RegisterFile make_x86_64_register_file() {
     // native MMX integer paths go to the physical x87 state (st<i> above).
     // The MMX/SSE bridge moves (MOVQ2DQ, MOVDQ2Q) still read and write
     // archsem's separate MMX registers, which it keeps enumerating, so these
-    // stay: dropping them would leave those operands unmapped.
+    // stay: dropping them would leave those operands unmapped. They are
+    // classed X87 because they belong to the x87/MMX register state.
     for (std::uint32_t i = 0; i < 8; ++i)
         file.add(std::format("mm{}", i), Physical, kMmxBase + i, 64, RegClass::X87,
                  AliasRule::Exact);
@@ -114,9 +129,8 @@ RegisterFile make_x86_64_register_file() {
     for (std::uint32_t i = 0; i < 16; ++i)
         file.add(std::format("dr{}", i), System, kDrBase + i, 64, RegClass::Debug,
                  AliasRule::GprNested);
-    static constexpr std::array<const char *, 6> segments{"es", "cs", "ss", "ds", "fs", "gs"};
-    for (std::uint32_t i = 0; i < segments.size(); ++i)
-        file.add(segments[i], System, kSegBase + i, 16, RegClass::Segment, AliasRule::Exact);
+    for (std::uint32_t i = 0; i < kSegments.size(); ++i)
+        file.add(kSegments[i], System, kSegBase + i, 16, RegClass::Segment, AliasRule::Exact);
     static constexpr std::array<const char *, 3> bases{"fs_base", "gs_base", "kernel_gs_base"};
     for (std::uint32_t i = 0; i < bases.size(); ++i)
         file.add(bases[i], System, kFsBase + i, 64, RegClass::SegmentBase, AliasRule::Exact);
@@ -139,14 +153,13 @@ RegisterFile make_x86_64_register_file() {
     file.add("nmi_blocked", System, kNmiBlocked, 1, RegClass::Other, AliasRule::Exact);
 
     // Hidden segment descriptor caches (architectural segmentation only).
-    static constexpr std::array<const char *, 6> caches{"es", "cs", "ss", "ds", "fs", "gs"};
-    for (std::uint32_t i = 0; i < 4; ++i)
-        file.add(std::format("{}_cache_base", caches[i]), System, kSegCacheBase + i, 32,
+    for (std::uint32_t i = 0; i < kSegmentsWithCacheBase; ++i)
+        file.add(std::format("{}_cache_base", kSegments[i]), System, kSegCacheBase + i, 32,
                  RegClass::SegmentBase, AliasRule::Exact);
-    for (std::uint32_t i = 0; i < caches.size(); ++i) {
-        file.add(std::format("{}_cache_limit", caches[i]), System, kSegLimitBase + i, 32,
+    for (std::uint32_t i = 0; i < kSegments.size(); ++i) {
+        file.add(std::format("{}_cache_limit", kSegments[i]), System, kSegLimitBase + i, 32,
                  RegClass::Segment, AliasRule::Exact);
-        file.add(std::format("{}_cache_attr", caches[i]), System, kSegAttrBase + i, 32,
+        file.add(std::format("{}_cache_attr", kSegments[i]), System, kSegAttrBase + i, 32,
                  RegClass::Segment, AliasRule::Exact);
     }
     // archsem accesses these at two widths with no declared aliasing. As for
