@@ -69,9 +69,12 @@ std::vector<StringInfo> find_strings(const image::BinaryImage &image, std::size_
                 std::string text;
                 for (std::size_t k = i; k < j; k += 2) text += static_cast<char>(data[k]);
                 out.push_back({segment.address + i, std::move(text), true});
-                i = j + 2;
+                i = j + 2; // past the terminator
             } else {
-                i = j + 2;
+                // No string here: retry from the next byte, so strings at
+                // either parity are found. (No start inside a run of wide
+                // characters can match: their high bytes are 0, not printable.)
+                i = j + 1;
             }
         }
     }
@@ -108,8 +111,8 @@ class FunctionScan {
 public:
     FunctionScan(const llvm::Function &fn, std::uint64_t entry, std::uint64_t sp_field,
                  std::uint64_t pc_field, const image::BinaryImage &image,
-                 std::int64_t callee_return_adjust)
-        : fn_(fn), sp_(fn, entry, sp_field, callee_return_adjust), pc_field_(pc_field),
+                 std::int64_t callee_return_adjust, std::vector<std::uint64_t> frame_fields)
+        : fn_(fn), sp_(fn, entry, sp_field, callee_return_adjust, std::move(frame_fields)), pc_field_(pc_field),
           image_(image) {}
 
     void run(FunctionFacts &facts) {
@@ -137,7 +140,7 @@ public:
 
 private:
     static void frame(const SpValue &sp, FunctionFacts &facts) {
-        if (sp.is_const()) facts.frame_bytes = std::max<std::int64_t>(facts.frame_bytes, -sp.value);
+        if (sp.is_const()) facts.frame_bytes = std::max<std::int64_t>(facts.frame_bytes, wrapping_neg(sp.value));
     }
 
     void scan_call(const llvm::CallInst &call, FunctionFacts &facts) {
@@ -270,15 +273,19 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
             for ([[maybe_unused]] sem::FragmentRef fragment : block.fragments()) ++facts.instructions;
             sem::Terminator term = block.terminator();
             std::uint64_t site = last_instruction(block);
+            // A call transfers only through targets[0] (its callee, which may
+            // be indirect); targets[1] is its continuation, not an xref. A
+            // jump, branch or switch transfers to every target.
+            const bool is_call = term.kind() == archsem::TerminatorKind::Call;
+            std::size_t index = 0;
             for (archsem::CfgTarget target : term.targets()) {
+                if (is_call && index++ > 0) break;
                 if (target.kind() != archsem::TargetKind::Direct) continue;
-                XrefKind kind = term.kind() == archsem::TerminatorKind::Call ? XrefKind::Call : XrefKind::Jump;
                 std::string name;
                 if (const image::Import *import = image.import_at_stub(*target.address()))
                     name = import_function_name(import->name);
-                facts.xrefs.push_back({site, *target.address(), kind, 0, name});
+                facts.xrefs.push_back({site, *target.address(), is_call ? XrefKind::Call : XrefKind::Jump, 0, name});
                 if (!name.empty()) facts.imports.insert(name);
-                break; // the first target is the transfer; a call's second is its continuation
             }
         }
         for (const auto &[site, targets] : info.jump_tables)
@@ -288,9 +295,13 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
 
         if (const llvm::Function *fn = module.getFunction(lift::function_name(entry));
             fn != nullptr && !fn->isDeclaration()) {
+            // Frame pointers, so frame-pointer-relative slots resolve too.
+            std::vector<std::uint64_t> frame_fields;
+            if (auto fp = file.find(image.arch() == Arch::AArch64 ? "x29" : "rbp"))
+                frame_fields.push_back(layout.offset_of(*fp));
             FunctionScan scan(*fn, entry, layout.offset_of(file.stack_pointer()),
                               layout.offset_of(file.program_counter()), image,
-                              image.arch() == Arch::X86_64 ? 8 : 0);
+                              image.arch() == Arch::X86_64 ? 8 : 0, std::move(frame_fields));
             scan.run(facts);
         }
         std::ranges::sort(facts.xrefs);
