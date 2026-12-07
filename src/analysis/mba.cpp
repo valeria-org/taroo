@@ -211,8 +211,12 @@ private:
             default: return nullptr; // popcnt/clz/ctz/bswap: leave to LLVM intrinsics
             }
         }
-        case bw::Kind::Zext: return b_.CreateZExt(emit_or_null(e.children()[0]), type);
-        case bw::Kind::Sext: return b_.CreateSExt(emit_or_null(e.children()[0]), type);
+        case bw::Kind::Zext:
+        case bw::Kind::Sext: {
+            llvm::Value *a = emit(e.children()[0]);
+            if (a == nullptr) return nullptr;
+            return e.kind() == bw::Kind::Zext ? b_.CreateZExt(a, type) : b_.CreateSExt(a, type);
+        }
         case bw::Kind::Extract: {
             // bits [lo, lo+width) of the child.
             llvm::Value *a = emit(e.children()[0]);
@@ -236,9 +240,6 @@ private:
         }
     }
 
-private:
-    llvm::Value *emit_or_null(const bw::Expr &e) { return emit(e); }
-
     llvm::Value *binop(bw::BinOp op, llvm::Value *a, llvm::Value *b) {
         switch (op) {
         case bw::BinOp::Add: return b_.CreateAdd(a, b);
@@ -247,9 +248,9 @@ private:
         case bw::BinOp::And: return b_.CreateAnd(a, b);
         case bw::BinOp::Or: return b_.CreateOr(a, b);
         case bw::BinOp::Xor: return b_.CreateXor(a, b);
-        case bw::BinOp::Shl: return b_.CreateShl(a, b);
-        case bw::BinOp::LShr: return b_.CreateLShr(a, b);
-        case bw::BinOp::AShr: return b_.CreateAShr(a, b);
+        case bw::BinOp::Shl:
+        case bw::BinOp::LShr:
+        case bw::BinOp::AShr: return shift(op, a, b);
         case bw::BinOp::UDiv: return b_.CreateUDiv(a, b);
         case bw::BinOp::URem: return b_.CreateURem(a, b);
         case bw::BinOp::SDiv: return b_.CreateSDiv(a, b);
@@ -258,6 +259,29 @@ private:
         case bw::BinOp::RotR: return b_.CreateIntrinsic(llvm::Intrinsic::fshr, {a->getType()}, {a, a, b});
         default: return nullptr; // mulhi, pdep/pext: leave alone
         }
+    }
+
+    // A shift with bitwright's total semantics: an amount of the width or
+    // more shifts every bit out (shl, lshr: 0; ashr: the sign fill). LLVM
+    // makes such a shift poison, and bitwright may narrow a shift whose
+    // amount was in range at the wider width, so an amount not known to be
+    // in range is clamped (never poison) and, for shl/lshr, selected away.
+    // InstCombine drops the guard when the amount is provably in range.
+    llvm::Value *shift(bw::BinOp op, llvm::Value *a, llvm::Value *amount) {
+        const unsigned width = a->getType()->getIntegerBitWidth();
+        auto emit = [&](llvm::Value *by) -> llvm::Value * {
+            switch (op) {
+            case bw::BinOp::Shl: return b_.CreateShl(a, by);
+            case bw::BinOp::LShr: return b_.CreateLShr(a, by);
+            default: return b_.CreateAShr(a, by);
+            }
+        };
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(amount); c && c->getValue().ult(width)) return emit(amount);
+        llvm::Value *last = llvm::ConstantInt::get(amount->getType(), width - 1);
+        llvm::Value *clamped = b_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, amount, last);
+        if (op == bw::BinOp::AShr) return emit(clamped);
+        llvm::Value *in_range = b_.CreateICmpULE(amount, last);
+        return b_.CreateSelect(in_range, emit(clamped), llvm::Constant::getNullValue(a->getType()));
     }
 
     llvm::Value *compare(bw::CmpOp op, llvm::Value *a, llvm::Value *b) {
@@ -281,6 +305,23 @@ private:
     std::unordered_map<std::uint64_t, llvm::Value *> emitted_;
 };
 
+// A divisor LLVM divides by without UB: a constant other than zero (and, for
+// a signed division, other than -1, which overflows on INT_MIN). bitwright
+// defines every division; LLVM does not.
+bool safe_divisor(const bw::Expr &divisor, bool is_signed) {
+    if (divisor.kind() != bw::Kind::Const) return false;
+    std::optional<bw::Value> v = divisor.value();
+    if (!v) return false;
+    bool any = false, all = true;
+    for (std::uint16_t i = 0; i < v->width(); ++i) {
+        if (v->bit(i))
+            any = true;
+        else
+            all = false;
+    }
+    return any && !(is_signed && all);
+}
+
 // Whether the whole expression can be emitted back to LLVM (only the node
 // kinds Materializer::emit handles, and no unrepresentable operators).
 bool emittable(const bw::Expr &e, std::set<std::uint64_t> &seen) {
@@ -294,6 +335,15 @@ bool emittable(const bw::Expr &e, std::set<std::uint64_t> &seen) {
         case bw::BinOp::SMulHi:
         case bw::BinOp::Pdep:
         case bw::BinOp::Pext: return false;
+        case bw::BinOp::UDiv:
+        case bw::BinOp::URem:
+        case bw::BinOp::SDiv:
+        case bw::BinOp::SRem:
+        {
+            const auto op = static_cast<bw::BinOp>(e.node().op);
+            if (!safe_divisor(e.children()[1], op == bw::BinOp::SDiv || op == bw::BinOp::SRem)) return false;
+            break;
+        }
         default: break;
         }
         break;

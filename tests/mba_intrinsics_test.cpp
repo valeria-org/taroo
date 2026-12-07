@@ -94,3 +94,18 @@ define i16 @src(i16 %x, i16 %y, i16 %n) {
   ret i16 %result
 })", false);
 }
+
+// bitwright narrows `trunc i8 (shl i64 (zext %q), %n)` to an i8 shift. An
+// amount in [8, 31] is defined in the source (the bits shift out) but would
+// make a plain `shl i8` poison; the emitted shift must keep the source value.
+TEST(MbaIntrinsics, NarrowedVariableShiftStaysDefined) {
+    check_rewrite(R"(
+define i8 @src(i8 %q, i64 %b, i8 %y) {
+  %z = zext i8 %q to i64
+  %m = and i64 %b, 31
+  %s = shl i64 %z, %m
+  %t = trunc i64 %s to i8
+  %r = xor i8 %t, %y
+  ret i8 %r
+})", false);
+}
