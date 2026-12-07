@@ -4,6 +4,7 @@
 #include "loader_internal.hpp"
 
 #include <llvm/BinaryFormat/COFF.h>
+#include <llvm/Support/MathExtras.h>
 
 namespace taroo::image::detail {
 namespace {
@@ -14,6 +15,10 @@ namespace COFF = llvm::COFF;
 constexpr std::uint8_t kUnwindFlagExceptionHandler = 0x1;
 constexpr std::uint8_t kUnwindFlagTerminationHandler = 0x2;
 constexpr std::uint8_t kUnwindFlagChainInfo = 0x4;
+
+// Smallest FileAlignment of a normal (not low-alignment) image, and the
+// granularity the Windows loader rounds PointerToRawData down to.
+constexpr std::uint32_t kMinStandardFileAlignment = 0x200;
 
 Perm section_perms(std::uint32_t characteristics) {
     Perm perms = Perm::None;
@@ -145,6 +150,62 @@ std::optional<std::uint64_t> chain_root(const BinaryImage &image, std::uint64_t 
     return root;
 }
 
+// Parses the ARM64 .xdata record at `base + xdata` for the function at
+// `base + begin`: records its exception handler, if any, and returns the
+// function length (nullopt when the record is unreadable).
+//
+// Header word: FunctionLength (bits 0..17, 4-byte units), Vers (18..19),
+// X (20: a handler follows), E (21: the single epilog is packed into the
+// header), EpilogCount (22..26) and CodeWords (27..31). When EpilogCount and
+// CodeWords are both zero, an extension word holds the real counts (16 and 8
+// bits). Then come the epilog scopes (4 bytes each, none when E is set), the
+// unwind codes (CodeWords 4-byte words), and, when X is set, the handler RVA
+// followed by its language-specific data.
+std::optional<std::uint64_t> add_arm64_xdata_handler(const BinaryImage &image, std::uint64_t base,
+                                                     std::uint32_t begin, std::uint32_t xdata,
+                                                     ImageBuilder &builder) {
+    auto header = image.read_value<std::uint32_t>(base + xdata);
+    if (!header) {
+        builder.set_exception_table_reliable(false);
+        return std::nullopt;
+    }
+    const std::uint64_t length = static_cast<std::uint64_t>(*header & 0x3ffff) * 4;
+    const bool has_handler = (*header >> 20) & 1;
+    if (!has_handler) return length;
+
+    const bool single_epilog = (*header >> 21) & 1;
+    std::uint32_t epilogs = (*header >> 22) & 0x1f;
+    std::uint32_t code_words = (*header >> 27) & 0x1f;
+    std::uint64_t at = base + xdata + 4;
+    if (epilogs == 0 && code_words == 0) {
+        auto extension = image.read_value<std::uint32_t>(at);
+        if (!extension) {
+            builder.set_exception_table_reliable(false);
+            return length;
+        }
+        epilogs = *extension & 0xffff;
+        code_words = (*extension >> 16) & 0xff;
+        at += 4;
+    }
+    if (!single_epilog) at += std::uint64_t{epilogs} * 4;
+    at += std::uint64_t{code_words} * 4;
+
+    auto routine = image.read_value<std::uint32_t>(at);
+    if (!routine) {
+        builder.set_exception_table_reliable(false);
+        return length;
+    }
+    // ARM64 has no separate exception / termination flags: the handler is
+    // called for both.
+    builder.add_unwind_handler({.begin = base + begin,
+                                .end = base + begin + length,
+                                .routine = base + *routine,
+                                .data = at + 4,
+                                .exception = true,
+                                .termination = true});
+    return length;
+}
+
 // .pdata: x64 RUNTIME_FUNCTION {begin, end, unwind} (12 bytes);
 // ARM64 {begin, unwind-or-packed} (8 bytes).
 void add_exception_table(const COFFObjectFile &obj, Arch arch, std::uint64_t base,
@@ -204,6 +265,9 @@ void add_exception_table(const COFFObjectFile &obj, Arch arch, std::uint64_t bas
         return;
     }
 
+    // An ARM64 table that is not a whole number of entries cannot be trusted
+    // to list every handler.
+    if (table.size() % 8 != 0) builder.set_exception_table_reliable(false);
     for (std::size_t off = 0; off + 8 <= table.size(); off += 8) {
         std::uint32_t begin = le32(table, off);
         std::uint32_t unwind = le32(table, off + 4);
@@ -211,10 +275,10 @@ void add_exception_table(const COFFObjectFile &obj, Arch arch, std::uint64_t bas
         std::uint32_t flag = unwind & 3;
         std::optional<std::uint64_t> length;
         if (flag == 0) {
-            // .xdata record: FunctionLength in bits 0..17, in 4-byte units.
-            if (auto word = partial.read_value<std::uint32_t>(base + unwind))
-                length = static_cast<std::uint64_t>(*word & 0x3ffff) * 4;
+            length = add_arm64_xdata_handler(partial, base, begin, unwind, builder);
         } else if (flag == 1) {
+            // Packed unwind data (never has a handler): FunctionLength in
+            // bits 2..12, in 4-byte units.
             length = static_cast<std::uint64_t>((unwind >> 2) & 0x7ff) * 4;
         } else {
             // 2: packed fragment without a prologue; 3: reserved.
@@ -239,18 +303,25 @@ void add_tls_callbacks(const COFFObjectFile &obj, std::uint64_t base, ImageBuild
 }
 
 void add_guard_cf_table(const COFFObjectFile &obj, std::uint64_t base, ImageBuilder &builder) {
-    const coff_load_configuration64 *config = obj.getLoadConfig64();
-    if (config == nullptr ||
-        config->Size < offsetof(coff_load_configuration64, GuardFlags) + sizeof(config->GuardFlags))
-        return;
-    std::uint64_t table = config->GuardCFFunctionTable;
-    std::uint64_t count = config->GuardCFFunctionCount;
-    if (table == 0 || count == 0) return;
-    // IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK: extra metadata bytes per entry.
-    std::uint64_t stride = 4 + ((static_cast<std::uint32_t>(config->GuardFlags) >> 28) & 0xf);
+    // Read the load config through the mapped image rather than through
+    // LLVM's raw pointer: its in-file Size field is untrusted, and the
+    // bounds-checked reads keep a truncated directory from reading past the
+    // file.
+    const data_directory *dir = obj.getDataDirectory(COFF::LOAD_CONFIG_TABLE);
+    if (dir == nullptr || dir->RelativeVirtualAddress == 0) return;
+    using LoadConfig = coff_load_configuration64;
     const BinaryImage &partial = builder.partial();
-    for (std::uint64_t i = 0; i < count && i < (1u << 24); ++i) {
-        auto rva = partial.read_value<std::uint32_t>(table + i * stride);
+    const std::uint64_t config = base + dir->RelativeVirtualAddress;
+    auto size = partial.read_value<std::uint32_t>(config + offsetof(LoadConfig, Size));
+    if (!size || *size < offsetof(LoadConfig, GuardFlags) + sizeof(LoadConfig::GuardFlags)) return;
+    auto table = partial.read_value<std::uint64_t>(config + offsetof(LoadConfig, GuardCFFunctionTable));
+    auto count = partial.read_value<std::uint64_t>(config + offsetof(LoadConfig, GuardCFFunctionCount));
+    auto guard_flags = partial.read_value<std::uint32_t>(config + offsetof(LoadConfig, GuardFlags));
+    if (!table || !count || !guard_flags || *table == 0 || *count == 0) return;
+    // IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK: extra metadata bytes per entry.
+    std::uint64_t stride = 4 + ((*guard_flags >> 28) & 0xf);
+    for (std::uint64_t i = 0; i < *count && i < (1u << 24); ++i) {
+        auto rva = partial.read_value<std::uint32_t>(*table + i * stride);
         if (!rva) break;
         builder.add_seed(base + *rva, SeedSource::ControlFlowGuard);
     }
@@ -284,8 +355,15 @@ Result<BinaryImage> load_coff(const COFFObjectFile &obj, const LoadInput &in) {
     std::uint64_t base = obj.getImageBase();
     builder.set_image_base(base);
 
-    builder.add_segment({"HEADERS", base, pe->SizeOfHeaders, Perm::Read,
-                         file_range(in.file, 0, pe->SizeOfHeaders)});
+    // The headers mapping must not overlap the sections (the Windows loader
+    // lets a section overwrite it), so end it at the lowest section RVA.
+    std::uint64_t headers_size = pe->SizeOfHeaders;
+    for (const SectionRef &ref : obj.sections()) {
+        const coff_section *section = obj.getCOFFSection(ref);
+        if (section->VirtualSize != 0 || section->SizeOfRawData != 0)
+            headers_size = std::min<std::uint64_t>(headers_size, section->VirtualAddress);
+    }
+    builder.add_segment({"HEADERS", base, headers_size, Perm::Read, file_range(in.file, 0, headers_size)});
     for (const SectionRef &ref : obj.sections()) {
         const coff_section *section = obj.getCOFFSection(ref);
         auto name = obj.getSectionName(section);
@@ -293,9 +371,17 @@ Result<BinaryImage> load_coff(const COFFObjectFile &obj, const LoadInput &in) {
         std::uint64_t size = section->VirtualSize ? section->VirtualSize : section->SizeOfRawData;
         Perm perms = section_perms(section->Characteristics);
         std::uint64_t address = base + section->VirtualAddress;
+        std::uint64_t raw_offset = section->PointerToRawData;
+        std::uint64_t raw_size = section->SizeOfRawData;
+        if (pe->FileAlignment >= kMinStandardFileAlignment && llvm::isPowerOf2_32(pe->FileAlignment)) {
+            // Like the Windows image loader (outside low-alignment mode): the
+            // raw offset rounds down to 512 bytes and the raw size up to
+            // FileAlignment. Packers rely on this.
+            raw_offset &= ~std::uint64_t{kMinStandardFileAlignment - 1};
+            raw_size = llvm::alignTo(raw_size, pe->FileAlignment);
+        }
         builder.add_segment({section_name, address, size, perms,
-                             file_range(in.file, section->PointerToRawData,
-                                        std::min<std::uint64_t>(section->SizeOfRawData, size))});
+                             file_range(in.file, raw_offset, std::min<std::uint64_t>(raw_size, size))});
         builder.add_section({section_name, address, size, perms});
     }
 

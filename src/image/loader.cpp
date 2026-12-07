@@ -22,7 +22,10 @@ void add_object_symbols(const llvm::object::ObjectFile &obj, ImageBuilder &build
     using llvm::object::SymbolRef;
     for (const SymbolRef &sym : obj.symbols()) {
         auto flags = sym.getFlags();
-        if (!ok(flags) || (*flags & SymbolRef::SF_Undefined)) continue;
+        // SF_FormatSpecific marks symbols that do not name program entities:
+        // the ELF null symbol, STT_FILE / STT_SECTION, AArch64 '$x' / '$d'
+        // mapping symbols, COFF file and section records, Mach-O stabs.
+        if (!ok(flags) || (*flags & (SymbolRef::SF_Undefined | SymbolRef::SF_FormatSpecific))) continue;
         auto name = sym.getName();
         auto address = sym.getAddress();
         auto type = sym.getType();

@@ -219,6 +219,23 @@ Result<BinaryImage> load_elf(const ELF64LEObjectFile &obj, const LoadInput &in) 
     std::vector<Import> imports;
     for (const SectionRef &ref : obj.sections()) {
         ELFSectionRef section(ref);
+        if (section.getType() == ELF::SHT_RELR || section.getType() == ELF::SHT_ANDROID_RELR) {
+            // Packed RELATIVE relocations (-z pack-relative-relocs). RELR has
+            // no explicit addend: the slot holds the link-time target.
+            const BinaryImage &partial = builder.partial();
+            auto relrs = file.relrs(*obj.getSection(ref.getRawDataRefImpl()));
+            if (!ok(relrs)) continue;
+            for (const auto &rel : file.decode_relrs(*relrs)) {
+                std::uint64_t slot = rel.r_offset;
+                if (auto value = partial.read_pointer(slot); value && *value != 0) {
+                    relative[slot] = *value;
+                    builder.add_pointer(slot, *value);
+                } else {
+                    builder.add_pointer_slot(slot);
+                }
+            }
+            continue;
+        }
         if (section.getType() != ELF::SHT_RELA && section.getType() != ELF::SHT_REL) continue;
         for (const RelocationRef &reloc : ref.relocations()) {
             std::uint64_t type = reloc.getType();
@@ -272,7 +289,13 @@ Result<BinaryImage> load_elf(const ELF64LEObjectFile &obj, const LoadInput &in) 
     if (dynamic.init) builder.add_seed(*dynamic.init, SeedSource::InitArray);
     if (dynamic.fini) builder.add_seed(*dynamic.fini, SeedSource::InitArray);
     auto add_array = [&](std::uint64_t array, std::uint64_t size) {
-        for (std::uint64_t slot = array; slot + 8 <= array + size && array != 0; slot += 8) {
+        // The size comes straight from the file: clamp the walk to the segment
+        // holding the array, and iterate by offset so nothing can overflow.
+        const Segment *segment = array != 0 ? partial.segment_at(array) : nullptr;
+        if (segment == nullptr) return;
+        size = std::min(size, segment->end() - array);
+        for (std::uint64_t offset = 0; offset + 8 <= size; offset += 8) {
+            std::uint64_t slot = array + offset;
             std::optional<std::uint64_t> target;
             if (auto it = relative.find(slot); it != relative.end())
                 target = it->second;

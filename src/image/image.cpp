@@ -173,6 +173,10 @@ void ImageBuilder::keep_alive(std::shared_ptr<const void> storage) {
 
 void ImageBuilder::add_segment(Segment segment) {
     if (segment.size == 0) return;
+    // Keep end() from wrapping past 2^64 (malformed headers): the top byte of
+    // the address space is never mapped.
+    if (segment.size > ~std::uint64_t{0} - segment.address) segment.size = ~std::uint64_t{0} - segment.address;
+    if (segment.size == 0) return;
     if (segment.data.size() > segment.size) segment.data = segment.data.first(segment.size);
     image_.segments_.push_back(std::move(segment));
     dirty_ = true;
@@ -185,7 +189,7 @@ void ImageBuilder::add_seed(std::uint64_t address, SeedSource source,
 
 const BinaryImage &ImageBuilder::partial() {
     if (dirty_) {
-        std::ranges::sort(image_.segments_, {}, &Segment::address);
+        std::ranges::stable_sort(image_.segments_, {}, &Segment::address);
         dirty_ = false;
     }
     return image_;
@@ -193,13 +197,23 @@ const BinaryImage &ImageBuilder::partial() {
 
 void ImageBuilder::index() {
     BinaryImage &img = image_;
-    std::ranges::sort(img.segments_, {}, &Segment::address);
+    // Stable, so segments at the same address keep their insertion order.
+    std::ranges::stable_sort(img.segments_, {}, &Segment::address);
 
-    // Drop overlapping segments (keep the first by address); overlaps only
-    // come from malformed files.
+    // Overlaps only come from malformed files. The earlier segment wins: a
+    // later one loses the overlapping front part, or all of it when it lies
+    // entirely inside the earlier one.
     std::vector<Segment> segments;
     for (Segment &segment : img.segments_) {
-        if (!segments.empty() && segment.address < segments.back().end()) continue;
+        if (!segments.empty() && segment.address < segments.back().end()) {
+            const std::uint64_t previous_end = segments.back().end();
+            if (segment.end() <= previous_end) continue;
+            const std::uint64_t cut = previous_end - segment.address;
+            segment.data = cut < segment.data.size() ? segment.data.subspan(static_cast<std::size_t>(cut))
+                                                     : std::span<const std::uint8_t>{};
+            segment.address = previous_end;
+            segment.size -= cut;
+        }
         segments.push_back(std::move(segment));
     }
     img.segments_ = std::move(segments);

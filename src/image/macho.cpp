@@ -114,8 +114,10 @@ Result<BinaryImage> load_macho(const MachOObjectFile &obj, const LoadInput &in) 
         if (entry.flags() & MachO::EXPORT_SYMBOL_FLAGS_REEXPORT) {
             exp.forwarder = entry.otherName().str();
         } else {
-            exp.address = base + entry.address();
+            // Absolute exports hold the address itself; every other kind is
+            // an offset from the mach header (the __TEXT base).
             std::uint64_t kind = entry.flags() & MachO::EXPORT_SYMBOL_FLAGS_KIND_MASK;
+            exp.address = kind == MachO::EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE ? entry.address() : base + entry.address();
             if (kind == MachO::EXPORT_SYMBOL_FLAGS_KIND_REGULAR)
                 builder.add_seed(exp.address, SeedSource::Export);
         }
@@ -169,10 +171,20 @@ Result<BinaryImage> load_macho(const MachOObjectFile &obj, const LoadInput &in) 
         return import;
     };
 
+    // Entries in `section` that have an indirect symbol table index. Bounding
+    // by nindirectsyms (in 64-bit arithmetic) keeps a malformed size, stride
+    // or reserved1 from looping for ages or wrapping the uint32 index.
+    auto entry_count = [&](const IndirectSection &section) -> std::uint64_t {
+        if (section.first_index >= dysymtab.nindirectsyms) return 0;
+        // A trailing partial entry still counts, as it always has.
+        std::uint64_t entries = section.size / section.entry_size + (section.size % section.entry_size != 0);
+        return std::min<std::uint64_t>(entries, dysymtab.nindirectsyms - section.first_index);
+    };
+
     for (const IndirectSection &section : indirect) {
         if (section.stubs) continue;
-        for (std::uint64_t i = 0; i * 8 < section.size; ++i) {
-            auto import = resolve(section.first_index + static_cast<std::uint32_t>(i));
+        for (std::uint64_t i = 0, count = entry_count(section); i < count; ++i) {
+            auto import = resolve(static_cast<std::uint32_t>(section.first_index + i));
             if (!import) continue;
             import->slot = section.address + i * 8;
             by_name.emplace(import->name, imports.size());
@@ -181,8 +193,8 @@ Result<BinaryImage> load_macho(const MachOObjectFile &obj, const LoadInput &in) 
     }
     for (const IndirectSection &section : indirect) {
         if (!section.stubs) continue;
-        for (std::uint64_t i = 0; i * section.entry_size < section.size; ++i) {
-            auto import = resolve(section.first_index + static_cast<std::uint32_t>(i));
+        for (std::uint64_t i = 0, count = entry_count(section); i < count; ++i) {
+            auto import = resolve(static_cast<std::uint32_t>(section.first_index + i));
             if (!import) continue;
             std::uint64_t stub = section.address + i * section.entry_size;
             bool assigned = false;
