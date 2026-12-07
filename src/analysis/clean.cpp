@@ -35,6 +35,15 @@ namespace {
 
 namespace rt = lift::runtime;
 
+// The Win64 home space: 32 bytes above the return address that every caller
+// reserves for the callee's four register arguments.
+constexpr std::uint64_t kWin64HomeSpace = 0x20;
+// Guest stack reserved below a native entry's frame when the state-passing
+// callees it reaches recurse. The depth is unknown statically, so this is a
+// budget: native entries nest (each has its own alloca), so it stays small
+// next to the default 1 MiB Windows thread stack.
+constexpr std::uint64_t kRecursionStackBytes = 16 * 1024;
+
 std::vector<std::uint32_t> named(const arch::RegisterFile &file, std::initializer_list<std::string_view> names) {
     std::vector<std::uint32_t> out;
     for (std::string_view name : names)
@@ -143,6 +152,12 @@ public:
         // optimizer dropped the helpers nothing used).
         to_ptr_ = module_.getFunction("taroo.ptr");
         make_segments();
+        // Without @image every image address would be dereferenced as a raw
+        // host pointer (and @taroo.guest would be a plain inttoptr).
+        if (image_global_.global == nullptr &&
+            std::ranges::any_of(image_.segments(), [](const image::Segment &s) { return s.size != 0; }))
+            return make_error(ErrorCode::Unsupported,
+                              "clean: image segments span more than 2 GiB; cannot build @image");
         make_guest_helper();
         if (host_domain_) convert_data_constants();
         lower_memory();
@@ -691,6 +706,56 @@ private:
         return top;
     }
 
+    std::uint64_t return_address_bytes() const { return x86_ ? 8 : 0; }
+    static std::uint64_t frame_of(const FunctionFacts &f) {
+        return static_cast<std::uint64_t>(std::max<std::int64_t>(f.frame_bytes, 0));
+    }
+
+    // A call from a lifted body that rewrite_calls leaves state-passing: the
+    // callee is a lifted body without a conforming native entry (and not a
+    // stack probe or dispatch thunk, which are rewritten by their meaning).
+    // It shares its caller's State, so its frame grows down the caller's
+    // stack alloca; a call to a conforming native gets its own alloca.
+    bool stays_state_passing(std::uint64_t callee) const {
+        if (!bodies_.contains(callee)) return false;
+        if (auto f = facts_.functions.find(callee); f != facts_.functions.end()) {
+            using Helper = FunctionFacts::Helper;
+            if (f->second.helper == Helper::StackProbe || f->second.helper == Helper::DispatchThunk) return false;
+        }
+        auto conforming = conforming_.find(callee);
+        return !natives_.contains(callee) || conforming == conforming_.end() || !conforming->second;
+    }
+
+    // Stack bytes below `entry`'s own frame used by the state-passing
+    // callees it reaches (transitively): per callee its return address,
+    // home space (Win64), frame and its own callees' need. Recursion through
+    // state-passing calls has no static bound; it gets kRecursionStackBytes.
+    std::uint64_t state_callee_stack(std::uint64_t entry) {
+        constexpr std::uint64_t kUnbounded = ~0ull;
+        std::function<std::uint64_t(std::uint64_t)> need = [&](std::uint64_t e) -> std::uint64_t {
+            if (auto known = callee_stack_.find(e); known != callee_stack_.end()) return known->second;
+            auto facts = facts_.functions.find(e);
+            if (facts == facts_.functions.end()) return 0;
+            callee_stack_[e] = kUnbounded; // in progress: reaching it again is recursion
+            std::uint64_t deepest = 0;
+            for (std::uint64_t callee : facts->second.callees) {
+                if (!stays_state_passing(callee)) continue;
+                auto callee_facts = facts_.functions.find(callee);
+                std::uint64_t inner = callee_facts == facts_.functions.end() ? kUnbounded : need(callee);
+                if (inner == kUnbounded) {
+                    deepest = kUnbounded;
+                    break;
+                }
+                const std::uint64_t home = cc_ == CallingConv::Win64 ? kWin64HomeSpace : 0;
+                deepest = std::max(deepest, return_address_bytes() + home + frame_of(callee_facts->second) + inner);
+            }
+            callee_stack_[e] = deepest;
+            return deepest;
+        };
+        const std::uint64_t bytes = need(entry);
+        return bytes == kUnbounded ? kRecursionStackBytes : bytes;
+    }
+
     void define_native(std::uint64_t entry, llvm::Function *native) {
         const FunctionFacts &f = facts_.functions.at(entry);
         const Signature &sig = native_sigs_.at(entry);
@@ -705,7 +770,11 @@ private:
             llvm::Value *self = llvm::ConstantExpr::getIntToPtr(b.getInt64(0x30), llvm::PointerType::get(ctx_, 256));
             b.CreateStore(b.CreateLoad(i64(), self, "teb"), layout_.pointer(b, state, *file_.find("gs_base")));
         }
-        std::uint64_t below = static_cast<std::uint64_t>(std::max<std::int64_t>(f.frame_bytes, 0)) + options_.stack_slack;
+        // The frame, what the state-passing callees it reaches use below it,
+        // then the slack; at least the return-address slot, so the entry
+        // stack pointer never lies below the alloca.
+        const std::uint64_t used = frame_of(f) + state_callee_stack(entry);
+        std::uint64_t below = used + std::max<std::uint64_t>(options_.stack_slack, return_address_bytes());
         below = (below + 15) & ~15ull;
         std::uint64_t size = below + ((above_entry(sig) + 15) & ~15ull);
         llvm::Value *stack = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), size), nullptr, "stack");
@@ -1202,6 +1271,7 @@ private:
     std::map<const llvm::Function *, std::uint64_t> body_entry_;
     std::map<std::uint64_t, bool> conforming_;
     std::map<std::uint64_t, Signature> native_sigs_; // the native entry's parameters
+    std::map<std::uint64_t, std::uint64_t> callee_stack_; // memo of state_callee_stack's walk
     std::vector<llvm::CallInst *> calls_;
 };
 
