@@ -1,3 +1,17 @@
+// Native signature recovery (see signature.hpp), in three layers:
+//   1. Calling-convention tables: argument, result, callee-saved and
+//      scratch registers of Win64, SysV64 and AAPCS64.
+//   2. Scanner: one function's register dataflow over its optimized IR. Each
+//      tracked register is Clean (its entry value), Set (by this function),
+//      Dirty or a CallResult along every path (RegState); def-use walks then
+//      classify the entry values' uses (read as an integer, float or vector,
+//      used as a pointer, only saved and restored). The result is LocalFacts.
+//   3. recover_signatures: interprocedural fixpoints over all LocalFacts
+//      (variadic functions, transparent result registers, parameters and
+//      results passed along calls, import prototypes from their call
+//      sites, forwarded registers), then the final Signatures.
+// emit_native_wrapper builds `native.<name>` from a Signature.
+
 #include "taroo/analysis/signature.hpp"
 
 #include "taroo/analysis/stack_pointer.hpp"
@@ -104,7 +118,10 @@ std::set<std::uint64_t> dispatch_thunks(const discover::Program &program) {
             } else if (info.pointer_tail_calls.empty() && info.tail_targets.size() == 1) {
                 to_thunk = out.contains(*info.tail_targets.begin());
             }
-            if (to_thunk) changed = out.insert(entry).second;
+            if (to_thunk) {
+                out.insert(entry);
+                changed = true;
+            }
         }
     }
     return out;
@@ -202,74 +219,44 @@ bool clears_low_byte(const llvm::ConstantInt &mask) {
     return mask.getValue().countr_zero() >= std::min(8u, mask.getBitWidth());
 }
 
-// What a function does with its argument and return registers, from one
-// forward pass over its optimized IR.
-struct LocalFacts {
-    std::set<std::uint32_t> direct_inputs;
-    std::map<std::uint32_t, std::uint16_t> input_bits;
-    std::map<std::uint32_t, ParamKind> input_kind; // vector registers: Float or Vector
-    // Integer arguments used as guest addresses, with their accesses.
-    std::map<std::uint32_t, std::vector<FieldAccess>> pointers;
-    // Callers' evidence about callees' results: the result register is read
-    // after the call (and used as an address).
-    std::set<std::string> result_used;
-    std::set<std::string> result_pointer;
-    // Arguments whose entry value may be the integer result (`return a`).
-    std::set<std::uint32_t> returned_args;
-    // Callee-saved registers not holding their entry value at some return;
-    // registers whose entry value is used (other than saved to the stack).
-    std::set<std::uint32_t> clobbered;
-    std::set<std::uint32_t> entry_reads;
-    struct Call {
-        std::string callee;
-        std::set<std::uint32_t> clean; // argument registers still holding entry values
-        // Argument (and integer result) registers set since the previous
-        // call, with what was stored; stack arguments written since then,
-        // by offset from the stack pointer at the call.
-        std::map<std::uint32_t, struct RegState> set;
-        std::map<std::int64_t, std::uint16_t> stack_args;
-        // Stack pointer at the call, from the entry stack pointer.
-        std::optional<std::int64_t> sp;
-        // A tail call (the function returns right after it): registers it
-        // passes on unchanged (a thunk's) are arguments too.
-        bool tail = false;
-    };
-    std::vector<Call> calls;
-    // Per return register (integer, FP): written at a return point, the
-    // widest value written, and callees whose result may be returned.
-    std::map<std::uint32_t, bool> writes_return;
-    // Set by the function itself (not just clobbered by a callee) at a return point.
-    std::map<std::uint32_t, bool> sets_return;
-    std::map<std::uint32_t, std::uint16_t> return_bits;
-    std::map<std::uint32_t, std::set<std::string>> returns_from;
-    // Return registers some return point hands back holding their entry value.
-    std::set<std::uint32_t> returns_entry;
-    // Per return register: callees whose result some return point may hand
-    // back (through merges too).
-    std::map<std::uint32_t, std::set<std::string>> maybe_returns_from;
-    // Callees whose result may be returned, with what the register held
-    // before the call (its kind, and the callee of a CallResult): a callee
-    // that leaves it alone (__security_check_cookie) returns that.
-    std::map<std::uint32_t, std::map<std::string, std::pair<int, std::string>>> returned_prior;
-    // Stack parameters read, by offset from the entry stack pointer.
-    std::map<std::int64_t, std::uint16_t> stack_params;
-    // Variadic prologues: SysV reads al (vector-register count); Win64
-    // spills r8 / r9 to their home slots.
-    bool reads_al = false;
-    bool spills_home = false;
-    // Argument registers whose entry value is only stored to the stack
-    // (a variadic function's register save area).
-    std::set<std::uint32_t> only_stack_stored;
-};
+// Sorts a pointer's field accesses by offset and width, merging the
+// read / write flags of accesses to the same field.
+std::vector<FieldAccess> normalize_fields(std::vector<FieldAccess> fields) {
+    std::ranges::sort(fields, {}, [](const FieldAccess &f) { return std::pair(f.offset, f.bits); });
+    std::vector<FieldAccess> out;
+    for (const FieldAccess &f : fields) {
+        if (!out.empty() && out.back().offset == f.offset && out.back().bits == f.bits) {
+            out.back().read |= f.read;
+            out.back().write |= f.write;
+        } else {
+            out.push_back(f);
+        }
+    }
+    return out;
+}
+
+// TAROO_DEBUG_ABI set: trace callee-saved registers found changed at a
+// return (read once).
+bool debug_abi() {
+    static const bool enabled = std::getenv("TAROO_DEBUG_ABI") != nullptr;
+    return enabled;
+}
+
+// Whether `fn` is the runtime function (or marker) named `name`.
+bool is_named(const llvm::Function *fn, std::string_view name) {
+    return fn != nullptr && fn->getName() == llvm::StringRef(name.data(), name.size());
+}
 
 // Register content along a path: the entry value, a value this function
 // stored since the last call (Set, with what it looks like), something
-// else, or the result of a call.
+// else, or the result of a call. The meet of two different states is Dirty,
+// or Set when both are Set; the may-information (maybe_entry, maybe_results)
+// remembers what any path into the merge held.
 struct RegState {
     enum Kind { Clean, Set, Dirty, CallResult } kind = Clean;
     std::string callee;
     // CallResult: the register's kind before the call (and its callee).
-    int prior = Clean;
+    Kind prior = Clean;
     std::string prior_callee;
     std::uint16_t bits = 0;
     bool pointer = false;
@@ -314,6 +301,95 @@ struct RegState {
 
 using Regs = std::map<std::uint32_t, RegState>;
 
+// Bounds of the Scanner's def-use walks. Hitting one stops the walk with
+// the plain answer: not the entry value, not a restore, a 64-bit width, no
+// further uses or accesses.
+constexpr int kMaxValueDepth = 8;           // phi / select / cast chains
+constexpr int kMaxLowBitsDepth = 12;        // merges of a vector register's low part
+constexpr int kMaxAddressDepth = 16;        // pointer arithmetic to an access
+constexpr int kMaxStackStoreDepth = 4;      // truncations before a stack store
+constexpr std::size_t kMaxMergeValues = 64; // values visited through merges
+// Rounds of the per-function register dataflow; loops settle within them.
+// When the optimistic phase does not, dataflow() keeps the proven result.
+constexpr int kMaxDataflowRounds = 16;
+// Rounds of recover_signatures' parameter / result propagation; the result
+// after the last round stands.
+constexpr int kMaxInterproceduralRounds = 32;
+// Stack parameters are looked for in 32 slots from the first one; a call
+// site's stack arguments in 32 slots above the SP at the call.
+constexpr std::int64_t kMaxStackParamBytes = 32 * 8;
+// A constant set in an argument register is a pointer when it is an image
+// address and at least this large (small values are counts and flags).
+constexpr std::uint64_t kMinPointerConstant = 0x100;
+
+// What a return register held before the call whose result a function
+// returns: its kind, and the callee when that was another call's result.
+struct PriorState {
+    RegState::Kind kind = RegState::Clean;
+    std::string callee;
+    friend bool operator==(const PriorState &, const PriorState &) = default;
+};
+
+// What a function does with its argument and return registers, from one
+// forward pass over its optimized IR.
+struct LocalFacts {
+    std::set<std::uint32_t> direct_inputs;
+    std::map<std::uint32_t, std::uint16_t> input_bits;
+    std::map<std::uint32_t, ParamKind> input_kind; // vector registers: Float or Vector
+    // Integer arguments used as guest addresses, with their accesses.
+    std::map<std::uint32_t, std::vector<FieldAccess>> pointers;
+    // Callers' evidence about callees' results: the result register is read
+    // after the call (and used as an address).
+    std::set<std::string> result_used;
+    std::set<std::string> result_pointer;
+    // Arguments whose entry value may be the integer result (`return a`).
+    std::set<std::uint32_t> returned_args;
+    // Callee-saved registers not holding their entry value at some return;
+    // registers whose entry value is used (other than saved to the stack).
+    std::set<std::uint32_t> clobbered;
+    std::set<std::uint32_t> entry_reads;
+    struct Call {
+        std::string callee;
+        std::set<std::uint32_t> clean; // argument registers still holding entry values
+        // Argument (and integer result) registers set since the previous
+        // call, with what was stored; stack arguments written since then,
+        // by offset from the stack pointer at the call.
+        std::map<std::uint32_t, RegState> set;
+        std::map<std::int64_t, std::uint16_t> stack_args;
+        // Stack pointer at the call, from the entry stack pointer.
+        std::optional<std::int64_t> sp;
+        // A tail call (the function returns right after it): registers it
+        // passes on unchanged (a thunk's) are arguments too.
+        bool tail = false;
+    };
+    std::vector<Call> calls;
+    // Per return register (integer, FP): written at a return point, the
+    // widest value written, and callees whose result may be returned.
+    std::map<std::uint32_t, bool> writes_return;
+    // Set by the function itself (not just clobbered by a callee) at a return point.
+    std::map<std::uint32_t, bool> sets_return;
+    std::map<std::uint32_t, std::uint16_t> return_bits;
+    std::map<std::uint32_t, std::set<std::string>> returns_from;
+    // Return registers some return point hands back holding their entry value.
+    std::set<std::uint32_t> returns_entry;
+    // Per return register: callees whose result some return point may hand
+    // back (through merges too).
+    std::map<std::uint32_t, std::set<std::string>> maybe_returns_from;
+    // Callees whose result may be returned, with what the register held
+    // before the call (its kind, and the callee of a CallResult): a callee
+    // that leaves it alone (__security_check_cookie) returns that.
+    std::map<std::uint32_t, std::map<std::string, PriorState>> returned_prior;
+    // Stack parameters read, by offset from the entry stack pointer.
+    std::map<std::int64_t, std::uint16_t> stack_params;
+    // Variadic prologues: SysV reads al (vector-register count); Win64
+    // spills r8 / r9 to their home slots.
+    bool reads_al = false;
+    bool spills_home = false;
+    // Argument registers whose entry value is only stored to the stack
+    // (a variadic function's register save area).
+    std::set<std::uint32_t> only_stack_stored;
+};
+
 class Scanner {
 public:
     Scanner(const llvm::Function &fn, std::uint64_t entry, const lift::StateLayout &layout,
@@ -325,7 +401,7 @@ public:
         : fn_(fn), entry_(entry), layout_(layout), data_layout_(fn.getParent()->getDataLayout()),
           tracked_(std::move(tracked)), vectors_(std::move(vector_args)), rets_(std::move(rets)), sp_(sp),
           cc_(cc), mapped_(std::move(mapped)),
-          stack_(fn, entry, layout.offset_of(sp), cc == CallingConv::Aapcs64 ? 0 : 8, std::move(frame_fields)) {
+          stack_(fn, entry, layout.offset_of(sp), return_address_bytes(cc), std::move(frame_fields)) {
         args_.insert(tracked_.begin(), tracked_.end());
         for (std::uint32_t ret : rets_)
             if (std::ranges::find(tracked_, ret) == tracked_.end()) tracked_.push_back(ret);
@@ -379,7 +455,7 @@ public:
                     std::set<const llvm::Value *> seen;
                     address_uses(load, 0, seen, fields, pointer);
                 }
-                if (pointer) out.pointers[reg] = merge_fields(std::move(fields));
+                if (pointer) out.pointers[reg] = normalize_fields(std::move(fields));
             }
         }
         scan_stack(out);
@@ -401,7 +477,7 @@ public:
             if (!pointer) continue;
             std::vector<FieldAccess> &mine = out.pointers[source];
             mine.insert(mine.end(), fields.begin(), fields.end());
-            mine = merge_fields(std::move(mine));
+            mine = normalize_fields(std::move(mine));
             out.input_bits[source] = 64;
         }
         for (const auto &[load, callee] : result_loads_) {
@@ -446,7 +522,7 @@ private:
     }
 
     bool is_entry_value(const llvm::Value *v, std::uint32_t reg, int depth = 0) const {
-        if (depth > 8) return false;
+        if (depth > kMaxValueDepth) return false;
         if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(v)) {
             if (auto assumed = assumed_.find(load); assumed != assumed_.end())
                 return assumed->second && field_of(load->getPointerOperand()) == reg;
@@ -545,7 +621,7 @@ private:
     // The FP width of a value written to a vector register: the float or
     // double its low lane is built from (through or / zext / phi), else 64.
     std::uint16_t float_bits(const llvm::Value *v, int depth = 0) const {
-        if (depth > 8) return 64;
+        if (depth > kMaxValueDepth) return 64;
         if (const auto *cast = llvm::dyn_cast<llvm::BitCastInst>(v)) {
             llvm::Type *from = cast->getSrcTy();
             if (from->isFloatTy()) return 32;
@@ -567,30 +643,11 @@ private:
         return 64;
     }
 
-public:
-    static std::vector<FieldAccess> merge_fields(std::vector<FieldAccess> fields) {
-        std::ranges::sort(fields, {}, [](const FieldAccess &f) { return std::pair(f.offset, f.bits); });
-        std::vector<FieldAccess> out;
-        for (const FieldAccess &f : fields) {
-            if (!out.empty() && out.back().offset == f.offset && out.back().bits == f.bits) {
-                out.back().read |= f.read;
-                out.back().write |= f.write;
-            } else {
-                out.push_back(f);
-            }
-        }
-        return out;
-    }
-
-private:
-    // Where a value reaches the address operand of a guest memory access,
-    // directly or plus / minus a constant: it is a pointer, and each access
-    // is a field at that offset.
     // The values `v` is built from by adding constants, through phis (a
     // pointer advanced in a loop): its roots.
     static void roots(const llvm::Value *v, std::set<const llvm::Value *> &seen, std::set<const llvm::Value *> &out,
                       int depth = 0) {
-        if (depth > 16 || !seen.insert(v).second) return;
+        if (depth > kMaxAddressDepth || !seen.insert(v).second) return;
         if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(v);
             binary && (binary->getOpcode() == llvm::Instruction::Add || binary->getOpcode() == llvm::Instruction::Sub) &&
             llvm::isa<llvm::ConstantInt>(binary->getOperand(1))) {
@@ -608,10 +665,13 @@ private:
         return std::ranges::any_of(ra, [&](const llvm::Value *r) { return rb.contains(r); });
     }
 
-    // `exact`: `offset` is known (else the accesses only show a pointer).
+    // Where a value reaches the address operand of a guest memory access,
+    // directly or plus / minus a constant: it is a pointer, and each access
+    // is a field at that offset. `exact`: `offset` is known (else the
+    // accesses only show a pointer).
     void address_uses(const llvm::Value *v, std::int64_t offset, std::set<const llvm::Value *> &seen,
                       std::vector<FieldAccess> &fields, bool &pointer, int depth = 0, bool exact = true) const {
-        if (depth > 16 || !seen.insert(v).second) return;
+        if (depth > kMaxAddressDepth || !seen.insert(v).second) return;
         for (const llvm::User *user : v->users()) {
             if (const auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
                 const llvm::Function *fn = call->getCalledFunction();
@@ -662,7 +722,7 @@ private:
 
     // Argument registers whose entry value `v` may be, through phi / select.
     void sources(const llvm::Value *v, std::set<std::uint32_t> &out, int depth = 0) const {
-        if (depth > 8) return;
+        if (depth > kMaxValueDepth) return;
         if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(v)) {
             for (const auto &[reg, loads] : entry_loads_)
                 if (args_.contains(reg) && !vectors_.contains(reg) && loads.contains(load)) out.insert(reg);
@@ -677,16 +737,6 @@ private:
             sources(select->getTrueValue(), out, depth + 1);
             sources(select->getFalseValue(), out, depth + 1);
         }
-    }
-
-    // Offset of the first stack parameter from the entry stack pointer.
-    std::int64_t first_stack_param() const {
-        switch (cc_) {
-        case CallingConv::Win64: return 0x28;   // return address, home space
-        case CallingConv::SysV64: return 8;     // return address
-        case CallingConv::Aapcs64: return 0;
-        }
-        return 8;
     }
 
     // Guest memory access calls: (kind, bits, address, value).
@@ -718,7 +768,7 @@ private:
 
     // Stack parameters, variadic prologues and save-area-only arguments.
     void scan_stack(LocalFacts &out) const {
-        const std::int64_t first = first_stack_param();
+        const std::int64_t first = first_stack_param_offset(cc_);
         std::map<std::uint32_t, std::int64_t> home; // entry value of reg stored at entry SP + offset
         for (const llvm::BasicBlock &block : fn_)
             for (const llvm::Instruction &inst : block) {
@@ -726,7 +776,7 @@ private:
                 if (!access) continue;
                 SpValue at = stack_.offset(access->address);
                 if (!at.is_const()) continue;
-                if (!access->write && at.value >= first && at.value < first + 8 * 32) {
+                if (!access->write && at.value >= first && at.value < first + kMaxStackParamBytes) {
                     std::uint16_t &bits = out.stack_params[at.value];
                     bits = std::max<std::uint16_t>(bits, static_cast<std::uint16_t>(access->bits));
                 }
@@ -742,9 +792,12 @@ private:
                 }
         } else if (cc_ == CallingConv::Win64) {
             // r8 and r9 (the third and fourth argument registers) spilled
-            // to their own home slots.
+            // to their own home slots, the third and fourth above the
+            // return address.
             const std::uint32_t r8 = tracked_[2], r9 = tracked_[3];
-            out.spills_home = home.contains(r8) && home.at(r8) == 0x18 && home.contains(r9) && home.at(r9) == 0x20;
+            const std::int64_t r8_home = return_address_bytes(cc_) + 2 * 8, r9_home = r8_home + 8;
+            out.spills_home =
+                home.contains(r8) && home.at(r8) == r8_home && home.contains(r9) && home.at(r9) == r9_home;
         }
         for (const auto &[reg, loads] : entry_loads_) {
             if (!args_.contains(reg)) continue;
@@ -827,7 +880,7 @@ private:
     // Every use of `v` stores it (or a truncation) to the stack, or back
     // to its own register.
     bool only_stack_stores(const llvm::Value *v, std::uint32_t reg, int depth) const {
-        if (depth > 4) return false;
+        if (depth > kMaxStackStoreDepth) return false;
         for (const llvm::User *user : v->users()) {
             if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
                 if (store->getValueOperand() != v) return false;
@@ -839,8 +892,7 @@ private:
                 for (const llvm::User *buffer_user : buffer->users()) {
                     if (buffer_user == store) continue;
                     const auto *copy = llvm::dyn_cast<llvm::CallInst>(buffer_user);
-                    const llvm::Function *fn = copy ? copy->getCalledFunction() : nullptr;
-                    if (fn == nullptr || fn->getName() != llvm::StringRef(lift::runtime::kWriteBytes.data(), lift::runtime::kWriteBytes.size()) ||
+                    if (copy == nullptr || !is_named(copy->getCalledFunction(), lift::runtime::kWriteBytes) ||
                         !stack_.offset(copy->getArgOperand(1)).is_const())
                         return false;
                 }
@@ -861,7 +913,7 @@ private:
     // A merge (phi, select) one of whose inputs is `reg`'s entry value: the
     // paths merged before the store, one of them leaving it unchanged.
     bool may_be_entry(const llvm::Value *v, std::uint32_t reg, std::set<const llvm::Value *> &seen) const {
-        if (!seen.insert(v).second || seen.size() > 64) return false;
+        if (!seen.insert(v).second || seen.size() > kMaxMergeValues) return false;
         if (is_entry_value(v, reg)) return true;
         if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(v))
             return std::ranges::any_of(phi->incoming_values(),
@@ -874,7 +926,7 @@ private:
     // Callees whose result (a result register load after the call) a merge
     // stored to a register may be.
     void may_be_results(const llvm::Value *v, std::set<const llvm::Value *> &seen, std::set<std::string> &out) const {
-        if (!seen.insert(v).second || seen.size() > 64) return;
+        if (!seen.insert(v).second || seen.size() > kMaxMergeValues) return;
         if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(v)) {
             if (auto it = result_loads_.find(load); it != result_loads_.end()) out.insert(it->second);
         } else if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
@@ -910,7 +962,7 @@ private:
         s.bits = value_bits(value);
         s.constant = stored_constant(value);
         if (llvm::isa<llvm::ConstantInt>(value)) {
-            s.pointer = *s.constant >= 0x100 && mapped_ && mapped_(*s.constant);
+            s.pointer = *s.constant >= kMinPointerConstant && mapped_ && mapped_(*s.constant);
         } else if (stack_.offset(value).is_const()) {
             s.pointer = true;
         }
@@ -944,7 +996,8 @@ private:
             SpValue at = stack_.offset(access->address);
             if (!at.is_const()) continue;
             std::int64_t offset = at.value - at_call->second.value;
-            if (offset >= 0 && offset < 8 * 32) out.try_emplace(offset, static_cast<std::uint16_t>(access->bits));
+            if (offset >= 0 && offset < kMaxStackParamBytes)
+                out.try_emplace(offset, static_cast<std::uint16_t>(access->bits));
         }
         return out;
     }
@@ -977,9 +1030,8 @@ private:
         const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
         const llvm::Function *fn = call ? call->getCalledFunction() : nullptr;
         if (fn == nullptr || call->arg_size() < 4) return std::nullopt;
-        llvm::StringRef name = fn->getName();
-        bool write = name == llvm::StringRef(lift::runtime::kWriteBytes.data(), lift::runtime::kWriteBytes.size());
-        bool read = name == llvm::StringRef(lift::runtime::kReadBytes.data(), lift::runtime::kReadBytes.size());
+        bool write = is_named(fn, lift::runtime::kWriteBytes);
+        bool read = is_named(fn, lift::runtime::kReadBytes);
         const auto *size = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(3));
         if ((!write && !read) || size == nullptr) return std::nullopt;
         GuestAccess a;
@@ -1004,7 +1056,7 @@ private:
     // reload from the slot the low part was saved to, or a phi / select of
     // those.
     bool low_is_entry(const llvm::Value *v, std::uint32_t reg, unsigned bits, int depth = 0) const {
-        if (depth > 12) return false;
+        if (depth > kMaxLowBitsDepth) return false;
         if (is_entry_value(v, reg) || is_restore(v, reg)) return true;
         const auto *type = llvm::dyn_cast<llvm::IntegerType>(v->getType());
         if (type == nullptr || type->getBitWidth() < bits) return false;
@@ -1059,7 +1111,7 @@ private:
     // merge (phi / select, as merged return paths leave) of such reloads
     // and the entry value itself.
     bool is_restore(const llvm::Value *v, std::uint32_t reg, int depth = 0) const {
-        if (!preserved_.contains(reg) || depth > 8) return false;
+        if (!preserved_.contains(reg) || depth > kMaxValueDepth) return false;
         auto preserved = [&](const llvm::Value *in) {
             return is_entry_value(in, reg) || is_restore(in, reg, depth + 1);
         };
@@ -1086,7 +1138,7 @@ private:
         if (callee == nullptr || !callee->getName().starts_with("__taroo_read_") || call->arg_size() < 2)
             return false;
         const llvm::Value *address = call->getArgOperand(1);
-        for (int depth = 0; depth < 8; ++depth) {
+        for (int depth = 0; depth < kMaxValueDepth; ++depth) {
             if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(address)) {
                 std::int64_t offset = 0;
                 const llvm::Value *base =
@@ -1102,23 +1154,19 @@ private:
         return false;
     }
 
+    // A call to guest code (see StackPointerAnalysis::is_guest_call), with
+    // the callee's name in `callee`: empty for an indirect call.
     static bool is_guest_call(const llvm::CallInst &call, std::string &callee) {
-        const llvm::Function *fn = call.getCalledFunction();
-        if (fn == nullptr) return false;
-        llvm::StringRef name = fn->getName();
-        if (name.starts_with("sub_") || name.starts_with("import.")) {
-            callee = name.str();
-            return true;
-        }
-        if (name == llvm::StringRef(lift::runtime::kCallIndirect.data(), lift::runtime::kCallIndirect.size())) {
+        if (!StackPointerAnalysis::is_guest_call(call)) return false;
+        if (is_named(call.getCalledFunction(), lift::runtime::kCallIndirect))
             callee.clear();
-            return true;
-        }
-        return false;
+        else
+            callee = call.getCalledFunction()->getName().str();
+        return true;
     }
 
     std::uint16_t value_bits(const llvm::Value *v, int depth = 0) const {
-        if (depth > 8) return 64;
+        if (depth > kMaxValueDepth) return 64;
         if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
             std::uint16_t bits = 0;
             for (const llvm::Value *in : phi->incoming_values())
@@ -1142,7 +1190,7 @@ private:
         for (std::uint32_t reg : preserved_)
             if (regs.at(reg).kind != RegState::Clean) {
                 facts_.clobbered.insert(reg);
-                if (std::getenv("TAROO_DEBUG_ABI"))
+                if (debug_abi())
                     std::fprintf(stderr, "%s: reg %u kind %d at return\n", fn_.getName().str().c_str(), reg,
                                  static_cast<int>(regs.at(reg).kind));
             }
@@ -1150,7 +1198,7 @@ private:
             const RegState &state = regs.at(ret);
             if (state.kind == RegState::CallResult) {
                 facts_.returns_from[ret].insert(state.callee);
-                std::pair<int, std::string> prior{state.prior, state.prior_callee};
+                PriorState prior{state.prior, state.prior_callee};
                 auto [it, inserted] = facts_.returned_prior[ret].try_emplace(state.callee, prior);
                 if (!inserted && it->second != prior) it->second = {RegState::Dirty, {}};
             }
@@ -1210,7 +1258,7 @@ private:
         for (std::uint32_t reg : tracked_) start[reg] = {};
         in[&fn_.getEntryBlock()] = start;
         // Loops converge within the bound.
-        for (int round = 0; round < 16; ++round) {
+        for (int round = 0; round < kMaxDataflowRounds; ++round) {
             bool changed = false;
             facts_ = {};
             copy_loads_.clear();
@@ -1221,118 +1269,16 @@ private:
                 Regs cur = found->second;
                 for (const llvm::Instruction &inst : *block) {
                     if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-                        auto reg = field_of(load->getPointerOperand());
-                        if (auto it = assumed_.find(load); it != assumed_.end()) {
-                            // An assumed load (see dataflow): flips once.
-                            if (it->second && cur[*reg].kind != RegState::Clean) {
-                                it->second = false;
-                                changed = true;
-                            }
-                        } else if (reg && cur[*reg].kind == RegState::Clean) {
-                            changed |= entry_loads_[*reg].insert(load).second;
-                        }
-                        if (reg && *reg == rets_[0] && cur[*reg].kind == RegState::CallResult)
-                            result_loads_[load] = cur[*reg].callee;
-                        if (reg && cur[*reg].kind == RegState::Set && cur[*reg].copy_of)
-                            copy_loads_[load] = *cur[*reg].copy_of;
+                        changed |= transfer_load(*load, cur);
                     } else if (const auto *set = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
-                        // Merged register writes (`xor r13d, r13d; xor r14d, r14d`): a
-                        // register the fill covers whole holds the fill value (an
-                        // argument set before a call), any other is clobbered.
-                        if (const auto *length = llvm::dyn_cast<llvm::ConstantInt>(set->getLength())) {
-                            std::int64_t offset = 0;
-                            llvm::GetPointerBaseWithConstantOffset(set->getDest(), offset, data_layout_);
-                            const std::uint64_t end = static_cast<std::uint64_t>(offset) + length->getZExtValue();
-                            const auto *fill = llvm::dyn_cast<llvm::ConstantInt>(set->getValue());
-                            for (std::uint32_t reg : fields_covered(set->getDest(), length->getZExtValue(), false)) {
-                                const std::uint64_t bytes = data_layout_.getTypeStoreSize(layout_.field_type(reg));
-                                if (fill == nullptr || !fill->isZero() || layout_.offset_of(reg) + bytes > end ||
-                                    vectors_.contains(reg)) {
-                                    cur[reg] = RegState::of(RegState::Dirty);
-                                    continue;
-                                }
-                                RegState zero = RegState::of(RegState::Set);
-                                zero.bits = 64;
-                                zero.constant = 0;
-                                cur[reg] = zero;
-                            }
-                        }
+                        transfer_memset(*set, cur);
                     } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                        // A store wider than its field writes the following ones too.
-                        for (std::uint32_t reg :
-                             fields_covered(store->getPointerOperand(),
-                                            data_layout_.getTypeStoreSize(store->getValueOperand()->getType()), true))
-                            cur[reg] = RegState::of(RegState::Dirty);
-                        if (auto reg = field_of(store->getPointerOperand())) {
-                            auto vector_bits = preserved_bits_.find(*reg);
-                            if (vector_bits != preserved_bits_.end() &&
-                                low_is_entry(store->getValueOperand(), *reg, vector_bits->second)) {
-                                cur[*reg] = {}; // the preserved low part unchanged
-                            } else if (is_entry_value(store->getValueOperand(), *reg) ||
-                                       is_restore(store->getValueOperand(), *reg) ||
-                                (*reg == rets_[0] && is_stack_reload(store->getValueOperand()))) {
-                                // Unchanged, or the integer return register
-                                // restored from the stack: no result there.
-                                cur[*reg] = {};
-                            } else {
-                                cur[*reg] = set_state(*reg, store->getValueOperand());
-                                std::set<const llvm::Value *> seen;
-                                cur[*reg].maybe_entry = may_be_entry(store->getValueOperand(), *reg, seen);
-                                if (!vectors_.contains(*reg)) cur[*reg].copy_of = entry_copy(store->getValueOperand());
-                                seen.clear();
-                                may_be_results(store->getValueOperand(), seen, cur[*reg].maybe_results);
-                                if (*reg == rets_[0]) sources(store->getValueOperand(), facts_.returned_args);
-                                if (std::ranges::contains(rets_, *reg)) {
-                                    std::uint16_t bits = vectors_.contains(*reg) || *reg != rets_[0]
-                                                             ? float_bits(store->getValueOperand())
-                                                             : value_bits(store->getValueOperand());
-                                    std::uint16_t &widest = facts_.return_bits.try_emplace(*reg, 0).first->second;
-                                    widest = std::max(widest, bits);
-                                }
-                            }
-                        }
+                        transfer_store(*store, cur);
                     } else if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
                         std::string callee;
                         if (is_guest_call(*call, callee)) {
-                            LocalFacts::Call record{callee, {}, {}, stack_arguments(*call), std::nullopt, false};
-                            for (const llvm::Instruction *next = call->getNextNode(); next != nullptr; next = next->getNextNode()) {
-                                if (llvm::isa<llvm::ReturnInst>(next)) {
-                                    record.tail = true;
-                                    break;
-                                }
-                                const auto *marker = llvm::dyn_cast<llvm::CallInst>(next);
-                                if (marker == nullptr || marker->getCalledFunction() == nullptr ||
-                                    marker->getCalledFunction()->getName() !=
-                                        llvm::StringRef(lift::runtime::kReturnSite.data(), lift::runtime::kReturnSite.size()))
-                                    break;
-                            }
-                            if (auto at = stack_.at_calls().find(call); at != stack_.at_calls().end() && at->second.is_const())
-                                record.sp = at->second.value;
-                            for (const auto &[reg, state] : cur) {
-                                if (state.kind == RegState::Clean) record.clean.insert(reg);
-                                if (state.kind == RegState::Set) record.set.emplace(reg, state);
-                            }
-                            facts_.calls.push_back(std::move(record));
-                            const Regs before = cur;
-                            // A register the callee never writes (a stack
-                            // probe keeps them all) holds what it held.
-                            const llvm::Function *target = callee.empty() ? nullptr : call->getCalledFunction();
-                            auto kept = [&](std::uint32_t reg) {
-                                return target != nullptr && stack_.preserves(target, layout_.offset_of(reg));
-                            };
-                            for (auto &[reg, state] : cur)
-                                if (!preserved_.contains(reg) && !kept(reg)) state = RegState::of(RegState::Dirty);
-                            for (std::uint32_t ret : rets_) {
-                                if (kept(ret)) continue;
-                                RegState result = callee.empty() ? RegState::of(RegState::Dirty)
-                                                                 : RegState::of(RegState::CallResult, callee);
-                                result.prior = before.at(ret).kind;
-                                if (result.prior == RegState::CallResult) result.prior_callee = before.at(ret).callee;
-                                cur[ret] = result;
-                            }
-                        } else if (const llvm::Function *fn = call->getCalledFunction();
-                                   fn && fn->getName() == llvm::StringRef(lift::runtime::kReturnSite.data(),
-                                                                         lift::runtime::kReturnSite.size())) {
+                            transfer_guest_call(*call, callee, cur);
+                        } else if (is_named(call->getCalledFunction(), lift::runtime::kReturnSite)) {
                             auto *owner = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
                             if (owner && owner->getZExtValue() == entry_) return_point(cur);
                         }
@@ -1368,6 +1314,129 @@ private:
         return false;
     }
 
+    // A load of a tracked register: an entry load while the register is
+    // Clean, a call's result, or a copy of an argument. Whether the
+    // classification changed (an entry load found, an assumed load flipped).
+    bool transfer_load(const llvm::LoadInst &load, Regs &cur) {
+        bool changed = false;
+        auto reg = field_of(load.getPointerOperand());
+        if (auto it = assumed_.find(&load); it != assumed_.end()) {
+            // An assumed load (see dataflow): flips once.
+            if (it->second && cur[*reg].kind != RegState::Clean) {
+                it->second = false;
+                changed = true;
+            }
+        } else if (reg && cur[*reg].kind == RegState::Clean) {
+            changed |= entry_loads_[*reg].insert(&load).second;
+        }
+        if (reg && *reg == rets_[0] && cur[*reg].kind == RegState::CallResult)
+            result_loads_[&load] = cur[*reg].callee;
+        if (reg && cur[*reg].kind == RegState::Set && cur[*reg].copy_of) copy_loads_[&load] = *cur[*reg].copy_of;
+        return changed;
+    }
+
+    // Merged register writes (`xor r13d, r13d; xor r14d, r14d`): a register
+    // the fill covers whole holds the fill value (an argument set before a
+    // call), any other is clobbered.
+    void transfer_memset(const llvm::MemSetInst &set, Regs &cur) const {
+        const auto *length = llvm::dyn_cast<llvm::ConstantInt>(set.getLength());
+        if (length == nullptr) return;
+        std::int64_t offset = 0;
+        llvm::GetPointerBaseWithConstantOffset(set.getDest(), offset, data_layout_);
+        const std::uint64_t end = static_cast<std::uint64_t>(offset) + length->getZExtValue();
+        const auto *fill = llvm::dyn_cast<llvm::ConstantInt>(set.getValue());
+        for (std::uint32_t reg : fields_covered(set.getDest(), length->getZExtValue(), false)) {
+            const std::uint64_t bytes = data_layout_.getTypeStoreSize(layout_.field_type(reg));
+            if (fill == nullptr || !fill->isZero() || layout_.offset_of(reg) + bytes > end || vectors_.contains(reg)) {
+                cur[reg] = RegState::of(RegState::Dirty);
+                continue;
+            }
+            RegState zero = RegState::of(RegState::Set);
+            zero.bits = 64;
+            zero.constant = 0;
+            cur[reg] = zero;
+        }
+    }
+
+    // A store to a tracked register: unchanged (its entry value written
+    // back or restored), or Set to what the value looks like. Return
+    // registers also record the result's width and where it may come from.
+    void transfer_store(const llvm::StoreInst &store, Regs &cur) {
+        const llvm::Value *value = store.getValueOperand();
+        // A store wider than its field writes the following ones too.
+        for (std::uint32_t reg :
+             fields_covered(store.getPointerOperand(), data_layout_.getTypeStoreSize(value->getType()), true))
+            cur[reg] = RegState::of(RegState::Dirty);
+        auto reg = field_of(store.getPointerOperand());
+        if (!reg) return;
+        auto vector_bits = preserved_bits_.find(*reg);
+        if (vector_bits != preserved_bits_.end() && low_is_entry(value, *reg, vector_bits->second)) {
+            cur[*reg] = {}; // the preserved low part unchanged
+            return;
+        }
+        if (is_entry_value(value, *reg) || is_restore(value, *reg) ||
+            (*reg == rets_[0] && is_stack_reload(value))) {
+            // Unchanged, or the integer return register restored from the
+            // stack: no result there.
+            cur[*reg] = {};
+            return;
+        }
+        cur[*reg] = set_state(*reg, value);
+        std::set<const llvm::Value *> seen;
+        cur[*reg].maybe_entry = may_be_entry(value, *reg, seen);
+        if (!vectors_.contains(*reg)) cur[*reg].copy_of = entry_copy(value);
+        seen.clear();
+        may_be_results(value, seen, cur[*reg].maybe_results);
+        if (*reg == rets_[0]) sources(value, facts_.returned_args);
+        if (std::ranges::contains(rets_, *reg)) {
+            std::uint16_t bits = vectors_.contains(*reg) || *reg != rets_[0] ? float_bits(value) : value_bits(value);
+            std::uint16_t &widest = facts_.return_bits.try_emplace(*reg, 0).first->second;
+            widest = std::max(widest, bits);
+        }
+    }
+
+    // Whether only return-site markers lie between `call` and its block's
+    // `ret`: the function returns right after it.
+    static bool is_tail_call(const llvm::CallInst &call) {
+        for (const llvm::Instruction *next = call.getNextNode(); next != nullptr; next = next->getNextNode()) {
+            if (llvm::isa<llvm::ReturnInst>(next)) return true;
+            const auto *marker = llvm::dyn_cast<llvm::CallInst>(next);
+            if (marker == nullptr || !is_named(marker->getCalledFunction(), lift::runtime::kReturnSite)) return false;
+        }
+        return false;
+    }
+
+    // A guest call (`callee` empty for an indirect one): records the call
+    // site, then clobbers the registers the callee may change and gives the
+    // return registers its result.
+    void transfer_guest_call(const llvm::CallInst &call, const std::string &callee, Regs &cur) {
+        LocalFacts::Call record{callee, {}, {}, stack_arguments(call), std::nullopt, is_tail_call(call)};
+        if (auto at = stack_.at_calls().find(&call); at != stack_.at_calls().end() && at->second.is_const())
+            record.sp = at->second.value;
+        for (const auto &[reg, state] : cur) {
+            if (state.kind == RegState::Clean) record.clean.insert(reg);
+            if (state.kind == RegState::Set) record.set.emplace(reg, state);
+        }
+        facts_.calls.push_back(std::move(record));
+        const Regs before = cur;
+        // A register the callee never writes (a stack probe keeps them all)
+        // holds what it held.
+        const llvm::Function *target = callee.empty() ? nullptr : call.getCalledFunction();
+        auto kept = [&](std::uint32_t reg) {
+            return target != nullptr && stack_.preserves(target, layout_.offset_of(reg));
+        };
+        for (auto &[reg, state] : cur)
+            if (!preserved_.contains(reg) && !kept(reg)) state = RegState::of(RegState::Dirty);
+        for (std::uint32_t ret : rets_) {
+            if (kept(ret)) continue;
+            RegState result =
+                callee.empty() ? RegState::of(RegState::Dirty) : RegState::of(RegState::CallResult, callee);
+            result.prior = before.at(ret).kind;
+            if (result.prior == RegState::CallResult) result.prior_callee = before.at(ret).callee;
+            cur[ret] = result;
+        }
+    }
+
     const llvm::Function &fn_;
     std::uint64_t entry_;
     const lift::StateLayout &layout_;
@@ -1393,6 +1462,41 @@ private:
     std::map<const llvm::LoadInst *, std::pair<std::uint32_t, std::int64_t>> copy_loads_;
     LocalFacts facts_;
 };
+
+// A prototype's parameter list, in `cc`'s order. Win64 is positional: slot i
+// is the i-th integer argument register or, when `use_float(i)`, the i-th
+// vector one. SysV / AAPCS64 list the integer registers, then the vector
+// ones. Registers count up to the last one used (`count_used(regs)` gives
+// how many of `regs` that is), or all integer ones when stack parameters
+// follow: from the first stack parameter up to `last_stack`, one 8-byte slot
+// each, with the width `stack_bits` records (a slot never seen is 64-bit).
+template <class CountUsed, class UseFloat, class MakeParam>
+std::vector<Param> layout_params(CallingConv cc, const std::vector<std::uint32_t> &args,
+                                 const std::vector<std::uint32_t> &fargs, CountUsed count_used, UseFloat use_float,
+                                 MakeParam make_param, std::optional<std::int64_t> last_stack,
+                                 const std::map<std::int64_t, std::uint16_t> &stack_bits) {
+    std::vector<Param> out;
+    const bool on_stack = last_stack.has_value();
+    if (cc == CallingConv::Win64) {
+        // One sequence of slots: slot i is rcx/rdx/r8/r9 or xmm0-3; stack
+        // parameters come after all four.
+        std::size_t count = on_stack ? args.size() : std::max(count_used(args), count_used(fargs));
+        for (std::size_t i = 0; i < count; ++i)
+            out.push_back(use_float(i) ? make_param(fargs[i]) : make_param(args[i]));
+    } else {
+        std::size_t ints = on_stack ? args.size() : count_used(args);
+        for (std::size_t i = 0; i < ints; ++i) out.push_back(make_param(args[i]));
+        for (std::size_t i = 0, n = count_used(fargs); i < n; ++i) out.push_back(make_param(fargs[i]));
+    }
+    if (on_stack)
+        for (std::int64_t offset = first_stack_param_offset(cc); offset <= *last_stack; offset += 8) {
+            Param p = param_of(0, 64);
+            if (auto bits = stack_bits.find(offset); bits != stack_bits.end()) p.bits = bits->second <= 32 ? 32 : 64;
+            p.stack_offset = offset;
+            out.push_back(p);
+        }
+    return out;
+}
 
 } // namespace
 
@@ -1460,7 +1564,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
     // and return values passed through from (tail) callees.
     std::map<std::uint64_t, std::map<std::int64_t, std::uint16_t>> stack_params;
     for (const auto &[entry, facts] : local) stack_params[entry] = facts.stack_params;
-    const std::int64_t first_stack = cc == CallingConv::Win64 ? 0x28 : cc == CallingConv::SysV64 ? 8 : 0;
+    const std::int64_t first_stack = first_stack_param_offset(cc);
     // Variadic callees: the stack arguments their call sites write.
     std::map<std::uint64_t, std::int64_t> variadic_top;
     for (const auto &[caller, facts] : local)
@@ -1509,7 +1613,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                 auto from = facts.returned_prior.find(reg);
                 if (!transparent[entry].contains(reg) || from == facts.returned_prior.end()) continue;
                 for (const auto &[name, prior] : from->second)
-                    if (!never_returns(name) && (prior.first != RegState::Clean || !keeps(name, reg))) {
+                    if (!never_returns(name) && (prior.kind != RegState::Clean || !keeps(name, reg))) {
                         transparent[entry].erase(reg);
                         changed = true;
                         break;
@@ -1559,7 +1663,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
         if (written(facts, reg)) return true;
         auto from = facts.returned_prior.find(reg);
         return from != facts.returned_prior.end() && std::ranges::any_of(from->second, [&](const auto &callee) {
-                   int kind = callee.second.first;
+                   RegState::Kind kind = callee.second.kind;
                    return (kind == RegState::Set || kind == RegState::Dirty) && keeps(callee.first, reg) &&
                           !never_returns(callee.first) && !returns_value(callee.first);
                });
@@ -1703,29 +1807,11 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                     if (auto it = e.reg_sites.find(regs[i]); it != e.reg_sites.end() && often(it->second)) count = i + 1;
                 return count;
             };
-            std::int64_t last_stack = -1;
+            std::optional<std::int64_t> last_stack;
             for (const auto &[offset, count] : e.stack_sites)
-                if (often(count)) last_stack = std::max(last_stack, offset);
-            const bool on_stack = last_stack >= 0;
-            if (cc == CallingConv::Win64) {
-                std::size_t count = on_stack ? args.size() : std::max(last_set(args), last_set(fargs));
-                for (std::size_t i = 0; i < count; ++i)
-                    sig.params.push_back(e.regs.contains(fargs[i]) && !e.regs.contains(args[i]) ? param(fargs[i])
-                                                                                               : param(args[i]));
-            } else {
-                std::size_t ints = on_stack ? args.size() : last_set(args);
-                for (std::size_t i = 0; i < ints; ++i) sig.params.push_back(param(args[i]));
-                for (std::size_t i = 0, n = last_set(fargs); i < n; ++i) sig.params.push_back(param(fargs[i]));
-            }
-            if (on_stack) {
-                std::int64_t first = cc == CallingConv::Win64 ? 0x28 : cc == CallingConv::SysV64 ? 8 : 0;
-                for (std::int64_t offset = first; offset <= last_stack; offset += 8) {
-                    Param p = param_of(0, 64);
-                    if (auto bits = e.stack.find(offset); bits != e.stack.end()) p.bits = bits->second <= 32 ? 32 : 64;
-                    p.stack_offset = offset;
-                    sig.params.push_back(p);
-                }
-            }
+                if (often(count)) last_stack = std::max(last_stack.value_or(offset), offset);
+            auto use_float = [&](std::size_t i) { return e.regs.contains(fargs[i]) && !e.regs.contains(args[i]); };
+            sig.params = layout_params(cc, args, fargs, last_set, use_float, param, last_stack, e.stack);
             if (e.result_used) {
                 sig.ret = param_of(ret, 64);
                 sig.ret->pointer = e.result_pointer;
@@ -1734,7 +1820,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
             import_sigs[name] = std::move(sig);
         }
     }
-    for (int round = 0; round < 32; ++round) {
+    for (int round = 0; round < kMaxInterproceduralRounds; ++round) {
         bool changed = false;
         for (const auto &[entry, facts] : local) {
             // Results passed through from a (tail) callee: evidence that
@@ -1812,7 +1898,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                         f.offset = wrapping_add(f.offset, offset);
                         merged.push_back(f);
                     }
-                    merged = Scanner::merge_fields(std::move(merged));
+                    merged = normalize_fields(std::move(merged));
                     if (inserted || merged != mine->second) {
                         mine->second = std::move(merged);
                         changed = true;
@@ -1825,7 +1911,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                     auto [mine, inserted] = pointers[entry].try_emplace(reg);
                     std::vector<FieldAccess> merged = mine->second;
                     merged.insert(merged.end(), fields.begin(), fields.end());
-                    merged = Scanner::merge_fields(std::move(merged));
+                    merged = normalize_fields(std::move(merged));
                     if (inserted || merged != mine->second) {
                         mine->second = std::move(merged);
                         changed = true;
@@ -1841,7 +1927,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                     std::set<std::string> sources = from_set->second;
                     if (auto prior = facts.returned_prior.find(reg); prior != facts.returned_prior.end())
                         for (const auto &[name, before] : prior->second)
-                            if (before.first == RegState::CallResult && keeps(name, reg)) sources.insert(before.second);
+                            if (before.kind == RegState::CallResult && keeps(name, reg)) sources.insert(before.callee);
                     for (const std::string &from : sources) {
                         auto callee = by_name.find(from);
                         // Imports are assumed to return an integer.
@@ -1909,31 +1995,11 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                 if (params[entry].contains(regs[i])) count = i + 1;
             return count;
         };
-        const std::map<std::int64_t, std::uint16_t> &mine = stack_params[entry];
-        const bool on_stack = !mine.empty();
-        if (cc == CallingConv::Win64) {
-            // One sequence of slots: slot i is rcx/rdx/r8/r9 or xmm0-3; stack
-            // parameters come after all four.
-            std::size_t count = on_stack ? args.size() : std::max(last_used(args), last_used(fargs));
-            for (std::size_t i = 0; i < count; ++i)
-                sig.params.push_back(params[entry].contains(fargs[i]) ? param(fargs[i]) : param(args[i]));
-        } else {
-            std::size_t ints = on_stack ? args.size() : last_used(args);
-            for (std::size_t i = 0; i < ints; ++i) sig.params.push_back(param(args[i]));
-            for (std::size_t i = 0, n = last_used(fargs); i < n; ++i) sig.params.push_back(param(fargs[i]));
-        }
         // Stack parameters: every slot up to the last one read.
-        if (on_stack) {
-            std::int64_t first = cc == CallingConv::Win64 ? 0x28 : cc == CallingConv::SysV64 ? 8 : 0;
-            std::int64_t last = mine.rbegin()->first;
-            for (std::int64_t offset = first; offset <= last; offset += 8) {
-                Param p = param_of(0, 64);
-                if (auto bits = mine.find(offset); bits != mine.end())
-                    p.bits = bits->second <= 32 ? 32 : 64;
-                p.stack_offset = offset;
-                sig.params.push_back(p);
-            }
-        }
+        const std::map<std::int64_t, std::uint16_t> &mine = stack_params[entry];
+        sig.params = layout_params(
+            cc, args, fargs, last_used, [&](std::size_t i) { return params[entry].contains(fargs[i]); }, param,
+            mine.empty() ? std::nullopt : std::optional(mine.rbegin()->first), mine);
         sig.variadic = variadic[entry];
         if (auto it = forwarded.find(entry); it != forwarded.end())
             for (std::uint32_t reg : it->second)
