@@ -143,7 +143,6 @@ std::vector<discover::ExceptionHandler> handlers_of(const discover::Program &pro
 
 } // namespace
 
-#ifdef _WIN32
 // SEH scope tables: __except blocks become block entries of their function,
 // filters and __finally handlers functions of their own.
 TEST(ExceptionHandlers, SehScopeTable) {
@@ -192,7 +191,6 @@ TEST(ExceptionHandlers, CxxFrameHandler3) {
     ASSERT_EQ(cleanups.size(), 1u);
     EXPECT_NE(program->function(cleanups[0].target), nullptr);
 }
-#endif
 
 // Itanium LSDA: landing pads are block entries of their function.
 TEST(ExceptionHandlers, LsdaLandingPads) {

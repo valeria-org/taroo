@@ -69,7 +69,7 @@ devirtualization (stages 1, 2 and 6). Stage 7 checks both.
 | Ninja | any recent | |
 | Clang | 21 | `clang-cl` on Windows, `clang`/`clang++` on Linux. The tests also need `clang` to cross-compile their fixtures. |
 | LLD | 21 | `lld-link`, `ld.lld` and `ld64.lld`, for the test fixtures. |
-| LLVM | 21.x | The development package (CMake config files). The tests also use `llvm-lipo` and `llvm-objcopy`. |
+| LLVM | 21.x | The development package (CMake config files). The tests also use `llvm-lipo` and `llvm-objcopy`, and off Windows `llvm-dlltool`. |
 | Rust and Cargo | 1.100 or newer | Builds Architectura and bitwright. CMake checks the version. |
 | Git | any | CMake fetches Architectura, bitwright and GoogleTest. |
 | Python 3 | 3.9 or newer | Only for the `devirt.*` tests and the scripts in `tools/`. Standard library only. |
@@ -185,9 +185,11 @@ macOS has no preset. Configure it like Linux, but without a preset: pass
 - **`cli.*`**, smoke tests of the `taroo` command line.
 - **`devirt.*`**, Python end-to-end tests of the devirtualization tools.
 
-Some tests only run on Windows, because their fixtures link against
-Windows SDK libraries (`kernel32.lib`, the MSVC runtime) or run Win64 code
-natively. A few tests skip themselves when an optional piece is missing:
+Some tests only run on Windows, because they run Win64 code natively. PE
+fixtures that import from `kernel32.dll` or the MSVC runtime link the Windows
+SDK's import libraries on Windows; elsewhere `llvm-dlltool` builds stand-ins
+from `tests/fixtures/implib/*.def`, so the tests that only analyze them run
+everywhere. A few tests skip themselves when an optional piece is missing:
 Z3, a Windows system DLL, a corpus named by an environment variable, or an
 instruction Architectura cannot lift yet.
 

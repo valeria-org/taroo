@@ -1,0 +1,10 @@
+; Import stubs for the PE fixtures when not building on Windows (see
+; tests/CMakeLists.txt): the vcruntime names seh.c and cxx_eh.cpp need.
+; The type_info vftable is imported as code, so the RTTI descriptors point
+; at its thunk; the fixtures are only analyzed, never run.
+LIBRARY vcruntime140.dll
+EXPORTS
+    __C_specific_handler
+    __CxxFrameHandler3
+    _CxxThrowException
+    ??_7type_info@@6B@

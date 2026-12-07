@@ -158,7 +158,6 @@ TEST(Analysis, ImportCallsAreNamed) {
     EXPECT_NE(lifted->module->getFunction("import.ext_func"), nullptr);
 }
 
-#if defined(_WIN32)
 // Calls and tail calls through the ExitProcess import slot end the path: the
 // callers are noreturn and the code after the call is not translated.
 TEST(Analysis, NoreturnImportThroughIat) {
@@ -211,7 +210,6 @@ TEST(Analysis, ImportTailCallThroughIat) {
     ASSERT_TRUE(facts.functions.at(pid).signature);
     EXPECT_TRUE(facts.functions.at(pid).signature->ret.has_value()); // imports return values
 }
-#endif
 
 // Pointer parameters with their field accesses, pointers forwarded to
 // callees, pointer results from callers' dereferences, and `return a`.
@@ -301,12 +299,7 @@ TEST_P(ArgFixtures, StackParamsVariadicsAndImports) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Fixtures, ArgFixtures,
-                         ::testing::Values("args-x64.so"
-#ifdef _WIN32
-                                           ,
-                                           "args-x64.dll"
-#endif
-                                           ),
+                         ::testing::Values("args-x64.so", "args-x64.dll"),
                          [](const auto &info) {
                              std::string name = info.param;
                              for (char &c : name)
@@ -399,13 +392,7 @@ TEST(Analysis, AbiConformance) {
     EXPECT_TRUE(copy.params[1].pointer);
     // The fixtures compiled by clang conform (floats: fl_pressure keeps
     // doubles in xmm6.. across a call, saving and restoring them).
-    // args-x64.dll links kernel32.lib, so it is built on Windows only.
-    for (const char *fixture : {"program-x64.dll", "types-x64.dll", "floats-x64.dll"
-#ifdef _WIN32
-                                ,
-                                "args-x64.dll"
-#endif
-         }) {
+    for (const char *fixture : {"program-x64.dll", "types-x64.dll", "floats-x64.dll", "args-x64.dll"}) {
         image::BinaryImage other = load_fixture(fixture);
         auto p = discover::discover_program(other);
         ASSERT_TRUE(p);

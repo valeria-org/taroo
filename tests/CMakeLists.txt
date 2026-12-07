@@ -43,14 +43,15 @@ file(MAKE_DIRECTORY "${_fixture_dir}")
 set(_fixtures)
 # Cross-compile tests/fixtures/<source> at -O<opt> for <triple> into
 # ${_fixture_dir}/<output> and append it to _fixtures. Remaining arguments
-# are extra clang flags (link mode, exports, libraries).
+# are extra clang flags (link mode, exports, libraries); files in
+# _fixture_deps, when set, are extra dependencies (import libraries).
 function(taroo_fixture_from output triple opt source)
     set(out "${_fixture_dir}/${output}")
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}")
     add_custom_command(OUTPUT "${out}"
         COMMAND "${TAROO_CLANG}" --target=${triple} -O${opt} -nostdlib ${_fixture_link} ${ARGN}
                 -o "${out}" "${src}"
-        DEPENDS "${src}"
+        DEPENDS "${src}" ${_fixture_deps}
         COMMENT "Building fixture ${output}"
         VERBATIM)
     set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
@@ -77,32 +78,48 @@ taroo_program_fixture(program-x64.so x86_64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
 taroo_program_fixture(program-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noentry)
-# imports.c: IAT tail call (links kernel32.lib from the Windows SDK).
-if(WIN32)
-    add_custom_command(OUTPUT "${_fixture_dir}/imports-x64.dll"
-        COMMAND "${TAROO_CLANG}" --target=x86_64-pc-windows-msvc -O2 -nostdlib ${_fixture_link} -shared
-                -Wl,-noentry -o "${_fixture_dir}/imports-x64.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c" -lkernel32
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c"
-        COMMENT "Building fixture imports-x64.dll"
-        VERBATIM)
-    list(APPEND _fixtures "${_fixture_dir}/imports-x64.dll")
-endif()
 # callbacks.c: function pointers in registers (dispatcher).
 foreach(fixture IN ITEMS "callbacks-x64.so;x86_64-linux-gnu;-fPIC;-shared"
                          "callbacks-x64.dll;x86_64-pc-windows-msvc;-shared;-Wl,-noentry")
     list(POP_FRONT fixture output triple)
     taroo_fixture_from(${output} ${triple} 2 callbacks.c ${fixture})
 endforeach()
-# seh.c / cxx_eh.cpp: handlers only unwind data reaches (x86-64). The PE
-# builds import __C_specific_handler / __CxxFrameHandler3 from the SDK's
-# vcruntime.
-taroo_eh_fixture(cxx_eh-x64.so x86_64-linux-gnu cxx_eh.cpp -fPIC -shared)
+# PE fixtures that import from system DLLs (imports.c, seh.c, cxx_eh.cpp,
+# args.c) link the Windows SDK's import libraries on Windows. Elsewhere they
+# link stubs llvm-dlltool builds from tests/fixtures/implib/*.def, which is
+# enough: off Windows these fixtures are only analyzed, never run.
+set(_pe_import_libs)
+set(_pe_import_deps)
 if(WIN32)
-    taroo_eh_fixture(seh-x64.dll x86_64-pc-windows-msvc seh.c -shared -Wl,-noentry -lvcruntime)
-    taroo_eh_fixture(cxx_eh-x64.dll x86_64-pc-windows-msvc cxx_eh.cpp -shared -Wl,-noentry
-                     -lvcruntime -lmsvcrt -lucrt)
+    set(_pe_cxx_libs -lvcruntime -lmsvcrt -lucrt)
+else()
+    find_program(TAROO_DLLTOOL llvm-dlltool HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}" REQUIRED)
+    set(_implib_dir "${CMAKE_CURRENT_BINARY_DIR}/implib")
+    file(MAKE_DIRECTORY "${_implib_dir}")
+    foreach(lib IN ITEMS kernel32 vcruntime)
+        set(def "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/implib/${lib}.def")
+        add_custom_command(OUTPUT "${_implib_dir}/${lib}.lib"
+            COMMAND "${TAROO_DLLTOOL}" -m i386:x86-64 -d "${def}" -l "${_implib_dir}/${lib}.lib"
+            DEPENDS "${def}"
+            COMMENT "Building import stubs ${lib}.lib"
+            VERBATIM)
+        list(APPEND _pe_import_deps "${_implib_dir}/${lib}.lib")
+    endforeach()
+    set(_pe_import_libs "-L${_implib_dir}")
+    set(_pe_cxx_libs -lvcruntime)
 endif()
+# imports.c: IAT calls and tail calls.
+# seh.c / cxx_eh.cpp: handlers only unwind data reaches (x86-64); the PE
+# builds import __C_specific_handler / __CxxFrameHandler3.
+taroo_eh_fixture(cxx_eh-x64.so x86_64-linux-gnu cxx_eh.cpp -fPIC -shared)
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(imports-x64.dll x86_64-pc-windows-msvc imports.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32)
+taroo_eh_fixture(seh-x64.dll x86_64-pc-windows-msvc seh.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lvcruntime)
+taroo_eh_fixture(cxx_eh-x64.dll x86_64-pc-windows-msvc cxx_eh.cpp -shared -Wl,-noentry
+                 ${_pe_import_libs} ${_pe_cxx_libs})
+set(_fixture_deps)
 # floats.c: FP arguments and results (signature recovery).
 taroo_eh_fixture(floats-x64.so x86_64-linux-gnu floats.c -fPIC -shared)
 taroo_eh_fixture(floats-x64.dll x86_64-pc-windows-msvc floats.c -shared -Wl,-noentry)
@@ -111,9 +128,10 @@ taroo_eh_fixture(types-x64.so x86_64-linux-gnu types.c -fPIC -shared)
 taroo_eh_fixture(types-x64.dll x86_64-pc-windows-msvc types.c -shared -Wl,-noentry)
 # args.c: stack parameters, variadics, import prototypes from call sites.
 taroo_eh_fixture(args-x64.so x86_64-linux-gnu args.c -fPIC -shared)
-if(WIN32)
-    taroo_eh_fixture(args-x64.dll x86_64-pc-windows-msvc args.c -shared -Wl,-noentry -lkernel32)
-endif()
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(args-x64.dll x86_64-pc-windows-msvc args.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32)
+set(_fixture_deps)
 # stale_bound.s: a jump-table bound invalidated by an edge found later.
 taroo_eh_fixture(stale_bound-x64.dll x86_64-pc-windows-msvc stale_bound.s -shared -Wl,-noentry
                  -Wl,-export:stale)
