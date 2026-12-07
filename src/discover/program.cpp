@@ -6,12 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
+#include <set>
 
 namespace taroo::discover {
 
 bool is_noreturn_import(std::string_view name) noexcept {
-    // Mach-O symbols carry a leading underscore.
-    if (name.starts_with("_") && !name.starts_with("__")) name.remove_prefix(1);
     static constexpr std::array<std::string_view, 33> names{
         "exit",           "_exit",           "_Exit",          "abort",
         "quick_exit",     "ExitProcess",     "ExitThread",     "FatalExit",
@@ -24,7 +24,11 @@ bool is_noreturn_import(std::string_view name) noexcept {
         "_invalid_parameter_noinfo_noreturn", "_invoke_watson", "_exit_app",
         "RaiseFailFastException", "RtlRaiseStatus", "RtlFailFast", "__report_rangecheckfailure",
     };
-    return std::ranges::find(names, name) != names.end();
+    auto listed = [](std::string_view n) { return std::ranges::find(names, n) != names.end(); };
+    // PE and ELF import the C name as is ("_CxxThrowException", "_exit").
+    if (listed(name)) return true;
+    // Mach-O prepends one '_' to every C symbol ("___cxa_throw", "__exit").
+    return name.starts_with('_') && listed(name.substr(1));
 }
 
 const FunctionInfo *Program::function(std::uint64_t entry) const {
@@ -121,12 +125,16 @@ public:
         if (!image_.is_executable(entry)) return;
         // Out-of-line pieces of a function are its blocks, not functions.
         if (by != FoundBy::Seed && image_.chunk_at(entry) != nullptr) return;
+        // Past the cap new addresses are dropped (not kept as never-analysed
+        // entries that would also bound refine()'s scopes); known functions
+        // still record how else they were found.
+        if (!functions_.contains(entry) && functions_.size() >= options_.max_functions) return;
         auto [it, inserted] = functions_.try_emplace(entry);
         FunctionInfo &info = it->second;
         info.entry = entry;
         info.found_by |= static_cast<std::uint32_t>(by);
         info.seed_sources |= seed_sources;
-        if (inserted && functions_.size() <= options_.max_functions) queue_.push_back(entry);
+        if (inserted) queue_.push_back(entry);
     }
 
     // Processes the queue breadth-first: each wave's CFGs are recovered in
@@ -366,21 +374,47 @@ std::optional<Handle> written(const sem::FragmentRef &fragment, std::uint32_t re
     return out;
 }
 
+// How many instructions before a TerminateProcess call are searched for the
+// handle argument (the setup is normally right before the call).
+constexpr int kTerminateTraceSteps = 16;
+
 bool terminates_self(const image::BinaryImage &image, const FunctionInfo &info, std::uint64_t site) {
     if (image.arch() != Arch::X86_64 || !info.cfg) return false;
     const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
     auto rax = file.find("rax"), rcx = file.find("rcx");
     if (!rax || !rcx) return false;
-    std::map<std::uint64_t, sem::FragmentRef> by_end;
-    for (sem::Block block : info.cfg->blocks())
+    const sem::Function &cfg = *info.cfg;
+    // Every instruction by its end address, with the block holding it.
+    struct Placed {
+        sem::FragmentRef fragment;
+        std::uint32_t block;
+    };
+    std::map<std::uint64_t, Placed> by_end;
+    // Block start -> block, and each block's CFG predecessors.
+    std::map<std::uint64_t, std::uint32_t> block_at;
+    std::map<std::uint32_t, std::set<std::uint32_t>> predecessors;
+    for (sem::Block block : cfg.blocks()) {
+        block_at.emplace(block.start_address(), block.id());
         for (sem::FragmentRef fragment : block.fragments())
-            if (auto address = fragment.address()) by_end.emplace(*address + fragment.length(), fragment);
+            if (auto address = fragment.address())
+                by_end.emplace(*address + fragment.length(), Placed{fragment, block.id()});
+        for (archsem::CfgTarget target : block.terminator().targets())
+            if (auto to = target.block()) predecessors[*to].insert(block.id());
+    }
     std::uint32_t tracked = *rcx;
     std::uint64_t at = site;
-    for (int step = 0; step < 16; ++step) {
+    for (int step = 0; step < kTerminateTraceSteps; ++step) {
         auto it = by_end.find(at);
         if (it == by_end.end()) return false;
-        const sem::FragmentRef &fragment = it->second;
+        // Stepping back over a block start: the instruction physically
+        // before it must be the block's only way in (a fall-through or a
+        // call's return), not one of several paths joining there.
+        if (auto start = block_at.find(at); start != block_at.end()) {
+            const std::set<std::uint32_t> &from = predecessors[start->second];
+            if (start->second == cfg.entry_block() || from.size() != 1 || *from.begin() != it->second.block)
+                return false;
+        }
+        const sem::FragmentRef &fragment = it->second.fragment;
         at = *fragment.address();
         if (fragment.flow() == archsem::Flow::Call || fragment.flow() == archsem::Flow::IndirectCall) {
             if (tracked != *rax) return false;

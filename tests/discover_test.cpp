@@ -270,3 +270,14 @@ TEST(JumpTableClosure, StaleBoundIsDropped) {
     EXPECT_EQ(info->jump_tables.at(table2).size(), 2u);
     EXPECT_TRUE(info->closure_stable);
 }
+
+// Noreturn imports match by their exact name (PE / ELF keep the C name's own
+// underscores) or with the one '_' Mach-O prepends removed.
+TEST(NoreturnImports, MatchesExactAndMachOUnderscoredNames) {
+    for (const char *name : {"exit", "_exit", "__exit", "_Exit", "abort", "_abort", "_CxxThrowException",
+                             "_invalid_parameter_noinfo_noreturn", "_amsg_exit", "__cxa_throw", "___cxa_throw",
+                             "___stack_chk_fail", "ExitProcess", "_longjmp"})
+        EXPECT_TRUE(discover::is_noreturn_import(name)) << name;
+    for (const char *name : {"printf", "_printf", "CxxThrowException", "Exit", "", "_"})
+        EXPECT_FALSE(discover::is_noreturn_import(name)) << name;
+}
