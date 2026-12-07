@@ -176,7 +176,8 @@ class LLVM:
                 # otherwise compare the full definitions.
                 seen = cache[at][0]
                 if seen[0] is node and seen[1] is expr.inputs.get(at): continue
-                if (record_key(seen[0], NODE_FIELDS, ()), record_key(seen[1], INPUT_FIELDS, ())) !=                         (record_key(node, NODE_FIELDS, ()), record_key(expr.inputs.get(at), INPUT_FIELDS, ())):
+                if ((record_key(seen[0], NODE_FIELDS, ()), record_key(seen[1], INPUT_FIELDS, ())) !=
+                        (record_key(node, NODE_FIELDS, ()), record_key(expr.inputs.get(at), INPUT_FIELDS, ()))):
                     raise ValueError("inconsistent node ID inside outcome")
                 continue
             signature = (node, expr.inputs.get(at))
@@ -913,7 +914,8 @@ def lower(program, entry_mode="symbolic", project=False, observation="return", m
                         value = llvm.expression(expr, memory, cache, facts)
                         for address, byte in zip(range(at, at + size), llvm.bytes(value, expr.nodes[expr.root]["width"], size)):
                             if address in written_by_call and address not in read_by_call: continue  # only the callee's output
-                            if after is not None and address not in after and address not in read_by_call and                                     address not in frame_bytes: continue
+                            if (after is not None and address not in after and address not in read_by_call
+                                    and address not in frame_bytes): continue
                             updates[address] = byte
                 for at, size, expr in effects:
                     if after is not None and not set(range(at, at + size)) & after: continue

@@ -1,4 +1,14 @@
+# Command-line drivers built on the taroo libraries in src/:
+#   taroo            general CLI (lift, clean, discover, live replay, ...)
+#   taroo-vmcfg      guest-CFG recovery and per-block semantic export
+#   taroo-vm-memory  re-replay of a saved export with ordered memory traces
+#   taroo-irclean    MBA/predicate cleanup of recovered LLVM IR
+#   taroo-ir-to-c    fail-closed C23 emission from clean scalar IR
+#   taroo-vmpcheck   manual corpus smoke test against source oracles
+# The Python pipeline scripts in this directory need no build step.
 add_executable(taroo-cli taroo-cli/main.cpp)
+# System SHA-256 (BCrypt on Windows, OpenSSL elsewhere when found) for
+# frontier_hash.hpp; LLVM 21's SHA256 is wrong for inputs of 512 MiB or more.
 add_library(taroo-cli-hash INTERFACE)
 if(WIN32)
     target_link_libraries(taroo-cli-hash INTERFACE bcrypt)

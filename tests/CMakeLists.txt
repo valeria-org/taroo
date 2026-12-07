@@ -1,3 +1,8 @@
+# taroo's test suite:
+#  - cross-compiled C/asm fixtures (ELF, PE, Mach-O; x86-64 and arm64) built
+#    with clang and lld into ${_fixture_dir};
+#  - one GoogleTest binary, taroo-tests, over the libraries in src/;
+#  - CLI smoke tests and the Python end-to-end tests of the tools/ pipeline.
 include(FetchContent)
 
 set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
@@ -33,20 +38,34 @@ endforeach()
 list(REMOVE_DUPLICATES _lld_dirs)
 list(TRANSFORM _lld_dirs PREPEND "-B" OUTPUT_VARIABLE _fixture_link)
 list(PREPEND _fixture_link -fuse-ld=lld)
-set(_fixture_src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample.c")
 set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 file(MAKE_DIRECTORY "${_fixture_dir}")
 set(_fixtures)
-function(taroo_fixture output triple)
+# Cross-compile tests/fixtures/<source> at -O<opt> for <triple> into
+# ${_fixture_dir}/<output> and append it to _fixtures. Remaining arguments
+# are extra clang flags (link mode, exports, libraries).
+function(taroo_fixture_from output triple opt source)
     set(out "${_fixture_dir}/${output}")
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O1 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${_fixture_src}"
-        DEPENDS "${_fixture_src}"
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O${opt} -nostdlib ${_fixture_link} ${ARGN}
+                -o "${out}" "${src}"
+        DEPENDS "${src}"
         COMMENT "Building fixture ${output}"
         VERBATIM)
     set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
 endfunction()
+# Shorthands. Macros, so taroo_fixture_from's PARENT_SCOPE update of
+# _fixtures reaches this directory scope.
+macro(taroo_fixture output triple)                 # sample.c at -O1
+    taroo_fixture_from(${output} ${triple} 1 sample.c ${ARGN})
+endmacro()
+macro(taroo_program_fixture output triple)         # program.c at -O2
+    taroo_fixture_from(${output} ${triple} 2 program.c ${ARGN})
+endmacro()
+macro(taroo_eh_fixture output triple source)       # any source at -O2
+    taroo_fixture_from(${output} ${triple} 2 ${source} ${ARGN})
+endmacro()
 taroo_fixture(sample-x64.so x86_64-linux-gnu -fPIC -shared)
 taroo_fixture(sample-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_fixture(sample-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
@@ -54,16 +73,6 @@ taroo_fixture(sample-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noentry)
 taroo_fixture(sample-x64.dylib x86_64-apple-macos11 -shared -Wl,-undefined,dynamic_lookup)
 taroo_fixture(sample-a64.dylib arm64-apple-macos11 -shared -Wl,-undefined,dynamic_lookup)
 # program.c: switch tables, function pointers, noreturn, recursion (-O2).
-function(taroo_program_fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
-endfunction()
 taroo_program_fixture(program-x64.so x86_64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
@@ -83,28 +92,11 @@ endif()
 foreach(fixture IN ITEMS "callbacks-x64.so;x86_64-linux-gnu;-fPIC;-shared"
                          "callbacks-x64.dll;x86_64-pc-windows-msvc;-shared;-Wl,-noentry")
     list(POP_FRONT fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    list(APPEND _fixtures "${out}")
+    taroo_fixture_from(${output} ${triple} 2 callbacks.c ${fixture})
 endforeach()
 # seh.c / cxx_eh.cpp: handlers only unwind data reaches (x86-64). The PE
 # builds import __C_specific_handler / __CxxFrameHandler3 from the SDK's
 # vcruntime.
-function(taroo_eh_fixture output triple source)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
-endfunction()
 taroo_eh_fixture(cxx_eh-x64.so x86_64-linux-gnu cxx_eh.cpp -fPIC -shared)
 if(WIN32)
     taroo_eh_fixture(seh-x64.dll x86_64-pc-windows-msvc seh.c -shared -Wl,-noentry -lvcruntime)
@@ -161,14 +153,7 @@ taroo_eh_fixture(flatten-x64.dll x86_64-pc-windows-msvc flatten.c -shared -Wl,-n
 foreach(fixture IN ITEMS "strings-x64.so;x86_64-linux-gnu;-fPIC;-shared"
                          "strings-x64.dll;x86_64-pc-windows-msvc;-shared;-Wl,-noentry")
     list(POP_FRONT fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    list(APPEND _fixtures "${out}")
+    taroo_fixture_from(${output} ${triple} 2 strings.c ${fixture})
 endforeach()
 add_custom_command(OUTPUT "${_fixture_dir}/sample-fat.dylib"
     COMMAND "${TAROO_LIPO}" -create "${_fixture_dir}/sample-x64.dylib"
@@ -241,10 +226,10 @@ add_executable(taroo-tests
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
     taroo::analysis taroo::devirt taroo::bitwright GTest::gtest_main)
-if(TARGET taroo-cli-hash)
-    target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
-    target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
-endif()
+# tools/ (added before tests/) always defines taroo-cli-hash; the test skips
+# itself when no SHA-256 provider is available.
+target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
+target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
 target_compile_definitions(taroo-tests PRIVATE TAROO_FIXTURE_DIR="${_fixture_dir}")
 add_dependencies(taroo-tests taroo_fixtures)
 
@@ -302,12 +287,10 @@ if(Python3_Interpreter_FOUND)
         --clang "${TAROO_CLANG}" --work "${CMAKE_CURRENT_BINARY_DIR}/block-lowering"
         --ir-to-c "$<TARGET_FILE:taroo-ir-to-c>" --irclean "$<TARGET_FILE:taroo-irclean>"
         --bitwright "${TAROO_WITH_BITWRIGHT}")
-    if(TARGET taroo-cli)
-        add_test(NAME devirt.live_replay COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/live_replay_test.py"
-            --taroo "$<TARGET_FILE:taroo-cli>" --clang "${TAROO_CLANG}"
-            --work "${CMAKE_CURRENT_BINARY_DIR}/live-replay")
-    endif()
+    add_test(NAME devirt.live_replay COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/live_replay_test.py"
+        --taroo "$<TARGET_FILE:taroo-cli>" --clang "${TAROO_CLANG}"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/live-replay")
     # The scripts link with `clang -fuse-ld=lld`; put the lld drivers on PATH.
     get_property(_python_tests DIRECTORY PROPERTY TESTS)
     list(FILTER _python_tests INCLUDE REGEX "^devirt\\.")
