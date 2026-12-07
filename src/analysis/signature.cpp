@@ -995,7 +995,7 @@ private:
             if (!access || !access->write || saves_entry_register(access->value)) continue;
             SpValue at = stack_.offset(access->address);
             if (!at.is_const()) continue;
-            std::int64_t offset = at.value - at_call->second.value;
+            std::int64_t offset = wrapping_add(at.value, wrapping_neg(at_call->second.value));
             if (offset >= 0 && offset < kMaxStackParamBytes)
                 out.try_emplace(offset, static_cast<std::uint16_t>(access->bits));
         }
@@ -1872,7 +1872,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                 // caller did not write: the caller's stack parameter too.
                 if (call.sp)
                     for (const auto &[offset, bits] : stack_params[callee->second]) {
-                        std::int64_t mine = *call.sp + offset;
+                        std::int64_t mine = wrapping_add(*call.sp, offset);
                         if (mine < first_stack || call.stack_args.contains(offset)) continue;
                         if (stack_params[entry].try_emplace(mine, bits).second) changed = true;
                     }

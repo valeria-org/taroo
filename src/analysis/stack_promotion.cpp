@@ -120,7 +120,10 @@ public:
         std::vector<StackAccess> promoted;
         std::int64_t low = kEntry;
         for (const StackAccess &a : accesses_) {
-            std::int64_t end = a.offset + static_cast<std::int64_t>(a.size);
+            // An end that wraps lies wholly above the entry SP: outside
+            // the window and straddling neither end of it.
+            std::int64_t end = wrapping_add(a.offset, static_cast<std::int64_t>(a.size));
+            if (end < a.offset) continue;
             bool inside = end <= kEntry && a.offset >= *floor;
             bool straddles = (a.offset < kEntry && end > kEntry) || (a.offset < *floor && end > *floor);
             if (straddles) return trace("access straddles the window"), 0;
@@ -130,6 +133,8 @@ public:
             }
         }
         if (promoted.empty()) return trace(std::format("no accesses in window ({} total)", accesses_.size())), 0;
+        if (static_cast<std::uint64_t>(kEntry) - static_cast<std::uint64_t>(low) > kMaxFrameBytes)
+            return trace("frame too large"), 0;
         rewrite(promoted, low);
         return promoted.size();
     }
@@ -137,6 +142,10 @@ public:
 private:
     // The window's top: the entry stack pointer (offset 0).
     static constexpr std::int64_t kEntry = 0;
+
+    // The largest frame moved into an alloca; a larger one (an offset
+    // that wrapped, a bogus access) stays in guest memory.
+    static constexpr std::uint64_t kMaxFrameBytes = std::uint64_t{1} << 24;
 
     // The lowest promotable offset: above every callee's area, the highest
     // of call-site SP plus what the callee reaches above it (the
@@ -159,7 +168,7 @@ private:
     // Moves `promoted` (the lowest at `low`) into an alloca named `frame`,
     // byte k of it holding the guest stack at entry SP + low + k.
     void rewrite(const std::vector<StackAccess> &promoted, std::int64_t low) {
-        std::uint64_t frame_size = static_cast<std::uint64_t>(kEntry - low);
+        std::uint64_t frame_size = static_cast<std::uint64_t>(kEntry) - static_cast<std::uint64_t>(low);
         llvm::LLVMContext &ctx = fn_.getContext();
         llvm::IRBuilder<> entry(&fn_.getEntryBlock(), fn_.getEntryBlock().getFirstInsertionPt());
         llvm::AllocaInst *frame =
@@ -169,7 +178,7 @@ private:
         for (const StackAccess &a : promoted) {
             llvm::IRBuilder<> b(a.call);
             llvm::Value *slot = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), frame,
-                                                             static_cast<std::uint64_t>(a.offset - low));
+                                                             static_cast<std::uint64_t>(a.offset) - static_cast<std::uint64_t>(low));
             switch (a.kind) {
             case Access::Read: {
                 auto *load = b.CreateAlignedLoad(a.call->getType(), slot, llvm::Align(1));
