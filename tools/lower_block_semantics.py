@@ -693,45 +693,56 @@ def thread_environment(metadata):
     return classify
 
 
+# Per-outcome side tables keyed by id(outcome tuple). Unrolling copies every
+# outcome, so each table must be re-keyed to the copies or its data is lost.
+OUTCOME_SIDE_TABLES = ("call_events", "faults", "fault_divisor_zero", "environment_events")
+
+
+def unroll(program, max_steps):
+    """Unroll the block program to at most max_steps block executions.
+
+    Step k of block b becomes block k * stride + b. A transfer out of the last
+    step goes to the empty budget block. Returns (program, budget_block)."""
+    if not 1 <= max_steps <= 1024: raise ValueError("max_steps must be between 1 and 1024")
+    stride = max(program.blocks) + 1
+    budget_block = stride * max_steps
+    expanded = {}
+    side_tables = {name: {} for name in OUTCOME_SIDE_TABLES}
+    reachable = {program.metadata["entry_block"]}
+    for step in range(max_steps):
+        following = set()
+        for block in sorted(reachable):
+            variants = program.blocks[block]
+            expanded[step * stride + block] = []
+            for constants, outcomes in variants:
+                copies = []
+                for outcome in outcomes:
+                    target, stop, guards, effects = outcome
+                    if target is None: unrolled_target = None
+                    elif step + 1 < max_steps: unrolled_target = (step + 1) * stride + target
+                    else: unrolled_target = budget_block
+                    copy = (unrolled_target, stop, guards, effects)
+                    for name, table in side_tables.items():
+                        source = getattr(program, name, {})
+                        if id(outcome) in source:
+                            table[id(copy)] = source[id(outcome)]
+                    copies.append(copy)
+                expanded[step * stride + block].append((constants, copies))
+            following.update(target for _, outcomes in variants for target, _, _, _ in outcomes if target is not None)
+        reachable = following
+        if not reachable: break
+    expanded[budget_block] = []
+    return SimpleNamespace(metadata=program.metadata, blocks=expanded, image_bytes=getattr(program, "image_bytes", None),
+                           **side_tables), budget_block
+
+
 def lower(program, entry_mode="symbolic", project=False, observation="return", max_steps=None):
     if entry_mode not in ("symbolic", "scalars", "zero"): raise ValueError("invalid entry mode")
     if observation not in ("return", "contracts"): raise ValueError("invalid observation")
     if observation == "contracts" and project: raise ValueError("contract verification requires all checks and effects")
     budget_block = None
     if max_steps is not None:
-        if not 1 <= max_steps <= 1024: raise ValueError("max_steps must be between 1 and 1024")
-        stride = max(program.blocks) + 1
-        budget_block = stride * max_steps
-        expanded = {}
-        expanded_calls = {}
-        expanded_faults = {}
-        expanded_environment = {}
-        reachable = {program.metadata["entry_block"]}
-        for step in range(max_steps):
-            following = set()
-            for block in sorted(reachable):
-                variants = program.blocks[block]
-                expanded[step * stride + block] = []
-                for constants, outcomes in variants:
-                    copies = []
-                    for outcome in outcomes:
-                        target, stop, guards, effects = outcome
-                        copy = (None if target is None else (step + 1) * stride + target if step + 1 < max_steps else budget_block,
-                                stop, guards, effects)
-                        if id(outcome) in getattr(program, "call_events", {}):
-                            expanded_calls[id(copy)] = program.call_events[id(outcome)]
-                        if id(outcome) in getattr(program, "faults", {}):
-                            expanded_faults[id(copy)] = program.faults[id(outcome)]
-                        if id(outcome) in getattr(program, "environment_events", {}):
-                            expanded_environment[id(copy)] = program.environment_events[id(outcome)]
-                        copies.append(copy)
-                    expanded[step * stride + block].append((constants, copies))
-                following.update(target for _, outcomes in variants for target, _, _, _ in outcomes if target is not None)
-            reachable = following
-            if not reachable: break
-        expanded[budget_block] = []
-        program = SimpleNamespace(metadata=program.metadata, blocks=expanded, call_events=expanded_calls, faults=expanded_faults, environment_events=expanded_environment,
-                                  image_bytes=getattr(program, "image_bytes", None))
+        program, budget_block = unroll(program, max_steps)
     entry = program.metadata["entry_block"]
     if len(program.blocks[entry]) != 1: raise ValueError("ambiguous entry specialization")
     name = program.metadata["function"]

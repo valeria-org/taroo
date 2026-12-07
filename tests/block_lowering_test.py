@@ -771,6 +771,20 @@ define i64 @recovered(i64 %a) {
         for seed in (0, 1, 126, 127, 128, 0x7fffffff, 0xfffffffe, 0xffffffff, 1 << 32, MASK):
             self.assertEqual(fn(seed), int(((seed + 1) & 0xffffffff) >= 128))
 
+    def test_unrolled_divide_error_keeps_its_cause(self):
+        # max_steps unrolling copies every outcome and must carry the
+        # id()-keyed fault_divisor_zero table with the other side tables.
+        dag = DAG()
+        zero = dag.node("eq", 1, dag.input(), dag.constant(64, 0))
+        p = program("recovered", {0: [({}, [(None, "fault", [], [])])]})
+        outcome = p.blocks[0][0][1][0]
+        p.faults = {id(outcome): "#DE"}
+        p.fault_divisor_zero = {id(outcome): dag.expression(zero)}
+        self.assertIn(".zero:", lower(p, "scalars")[0])
+        for steps in (1, 3):
+            ir, _ = lower(p, "scalars", observation="contracts", max_steps=steps)
+            self.assertIn(".zero:", ir)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

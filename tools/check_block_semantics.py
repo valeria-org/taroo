@@ -22,6 +22,15 @@ class PreconditionError(ValueError):
     pass
 
 
+def require(condition, message="check failed"):
+    """A soundness check that, unlike assert, survives python -O.
+
+    Raises AssertionError, which callers and tests expect, and never a
+    PreconditionError (Program.run catches those to skip a variant)."""
+    if not condition:
+        raise AssertionError(message)
+
+
 def read(memory, at, bits):
     return sum(memory.get(at + i, 0) << (8 * i) for i in range((bits + 7) // 8)) & ((1 << bits) - 1)
 
@@ -37,8 +46,8 @@ def signed(value, width):
 
 class Expression:
     def __init__(self, data):
-        assert data and data["schema"] == "taroo.bitvector.v1"
-        assert data["exact"], "opaque expression cannot be executed as recovered semantics"
+        require(data and data["schema"] == "taroo.bitvector.v1", "unsupported expression schema")
+        require(data["exact"], "opaque expression cannot be executed as recovered semantics")
         self.nodes = self.unique_records(data["nodes"], "node")
         self.root = data["root"]
         self.inputs = self.unique_records(data["inputs"], "input")
@@ -90,7 +99,7 @@ class Expression:
             if op == "constant": value = int(node["value"], 16)
             elif op == "input":
                 info = self.inputs[at]
-                assert not info["opaque"] and ("address" in info or "call" in info)
+                require(not info["opaque"] and ("address" in info or "call" in info), "opaque or unbound expression input")
                 if "call" in info and info["call"].startswith(("cpuid", "xgetbv", "tsc")) and not (calls and info["call"] in calls):
                     # The CPU's identification (an environment read):
                     # validation runs read zeros; the clean IR asks the CPU.
@@ -377,8 +386,8 @@ class Program:
             self.metadata = json.load(source)
         with open(prefix + ".cfg.json", encoding="utf-8") as source:
             cfg = json.load(source)
-        assert cfg["exploration_complete"] and not cfg["unresolved"]
-        assert self.metadata["entry_block"] == cfg["entry_block"]
+        require(cfg["exploration_complete"] and not cfg["unresolved"], "incomplete saved CFG")
+        require(self.metadata["entry_block"] == cfg["entry_block"], "metadata and CFG disagree on the entry block")
         self.blocks = {}
         self.call_events = {}
         self.faults = {}
@@ -391,11 +400,11 @@ class Program:
                 record = json.loads(line)
                 semantics = record["semantics"]
                 resolver = RowExpressionResolver(semantics, copy_graphs=False)
-                assert semantics["complete"], f"block {record['block']} has incomplete semantics"
+                require(semantics["complete"], f"block {record['block']} has incomplete semantics")
                 constants = {int(k, 16): v for k, v in semantics["entry_constants"].items()}
                 outcomes = []
                 for outcome in semantics["outcomes"]:
-                    assert outcome["exact"] and not outcome["gaps"]
+                    require(outcome["exact"] and not outcome["gaps"], "inexact outcome in complete semantics")
                     self.memory_trace_complete &= bool(outcome.get("memory_trace_complete"))
                     if resolver.shared:
                         for event in outcome.get("memory_accesses", []):
@@ -424,7 +433,7 @@ class Program:
                                                resolver.resolve(event["value"])))
                     guards = [resolver.resolve(g) for g in outcome["guards"]]
                     effects = [(int(e["address"], 16), e["bytes"], resolver.resolve(e["value"])) for e in outcome["effects"]]
-                    assert all(expr is not None for expr in guards + [e[2] for e in effects]), "missing exact outcome expression"
+                    require(all(expr is not None for expr in guards + [e[2] for e in effects]), "missing exact outcome expression")
                     resolver.validate_outcome(guards + [e[2] for e in effects])
                     record_outcome = (outcome.get("target_block"), outcome["stop"], guards, effects)
                     # Ordered writes and calls, only where an outcome calls out:
@@ -437,18 +446,18 @@ class Program:
                     outcomes.append(record_outcome)
                     if outcome["stop"] == "returned": returns.add(record["block"])
                     elif outcome["stop"] == "fault":
-                        assert self.metadata.get("fault_exits") and "target_block" not in outcome
+                        require(self.metadata.get("fault_exits") and "target_block" not in outcome, "fault outcome without --fault-exits or with a target")
                         self.faults[id(record_outcome)] = outcome.get("fault", "")
                         if "fault_divisor_zero" in outcome:
                             self.fault_divisor_zero[id(record_outcome)] = resolver.resolve(outcome["fault_divisor_zero"])
                     else:
-                        assert outcome["stop"] == "dispatch" and "target_block" in outcome
+                        require(outcome["stop"] == "dispatch" and "target_block" in outcome, "transfer outcome without a dispatch target")
                         edges.setdefault(record["block"], set()).add(outcome["target_block"])
                 self.blocks.setdefault(record["block"], []).append((constants, outcomes))
-        assert set(self.blocks) == {b["id"] for b in cfg["blocks"]}, "CFG block lacks semantic coverage"
+        require(set(self.blocks) == {b["id"] for b in cfg["blocks"]}, "CFG block lacks semantic coverage")
         for block in cfg["blocks"]:
-            assert edges.get(block["id"], set()) == set(block["successors"]), "CFG edge lacks a predicate"
-            assert (block["id"] in returns) == cfg["instructions"][block["instructions"][-1]]["returned"]
+            require(edges.get(block["id"], set()) == set(block["successors"]), "CFG edge lacks a predicate")
+            require((block["id"] in returns) == cfg["instructions"][block["instructions"][-1]]["returned"], "returning block disagrees with the CFG")
 
         self.image_bytes = None
         if self.call_events and self.metadata.get("image_path"):
@@ -473,7 +482,7 @@ class Program:
     def run(self, seed, caller=None, initial_memory=None):
         if not hasattr(self, "constant_prechecks"): self.prepare_constant_prechecks()
         block = self.metadata["entry_block"]
-        assert len(self.blocks[block]) == 1, "ambiguous entry specialization"
+        require(len(self.blocks[block]) == 1, "ambiguous entry specialization")
         memory = dict(initial_memory or {})
         if any(not isinstance(at, int) or not 0 <= at <= MASK or
                not isinstance(value, int) or not 0 <= value <= 255
@@ -507,8 +516,9 @@ class Program:
                         matches.append((target, stop, updates, getattr(self, "faults", {}).get(id(outcome))))
                     except PreconditionError:
                         continue
-            assert matches, f"no matching semantics at block {block} for seed {seed}"
-            assert all(m == matches[0] for m in matches), f"ambiguous semantics at block {block}"
+            # Explicit raises: the messages are formatted only on failure.
+            if not matches: raise AssertionError(f"no matching semantics at block {block} for seed {seed}")
+            if any(m != matches[0] for m in matches): raise AssertionError(f"ambiguous semantics at block {block}")
             block, stop, updates, fault = matches[0]
             memory.update(updates)
             if stop == "fault": raise GuestFault(fault)
@@ -516,9 +526,9 @@ class Program:
                 if caller:
                     for name in ("rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"):
                         actual = read(memory, int(self.metadata["registers"][name], 16), 64)
-                        assert actual == caller[name], f"callee-saved register {name} was not preserved"
+                        if actual != caller[name]: raise AssertionError(f"callee-saved register {name} was not preserved")
                 return read(memory, int(self.metadata["registers"]["rax"], 16), 64)
-            assert block is not None, "missing CFG successor"
+            require(block is not None, "missing CFG successor")
         raise AssertionError("block execution budget exhausted")
 
 
@@ -972,7 +982,7 @@ def oracle(case, a, b=0):
             a = (((x >> 7) | (x << 57)) + i) & MASK
             if a & 7 == 0: break
         return (a + i + 1) & MASK
-    assert case == "VmcCfIfLadder"
+    require(case == "VmcCfIfLadder", "no source oracle: " + case)
     v = a % 1200
     arm = v // 100
     t = [v * 3 + 1, v ^ 255, v + ROUNDS[0], v * v, ~v, (v << 7) | (v >> 57),
@@ -996,7 +1006,7 @@ def main():
         caller = {name: randomizer.getrandbits(64) for name in program.metadata["registers"]
                   if name not in ("rcx", "rsp")} if args.randomize_registers else None
         actual, expected = program.run(seed, caller), oracle(case, seed, (caller or {}).get("rdx", 0))
-        assert actual == expected, f"seed {seed}: expected {expected:#x}, got {actual:#x}"
+        require(actual == expected, f"seed {seed}: expected {expected:#x}, got {actual:#x}")
     print(f"{case}: {len(seeds)}/{len(seeds)} recovered-block executions match source oracle")
 
 

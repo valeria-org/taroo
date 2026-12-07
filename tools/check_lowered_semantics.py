@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import random
 
-from check_block_semantics import MASK, ROUNDS, oracle
+from check_block_semantics import MASK, ROUNDS, oracle, require
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
     contract = json.loads(Path(args.contract).read_text(encoding="utf-8"))
     metadata = json.loads(Path(args.prefix + ".blocks.meta.json").read_text(encoding="utf-8"))
     case = contract["function"]
-    assert case == metadata["function"]
+    require(case == metadata["function"], "contract and metadata name different functions")
     library = ctypes.CDLL(str(Path(args.library).resolve()))
     function = getattr(library, case)
     unary = args.unary or contract["entry_mode"] == "zero"
@@ -51,7 +51,7 @@ def main():
                     if slot is not None: initial[slot] = (value >> (8 * i)) & 255
         actual = function(seed) if unary else function(seed, initial)
         expected = oracle(case, seed, second)
-        assert actual == expected, f"{case}({seed:#x}): expected {expected:#x}, got {actual:#x}"
+        require(actual == expected, f"{case}({seed:#x}): expected {expected:#x}, got {actual:#x}")
     print(f"{case}: {len(seeds)}/{len(seeds)} native LLVM executions match source oracle"
           + ("; randomized caller GPRs" if args.randomize_registers else ""))
 
