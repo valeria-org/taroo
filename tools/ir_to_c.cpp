@@ -1,3 +1,5 @@
+// taroo-ir-to-c: optional last pipeline stage, after taroo-irclean.
+//
 // Deliberately small, fail-closed C23 backend for scalar recovered SSA. Keeps
 // the recovered CFG as labels and translates phi nodes with parallel copies.
 // It does not infer source variable names or claim to reconstruct source text.

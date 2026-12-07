@@ -1,5 +1,9 @@
-// Optional corpus validation: execute lifted VM handlers against the supplied
-// corpus formulas. Does not load or execute the protected DLL.
+// taroo-vmpcheck: optional standalone smoke test for VM handler lifting.
+//
+// Executes the lifted native handlers of one VmCorpus export concretely, one
+// seed at a time, and compares the returned RAX with a hand-written C++ copy
+// of the case's source formula. Optionally writes a trace CFG per seed. Does
+// not load or execute the protected DLL.
 #include "taroo/devirt/explore.hpp"
 #include "taroo/devirt/guest_cfg.hpp"
 #include "taroo/devirt/lift.hpp"
@@ -13,7 +17,18 @@
 #include <print>
 
 namespace {
-// validation/virtualizer-fuzzing/src/cases/VmcControl.cpp and VmcCommon.cpp.
+// Entry RSP of the concrete runs. It predates taroo-vmcfg's ABI-exact default
+// (0x7ffe0008, RSP = 8 mod 16 after CALL); these oracle cases do not depend
+// on stack alignment, so the historical value is kept.
+constexpr std::uint64_t kEntryRsp = 0x7ffe0000;
+// Handler-step budgets per concrete run. VmcLoopDoWhile runs up to 128 guest
+// iterations and needs a larger budget than the other cases.
+constexpr std::uint64_t kMaxHandlerSteps = 30000, kMaxDoWhileHandlerSteps = 100000;
+constexpr std::size_t kMaxCachedHandlers = 1024;
+
+// Source oracles: C++ copies of the VmCorpus cases (VmcControl.cpp and
+// VmcCommon.cpp in the corpus generator, which is not part of this
+// repository). check_block_semantics.oracle() has the Python versions.
 std::uint64_t if_ladder(std::uint64_t a) {
     const auto v = a % 1200;
     std::uint64_t t;
@@ -104,16 +119,16 @@ int main(int argc, char **argv) {
     if (!lifter) { std::println(stderr, "error: {}", lifter.error().message); return 1; }
     llvm::LLVMContext context;
     taroo::lift::StateLayout layout(context, taroo::arch::RegisterFile::get(image->arch()));
-    taroo::devirt::NativeHandlerCache cache(*lifter, *image, {}, 1024);
+    taroo::devirt::NativeHandlerCache cache(*lifter, *image, {}, kMaxCachedHandlers);
     const auto rax = *layout.registers().find("rax");
     std::size_t passed = 0;
     for (auto seed : seeds) {
         taroo::devirt::ExploreOptions options;
         options.eval.registers = taroo::devirt::concrete_registers(layout,
-            {{"rsp", 0x7ffe0000}, {"rcx", seed}});
+            {{"rsp", kEntryRsp}, {"rcx", seed}});
         options.eval.fork_indexed_reads = true;
         options.eval.trace_dispatch_dependencies = !trace_prefix.empty();
-        options.max_handlers_per_path = case_name == "VmcLoopDoWhile" ? 100000 : 30000;
+        options.max_handlers_per_path = case_name == "VmcLoopDoWhile" ? kMaxDoWhileHandlerSteps : kMaxHandlerSteps;
         options.max_evaluations = options.max_handlers_per_path;
         options.max_paths = 1; // concrete inputs must not require guessed choices
         std::vector<taroo::devirt::GuestObservation> observations;
@@ -138,6 +153,7 @@ int main(int argc, char **argv) {
             if (cfg) {
                 std::ofstream out(std::format("{}-{}.cfg.json", trace_prefix, seed));
                 out << taroo::devirt::guest_cfg_json(*cfg);
+                out.flush();
                 if (!out) { std::println(stderr, "trace write failed"); ok = false; }
             } else { std::println(stderr, "trace recovery: {}", cfg.error().message); ok = false; }
         }
