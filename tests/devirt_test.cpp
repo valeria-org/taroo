@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <stdexcept>
 #include <format>
 #include <bit>
 
@@ -31,7 +32,8 @@ namespace {
 
 image::BinaryImage load_fixture(std::string_view name) {
     auto img = image::load_file(std::filesystem::path(TAROO_FIXTURE_DIR) / name);
-    if (!img) ADD_FAILURE() << img.error().message;
+    // A missing fixture fails the test; dereferencing the error would crash it.
+    if (!img) throw std::runtime_error(img.error().message);
     return std::move(*img);
 }
 
@@ -1672,8 +1674,8 @@ TEST(Devirt, SymbolicFunnelShiftsPreserveVariableCountsAndBothOperands) {
         const auto normalized = value.normalized();
         ASSERT_TRUE(normalized.exact());
         for (auto seed : {0ull, 1ull, 0x81f00dbea562390cull, ~0ull})
-            for (auto count : {0ull, 1ull, std::uint64_t(width - 1), std::uint64_t(width),
-                               std::uint64_t(width + 1), 255ull, ~0ull}) {
+            for (auto count : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t(width - 1), std::uint64_t(width),
+                               std::uint64_t(width + 1), std::uint64_t{255}, ~std::uint64_t{0}}) {
             const auto other = seed ^ 0xa596deadcafebeefull;
             std::map<std::uint64_t, llvm::APInt> inputs;
             for (auto input : value.inputs()) {
@@ -2576,7 +2578,6 @@ TEST(Devirt, ForksIndexedReadsAndRetainsTheChoiceAcrossHandlers) {
     EXPECT_EQ(invalid->indexed_choices_taken, 0u);
 }
 
-#ifdef _WIN32
 // A handler's native extent: `call` read as a jump, both arms of an opaque
 // predicate followed, and the walk stopping at the computed dispatch.
 TEST(Devirt, RecoversAHandlerRegion) {
@@ -2614,9 +2615,7 @@ TEST(Devirt, RecoversAHandlerRegion) {
     ASSERT_EQ(ordinary->exits.size(), 1u);
     EXPECT_EQ(ordinary->exits.begin()->second, devirt::RegionExit::Leave);
 }
-#endif
 
-#ifdef _WIN32
 // A region as LLVM IR with the stack pointer concrete: the protector's opaque
 // predicate folds, its junk goes with it, and what the function returns is
 // the target the VM computed.
@@ -2648,9 +2647,7 @@ TEST(Devirt, LiftsARegionAndFoldsTheObfuscation) {
     const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(ret->getReturnValue());
     EXPECT_TRUE(constant == nullptr || constant->getZExtValue() != devirt::kRegionFault);
 }
-#endif
 
-#ifdef _WIN32
 // Evaluating a region: the bookkeeping comes out as numbers even where the
 // optimizer cannot help, and the dispatch target is one of them.
 TEST(Devirt, EvaluatesARegionToItsDispatchTarget) {
@@ -2700,9 +2697,7 @@ TEST(Devirt, TheByteStoreReadsAcrossWrites) {
     EXPECT_FALSE(memory.read(0x1006, 4).has_value());   // one unknown byte is enough
     EXPECT_EQ(memory.read(0x1008, 2), 0x0a09ull);
 }
-#endif
 
-#ifdef _WIN32
 // A `ret` is a computed transfer like any other, so what tells a finished
 // function from a dispatch nobody determined is the return address: seeded at
 // the entry stack pointer, a transfer to it is the function returning.
@@ -2737,7 +2732,6 @@ TEST(Devirt, RecognizesTheFunctionReturning) {
     ASSERT_TRUE(result->registers.contains(*rax));
     EXPECT_EQ(result->registers.at(*rax), 42u);
 }
-#endif
 
 // Which register was playing which part, read off the addresses a step used:
 // the one the memory traffic sits beside is the stack pointer, and what is
@@ -2797,7 +2791,6 @@ TEST(Devirt, ClassifiesHandlersByTheirStackShape) {
     EXPECT_EQ(shaped(8, 2, 1, 2), devirt::GuestOp::Binary); // two in, one out
 }
 
-#ifdef _WIN32
 // The guest's own branches are enumerable without solving them: the
 // condition stays unknown, but each arm is an ordinary address, so asking
 // for one and then the other walks both of the program's paths.
@@ -2848,7 +2841,6 @@ TEST(Devirt, EnumeratesThePathsOfAGuestBranch) {
     EXPECT_TRUE((one == 7 && other == 9) || (one == 9 && other == 7))
         << one << " and " << other;
 }
-#endif
 
 // A store overwrites its type's full store size: the upper half of a vector
 // store must not keep the bytes an earlier integer store left there.

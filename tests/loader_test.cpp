@@ -19,7 +19,8 @@ std::filesystem::path fixture(std::string_view name) {
 
 BinaryImage load(std::string_view name, const LoadOptions &options = {}) {
     auto image = load_file(fixture(name), options);
-    if (!image) ADD_FAILURE() << image.error().message;
+    // A missing fixture fails the test; dereferencing the error would crash it.
+    if (!image) throw std::runtime_error(image.error().message);
     return std::move(*image);
 }
 

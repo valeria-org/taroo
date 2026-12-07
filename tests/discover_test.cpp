@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <stdexcept>
 #include <set>
 
 using namespace taroo;
@@ -14,7 +15,8 @@ namespace {
 
 image::BinaryImage load_fixture(std::string_view name) {
     auto img = image::load_file(std::filesystem::path(TAROO_FIXTURE_DIR) / name);
-    if (!img) ADD_FAILURE() << img.error().message;
+    // A missing fixture fails the test; dereferencing the error would crash it.
+    if (!img) throw std::runtime_error(img.error().message);
     return std::move(*img);
 }
 

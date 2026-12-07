@@ -18,6 +18,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <filesystem>
+#include <stdexcept>
 #include <limits>
 
 using namespace taroo;
@@ -26,7 +27,8 @@ namespace {
 
 image::BinaryImage load_fixture(std::string_view name) {
     auto img = image::load_file(std::filesystem::path(TAROO_FIXTURE_DIR) / name);
-    if (!img) ADD_FAILURE() << img.error().message;
+    // A missing fixture fails the test; dereferencing the error would crash it.
+    if (!img) throw std::runtime_error(img.error().message);
     return std::move(*img);
 }
 
@@ -397,7 +399,13 @@ TEST(Analysis, AbiConformance) {
     EXPECT_TRUE(copy.params[1].pointer);
     // The fixtures compiled by clang conform (floats: fl_pressure keeps
     // doubles in xmm6.. across a call, saving and restoring them).
-    for (const char *fixture : {"program-x64.dll", "args-x64.dll", "types-x64.dll", "floats-x64.dll"}) {
+    // args-x64.dll links kernel32.lib, so it is built on Windows only.
+    for (const char *fixture : {"program-x64.dll", "types-x64.dll", "floats-x64.dll"
+#ifdef _WIN32
+                                ,
+                                "args-x64.dll"
+#endif
+         }) {
         image::BinaryImage other = load_fixture(fixture);
         auto p = discover::discover_program(other);
         ASSERT_TRUE(p);

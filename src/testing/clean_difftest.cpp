@@ -12,9 +12,10 @@
 // pointers in the clean result back to guest addresses, and classifies the
 // pair as passed, failed or skipped with a reason.
 //
-// On Windows each call runs on its own thread (call_guarded): a fault ends
-// that thread and a clean call past its timeout is abandoned. Elsewhere calls
-// run directly, without fault isolation or timeout.
+// The clean call is isolated (call_guarded): on Windows it runs on a thread
+// of its own, elsewhere in a forked child process. A fault ends only that
+// thread or child, and a clean call past its timeout is abandoned. The state
+// side stops on its own block budget and runs directly.
 
 #include "taroo/testing/clean_difftest.hpp"
 
@@ -41,13 +42,22 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <format>
 #include <map>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
@@ -92,18 +102,42 @@ constexpr std::size_t kMaxForeignCallFailures = 20;
 // (MOVAPS spills) cannot #GP.
 std::uint64_t abi_entry_sp(Arch arch, std::uint64_t top) { return arch == Arch::X86_64 ? top - 8 : top; }
 
-// The clean side's indirect call to an address that is no lifted function
-// (CleanOptions::trap_foreign_calls): recorded, not called. Runs are
-// sequential, so one global serves the worker threads.
-std::atomic<std::uint64_t> g_foreign_target{0};
-// The clean side's first fault or stop site (CleanOptions::report_stops).
-std::atomic<std::uint64_t> g_clean_stop{0};
+// What one clean call leaves behind, written by the clean runtime hooks
+// below and by call_guarded. Runs are sequential, so one record serves the
+// worker threads. On POSIX it lives in a shared page, because the call runs
+// in a forked child.
+struct CleanRecord {
+    // An indirect call to an address that is no lifted function
+    // (CleanOptions::trap_foreign_calls): recorded, not called.
+    std::atomic<std::uint64_t> foreign_target{0};
+    // The first fault or stop site (CleanOptions::report_stops).
+    std::atomic<std::uint64_t> stop{0};
+    // The call's result, once it has returned (POSIX child only).
+    std::atomic<std::uint64_t> out{0};
+    std::atomic<bool> returned{false};
+};
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+CleanRecord &clean_record() {
+#if defined(_WIN32)
+    static CleanRecord record;
+    return record;
+#else
+    static CleanRecord *record = [] {
+        void *page = mmap(nullptr, sizeof(CleanRecord), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) std::abort();
+        return new (page) CleanRecord;
+    }();
+    return *record;
+#endif
+}
+
 void clean_stop(std::uint64_t site) {
     std::uint64_t none = 0;
-    g_clean_stop.compare_exchange_strong(none, site == 0 ? ~0ull : site);
+    clean_record().stop.compare_exchange_strong(none, site == 0 ? ~0ull : site);
 }
 std::uint64_t foreign_call(std::uint64_t target) {
-    g_foreign_target.store(target == 0 ? ~0ull : target);
+    clean_record().foreign_target.store(target == 0 ? ~0ull : target);
     return 0;
 }
 
@@ -281,9 +315,50 @@ Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint
     return call.returned ? Outcome::Returned : Outcome::Faulted;
 }
 #else
+// Calls `fn` in a forked child; a child that faults or is still running
+// after the timeout is killed. The child shares nothing with this process
+// but the CleanRecord page, so only calls whose effects the caller reads
+// from there may be isolated: the clean side.
+// `timeout_ms` 0: call directly (the state side; it stops by itself and
+// records its effects in JitMemory).
 Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint64_t *args, std::uint64_t *out,
-                     unsigned) {
-    *out = fn(mem, sp, args);
+                     unsigned timeout_ms) {
+    if (timeout_ms == 0) {
+        *out = fn(mem, sp, args);
+        return Outcome::Returned;
+    }
+    CleanRecord &record = clean_record();
+    record.returned.store(false);
+    // The read end sees end-of-file once the child is gone, however it ends.
+    int done[2];
+    if (pipe(done) != 0) return Outcome::Faulted;
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    if (child < 0) {
+        close(done[0]);
+        close(done[1]);
+        return Outcome::Faulted;
+    }
+    if (child == 0) {
+        close(done[0]);
+        const rlimit no_core{0, 0};
+        setrlimit(RLIMIT_CORE, &no_core); // a faulting call is expected, not a crash
+        record.out.store(fn(mem, sp, args));
+        record.returned.store(true);
+        _exit(0);
+    }
+    close(done[1]);
+    pollfd wait_for{done[0], POLLIN, 0};
+    int ready = 0;
+    do ready = poll(&wait_for, 1, static_cast<int>(timeout_ms));
+    while (ready < 0 && errno == EINTR);
+    close(done[0]);
+    if (ready == 0) kill(child, SIGKILL);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (ready == 0) return Outcome::TimedOut;
+    if (!record.returned.load()) return Outcome::Faulted;
+    *out = record.out.load();
     return Outcome::Returned;
 }
 #endif
@@ -679,12 +754,12 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // The clean side allocates nothing, so abandoning it after a
             // timeout leaks only its thread's stack. The state side
             // (JitMemory) stops on its block budget.
-            g_foreign_target.store(0);
-            g_clean_stop.store(0);
+            clean_record().foreign_target.store(0);
+            clean_record().stop.store(0);
             Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args.data(), &clean_out,
                                              kCleanTimeoutMs);
-            const std::uint64_t foreign = g_foreign_target.load();
-            const std::uint64_t clean_stop_site = g_clean_stop.load();
+            const std::uint64_t foreign = clean_record().foreign_target.load();
+            const std::uint64_t clean_stop_site = clean_record().stop.load();
             auto preset = [&](JitMemory &m) {
                 for (const auto &[host, guest] : host_to_guest) m.zeros.emplace_back(guest, guest + kScratch);
                 for (const auto &[address, value] : guest_qwords)

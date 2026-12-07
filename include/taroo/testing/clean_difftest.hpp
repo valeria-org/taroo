@@ -18,11 +18,10 @@
 // address, the state side's block budget, an opaque call, an indirect call
 // to no lifted function, a timeout, ...
 //
-// Platform note: only on Windows does each call run on a guarded thread
-// (a fault ends that thread, a clean call past its timeout is abandoned) and
-// can scratch buffers sit at the state side's guest addresses. Elsewhere a
-// fault in the clean code ends the process and a non-terminating clean call
-// hangs it.
+// Each clean call is isolated: on Windows it runs on a thread of its own,
+// elsewhere in a forked child process. A fault ends only that thread or
+// child, and a clean call past its timeout is abandoned. Only on Windows can
+// scratch buffers sit at the state side's guest addresses.
 
 #include "taroo/analysis/facts.hpp"
 #include "taroo/core/error.hpp"
