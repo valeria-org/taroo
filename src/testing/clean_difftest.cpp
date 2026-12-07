@@ -60,7 +60,7 @@ namespace {
 // Scratch buffers for pointer parameters.
 constexpr std::size_t kScratch = 64 * 1024;
 constexpr std::uint64_t kScratchGuest = 0x10000000; // guest address of the first buffer
-constexpr std::uint64_t kScratchSlots = 64;         // buffers per run, at most
+constexpr std::uint64_t kScratchSlots = 64;         // buffers per run, at most (linking stops short of it)
 constexpr unsigned kLinkDepth = 3;
 constexpr std::uint64_t kLinked = 4096; // bytes of pointers per linked buffer
 // A clean result this close to a scratch buffer is taken as a pointer into
@@ -544,7 +544,14 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     if (candidates.empty()) return report;
 
     // Trampolines, and the image global kept reachable by name.
-    for (const auto &[entry, name] : candidates) add_trampoline(clean_module, clean_module.getFunction(name), name, 0);
+    // The clean functions also take one argument per forwarded register, so
+    // their trampolines load more slots than the signature has parameters.
+    std::map<std::string, std::size_t> clean_arg_count;
+    for (const auto &[entry, name] : candidates) {
+        llvm::Function *target = clean_module.getFunction(name);
+        clean_arg_count[name] = target->arg_size();
+        add_trampoline(clean_module, target, name, 0);
+    }
     llvm::GlobalVariable *image_global = clean_module.getGlobalVariable("image", true);
     std::uint64_t image_size = 0;
     // Restored before each call (unless the optimizer proved it read-only);
@@ -610,6 +617,12 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             continue;
         }
         const analysis::Signature &sig = *facts.functions.at(entry).signature;
+        const std::size_t pointer_params = static_cast<std::size_t>(
+            std::count_if(sig.params.begin(), sig.params.end(), [](const analysis::Param &p) { return p.pointer; }));
+        if (pointer_params > kScratchSlots) {
+            ++report.skipped["too many pointer parameters"];
+            continue;
+        }
         std::uint64_t mask = ~0ull;
         if (sig.ret && sig.ret->bits < 64) mask = (1ull << sig.ret->bits) - 1;
         for (unsigned run = 0; run < options.runs; ++run) {
@@ -618,9 +631,12 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // the host has it free). Zeroed in the first half of the runs; in
             // the second, its first 4 KiB hold pointers to a child buffer,
             // kLinkDepth levels deep (pointer fields to follow, not nulls).
-            // One i64 slot per parameter (the trampolines load exactly that
-            // many), and at least the ones the failure messages print.
-            const std::size_t slots = std::max(sig.params.size(), kReportedArgs);
+            // Linking stops while kScratchSlots still has room for the
+            // remaining pointer parameters' own buffers.
+            // One i64 slot per argument either trampoline loads (the clean
+            // one also loads the forwarded registers, left zero), and at
+            // least the ones the failure messages print.
+            const std::size_t slots = std::max({clean_arg_count.at(name), sig.params.size(), kReportedArgs});
             std::vector<std::uint64_t> args(slots), state_args(slots);
             ScratchBuffers buffers;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> host_to_guest; // buffer base pairs
@@ -633,13 +649,17 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 return std::pair{host, guest};
             };
             const bool linked = run >= options.runs / 2;
+            std::size_t pointers_left = pointer_params;
             for (std::size_t i = 0; i < sig.params.size(); ++i) {
                 const analysis::Param &p = sig.params[i];
                 if (p.pointer) {
+                    --pointers_left;
                     auto [host, guest] = buffer();
                     args[i] = host;
                     state_args[i] = guest;
-                    for (unsigned depth = 0; linked && host == guest && depth < kLinkDepth; ++depth) {
+                    for (unsigned depth = 0;
+                         linked && host == guest && depth < kLinkDepth && slot + pointers_left < kScratchSlots;
+                         ++depth) {
                         auto [child_host, child_guest] = buffer();
                         if (child_host != child_guest) break;
                         for (std::uint64_t offset = 0; offset < kLinked; offset += 8) {
