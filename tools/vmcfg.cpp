@@ -122,6 +122,8 @@ int main(int argc, char **argv) {
     bool raw_native_fragments = false;
     bool shared_expressions = false;
     bool thread_environment = false;
+    bool max_states_specified = false;
+    bool loop_data_specified = false;
     std::string cache_load, cache_save;
     taroo::devirt::GuestRecoveryOptions recovery;
     for (int i = 4; i < argc; ++i) {
@@ -185,6 +187,7 @@ int main(int argc, char **argv) {
         else if (name == "--loop-data-word-values") {
             if (limit > 256) { std::println(stderr, "loop data word limit exceeds 256: {}", flag); return 1; }
             recovery.loop_data_word_values = static_cast<unsigned>(limit);
+            loop_data_specified = true;
         }
         else if (name == "--watch-join-bytes") {
             if (limit > 64) { std::println(stderr, "watched join span exceeds 64 bytes: {}", flag); return 1; }
@@ -197,7 +200,7 @@ int main(int argc, char **argv) {
             recovery.eval.max_read_addresses = static_cast<unsigned>(limit);
         }
         else if (name == "--max-paths") recovery.max_handler_paths = limit;
-        else recovery.max_states = limit;
+        else { recovery.max_states = limit; max_states_specified = true; }
     }
     if (!recovery.diagnostic_join_related_addresses.empty() && !recovery.diagnostic_join_address) { std::println(stderr, "related join addresses require --watch-join-address"); return 1; }
     if (recovery.diagnostic_join_related_addresses.size() > 16) { std::println(stderr, "at most 16 related join addresses"); return 1; }
@@ -215,15 +218,20 @@ int main(int argc, char **argv) {
     if (tracing && recovery.capture_failure_diagnostics) { std::println(stderr, "--failure-diagnostics requires worklist CFG recovery"); return 1; }
     if (tracing && recovery.split_indexed_forks) { std::println(stderr, "--split-indexed-forks requires worklist CFG recovery"); return 1; }
     if (tracing && recovery.max_pointer_contexts_per_location) { std::println(stderr, "--max-pointer-contexts requires worklist CFG recovery"); return 1; }
+    if (tracing && thread_environment) { std::println(stderr, "--thread-environment requires worklist CFG recovery"); return 1; }
+    if (tracing && recovery.eval.model_external_calls) { std::println(stderr, "--external-calls requires worklist CFG recovery"); return 1; }
+    if (tracing && recovery.fault_exits) { std::println(stderr, "--fault-exits requires worklist CFG recovery"); return 1; }
+    if (tracing && max_states_specified) { std::println(stderr, "--max-states requires worklist CFG recovery"); return 1; }
+    if (tracing && loop_data_specified) { std::println(stderr, "--loop-data-word-values requires worklist CFG recovery"); return 1; }
     if (tracing && semantics) { std::println(stderr, "--semantics requires worklist CFG recovery"); return 1; }
     if (shared_expressions && !semantics) { std::println(stderr, "--shared-expressions requires semantic export"); return 1; }
     if (tracing && (!cache_load.empty() || !cache_save.empty())) { std::println(stderr, "handler snapshots require worklist CFG recovery"); return 1; }
     Timings timing{argv[3], entry_rsp, recovery.max_pointer_contexts_per_location, recovery.split_indexed_forks, recovery.capture_failure_diagnostics, recovery.diagnostic_join_address, recovery.diagnostic_join_bytes, recovery.diagnostic_join_related_addresses, recovery.profile_join_allocations, recovery.finite_word_values, recovery.partition_image_rvas, recovery.profile_handler_allocations};
     timing.loop_data_word_values = recovery.loop_data_word_values;
-    auto image = taroo::image::load_file(argv[1]);
-    if (!image) { std::println(stderr, "{}", image.error().message); return 1; }
     timing.raw_native_fragments = raw_native_fragments;
     timing.shared_expressions = shared_expressions;
+    auto image = taroo::image::load_file(argv[1]);
+    if (!image) { std::println(stderr, "{}", image.error().message); return 1; }
     auto lifter = taroo::sem::Lifter::create(image->arch(), taroo::sem::LiftOptions{!raw_native_fragments});
     if (!lifter) { std::println(stderr, "{}", lifter.error().message); return 1; }
     std::uint64_t entry = 0;
@@ -245,6 +253,9 @@ int main(int argc, char **argv) {
     const auto &registers = taroo::arch::RegisterFile::get(image->arch());
     taroo::lift::StateLayout layout(context, registers);
     const std::string prefix(argv[3]);
+    // A synthetic TEB stack limit 1 MiB below the entry RSP, saturating at 0
+    // so a small --entry-rsp cannot wrap it above the stack.
+    const std::uint64_t thread_stack_limit = entry_rsp > 0x100000 ? (entry_rsp - 0x100000) & ~0xfffull : 0;
     if (!tracing) {
         recovery.eval.registers = taroo::devirt::concrete_registers(layout, {{"rsp", entry_rsp}});
         taroo::devirt::ByteStore entry_memory(&*image);
@@ -260,7 +271,7 @@ int main(int argc, char **argv) {
             if (!gs) { std::println(stderr, "register file has no gs_base"); return 1; }
             recovery.eval.registers.emplace(*gs, kThreadTeb);
             entry_memory.write(kThreadTeb + 0x30, 8, kThreadTeb);
-            entry_memory.write(kThreadTeb + 0x10, 8, (entry_rsp - 0x100000) & ~0xfffull);
+            entry_memory.write(kThreadTeb + 0x10, 8, thread_stack_limit);
             entry_memory.write(kThreadTeb + 0x58, 8, kThreadTlsArray);
             for (std::uint64_t slot = 0; slot < kThreadTlsSlots; ++slot)
                 entry_memory.write(kThreadTlsArray + 8 * slot, 8, kThreadTlsBlock);
@@ -338,6 +349,10 @@ int main(int argc, char **argv) {
                 if (shared_expressions) metadata_json.attribute("expression_encoding", "row-local-root-table-v1");
                 metadata_json.attribute("entry_rsp", std::format("{:#x}", entry_rsp));
                 metadata_json.attribute("finite_word_values", recovery.finite_word_values);
+                // Replay budgets, so taroo-vm-memory replays under the same limits.
+                metadata_json.attribute("max_handler_paths", recovery.max_handler_paths);
+                metadata_json.attribute("max_evaluations", recovery.max_evaluations);
+                metadata_json.attribute("max_read_addresses", recovery.eval.max_read_addresses);
                 metadata_json.attribute("profile_handler_allocations", recovery.profile_handler_allocations);
                 metadata_json.attribute("partition_image_rvas", recovery.partition_image_rvas);
                 if (recovery.eval.model_external_calls) {
@@ -352,7 +367,7 @@ int main(int argc, char **argv) {
                     metadata_json.attribute("tls_array", std::format("{:#x}", kThreadTlsArray));
                     metadata_json.attribute("tls_block", std::format("{:#x}", kThreadTlsBlock));
                     metadata_json.attribute("region_bytes", kThreadRegionBytes);
-                    metadata_json.attribute("stack_limit", std::format("{:#x}", (entry_rsp - 0x100000) & ~0xfffull));
+                    metadata_json.attribute("stack_limit", std::format("{:#x}", thread_stack_limit));
                 });
                 metadata_json.attribute("state_base", std::format("{:#x}", recovery.eval.state_base));
                 metadata_json.attribute("state_bytes", layout.size());
@@ -449,7 +464,7 @@ int main(int argc, char **argv) {
     options.max_paths = recovery.max_handler_paths;
     options.max_handlers_per_path = recovery.max_evaluations;
     options.max_evaluations = recovery.max_evaluations;
-    options.max_cached_handlers = 1024;
+    options.max_cached_handlers = recovery.max_cached_handlers;
     std::size_t step = 0;
     std::vector<taroo::devirt::GuestObservation> observations;
     options.on_step = [&](auto node, auto handler, const auto &before, const auto &eval,
@@ -518,6 +533,8 @@ int main(int argc, char **argv) {
     if (!result) { std::println(stderr, "{}", result.error().message); return 1; }
     std::ofstream tree(prefix + ".tree.json");
     tree << taroo::devirt::exploration_json(*result);
+    trace.flush();
+    tree.flush();
     if (!trace || !tree) { std::println(stderr, "output write failed"); return 1; }
     std::println("{} dispatch observations; {} forks", step, result->forks);
     auto cfg = taroo::devirt::recover_guest_cfg(*result, observations);
@@ -525,6 +542,8 @@ int main(int argc, char **argv) {
     std::ofstream graph(prefix + ".cfg.json"), dot(prefix + ".cfg.dot");
     graph << taroo::devirt::guest_cfg_json(*cfg);
     dot << taroo::devirt::guest_cfg_dot(*cfg);
+    graph.flush();
+    dot.flush();
     if (!graph || !dot) { std::println(stderr, "CFG output write failed"); return 1; }
     std::println("{} guest/native instructions in {} blocks; exploration {}",
         cfg->instructions.size(), cfg->blocks.size(), cfg->exploration_complete ? "complete" : "incomplete");

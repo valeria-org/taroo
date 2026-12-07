@@ -26,7 +26,8 @@ if(MSVC)
 endif()
 
 add_executable(taroo-vm-memory vm_memory.cpp)
-target_link_libraries(taroo-vm-memory PRIVATE taroo::devirt)
+# Fingerprints use taroo-cli's system SHA-256 provider (see frontier_hash.hpp).
+target_link_libraries(taroo-vm-memory PRIVATE taroo::devirt taroo-cli-hash)
 
 add_executable(taroo-irclean irclean.cpp)
 target_link_libraries(taroo-irclean PRIVATE taroo::analysis taroo::lift)
