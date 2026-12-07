@@ -1,3 +1,8 @@
+// The host side of taroo's runtime ABI for JIT-compiled lifted code (see
+// jit_runtime.hpp): the __taroo_* callbacks over a JitMemory, the
+// deterministic cpuid/xgetbv model both difftest sides share, and the C
+// runtime and compiler-rt routines the JIT must be handed explicitly.
+
 #include "taroo/testing/jit_runtime.hpp"
 
 #include "taroo/lift/runtime.hpp"
@@ -29,6 +34,8 @@ void JitMemory::attach(const image::BinaryImage &backing) {
 }
 
 namespace {
+
+// ─── runtime callbacks (the __taroo_* symbols) ──────────────────────────────
 
 JitMemory &memory(void *mem) { return *static_cast<JitMemory *>(mem); }
 
@@ -125,6 +132,8 @@ std::uint64_t rt_environment(void *, std::uint32_t, std::uint32_t, std::uint64_t
     return fallback;
 }
 
+// ─── compiler-rt and libc replacements ──────────────────────────────────────
+
 // compiler-rt's 128-bit division, which the JIT links against for i128
 // udiv/urem (x86 DIV/IDIV r64). Long division on halves: `/` on __int128
 // here would itself need these routines.
@@ -154,14 +163,25 @@ u128 rt_umodti3(u128 n, u128 d) {
     udivmod128(n, d, &r);
     return r;
 }
+// The sign is applied in unsigned arithmetic: INT128_MIN / 1 has quotient
+// magnitude 2^127, and negating that as an s128 would overflow.
 s128 rt_divti3(s128 n, s128 d) {
     u128 q = udivmod128(magnitude(n), magnitude(d), nullptr);
-    return (n < 0) != (d < 0) ? -static_cast<s128>(q) : static_cast<s128>(q);
+    return static_cast<s128>((n < 0) != (d < 0) ? u128{0} - q : q);
 }
 s128 rt_modti3(s128 n, s128 d) {
     u128 r;
     udivmod128(magnitude(n), magnitude(d), &r);
-    return n < 0 ? -static_cast<s128>(r) : static_cast<s128>(r);
+    return static_cast<s128>(n < 0 ? u128{0} - r : r);
+}
+
+// wcslen over 16-bit units, whatever the host's wchar_t: the state side's
+// model of the import (clean_difftest.cpp) scans 2-byte units too, and
+// std::wcslen scans 4-byte ones on Linux and macOS.
+std::size_t rt_wcslen16(const char16_t *s) {
+    std::size_t n = 0;
+    while (s[n] != 0) ++n;
+    return n;
 }
 
 } // namespace
@@ -254,7 +274,7 @@ std::vector<std::pair<std::string, std::uint64_t>> compiler_support_symbols() {
     add("memmove", &std::memmove);
     add("memcmp", &std::memcmp);
     add("strlen", &std::strlen);
-    add("wcslen", &std::wcslen);
+    add("wcslen", &rt_wcslen16);
     return out;
 }
 

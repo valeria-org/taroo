@@ -305,3 +305,43 @@ TEST(Translator, FaultHookReplacesRuntimeFaultCall) {
     llvm::raw_string_ostream stream(errors);
     EXPECT_FALSE(llvm::verifyModule(*module, &stream)) << errors;
 }
+
+namespace {
+
+std::uint64_t support_symbol(std::string_view name) {
+    for (const auto &[symbol, address] : taroo::testing::compiler_support_symbols())
+        if (symbol == name) return address;
+    return 0;
+}
+
+} // namespace
+
+// __divti3 negates the quotient in unsigned arithmetic: INT128_MIN / 1 has
+// magnitude 2^127, which does not fit a positive s128.
+TEST(JitRuntime, SignedI128DivisionAtTheMinimum) {
+    using s128 = __int128;
+    const std::uint64_t divti3 = support_symbol("__divti3");
+    const std::uint64_t modti3 = support_symbol("__modti3");
+    ASSERT_NE(divti3, 0u);
+    ASSERT_NE(modti3, 0u);
+    auto div = reinterpret_cast<s128 (*)(s128, s128)>(divti3);
+    auto mod = reinterpret_cast<s128 (*)(s128, s128)>(modti3);
+    const s128 min = static_cast<s128>(static_cast<unsigned __int128>(1) << 127);
+    EXPECT_TRUE(div(min, 1) == min);
+    EXPECT_TRUE(div(min, 2) == static_cast<s128>(static_cast<unsigned __int128>(3) << 126)); // -2^126
+    EXPECT_TRUE(div(-7, 2) == -3);
+    EXPECT_TRUE(div(7, -2) == -3);
+    EXPECT_TRUE(mod(-7, 2) == -1);
+    EXPECT_TRUE(mod(7, -2) == 1);
+}
+
+// wcslen counts 16-bit units on every host, as the clean difftest's state
+// side models it (wchar_t is 4 bytes on Linux and macOS).
+TEST(JitRuntime, WcslenCountsSixteenBitUnits) {
+    const std::uint64_t address = support_symbol("wcslen");
+    ASSERT_NE(address, 0u);
+    auto wcslen16 = reinterpret_cast<std::size_t (*)(const char16_t *)>(address);
+    const char16_t text[] = u"ab\0cd";
+    EXPECT_EQ(wcslen16(text), 2u);
+    EXPECT_EQ(wcslen16(u""), 0u);
+}
