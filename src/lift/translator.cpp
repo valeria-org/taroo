@@ -46,6 +46,16 @@ bool is_round_to_odd(const archsem::FpInfo &info) { return info.rounding() == ar
 
 } // namespace
 
+bool is_hint_intrinsic(std::string_view name) {
+    return name == "PAUSE" || name == "x86.pause" || name.starts_with("x86.prefetch") ||
+           name.starts_with("arm.prefetch") || name == "arm.yield";
+}
+
+bool is_inline_intrinsic(std::string_view name) {
+    return is_hint_intrinsic(name) || name == "aarch64.memory.address" ||
+           name == "aarch64.memory.unprivileged.address" || name == "aarch64.simd.structure.postindex_address";
+}
+
 Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_function) {
     switch (fragment.control().kind()) {
     case archsem::ControlKind::Repeat:
@@ -448,12 +458,6 @@ struct FragmentTranslator::Impl {
                           std::format("fp intrinsic {}", node.op_name()));
     }
 
-    // Hints with no architectural effect: nothing to emit.
-    static bool is_hint(std::string_view name) {
-        return name == "PAUSE" || name == "x86.pause" || name.starts_with("x86.prefetch") ||
-               name.starts_with("arm.prefetch") || name == "arm.yield";
-    }
-
     // `__taroo_op.<name>.<signature>[.<contract>]`: one typed wrapper per
     // intrinsic, signature and descriptor contract, with the memory effects
     // its descriptor allows, whose body marshals to the generic
@@ -549,13 +553,81 @@ struct FragmentTranslator::Impl {
         return !info || !info->registers().empty();
     }
 
+    // AArch64 address preparation. Architectura routes every load/store
+    // address through one of these intrinsics so that an environment can
+    // apply SP-alignment checks, checked pointer arithmetic (FEAT_CPA) and
+    // address masks. taroo models the default user-mode environment, the
+    // one archsem's reference machine uses without explicit bindings: no SP
+    // alignment check, plain 64-bit arithmetic, no tag masking. Lowered
+    // inline, the address arithmetic stays visible to the stack and memory
+    // analyses; an opaque call would hide every stack access behind it.
+    //
+    // Returns nullopt when `node` is not one of them.
+    std::optional<Result<void>> address_intrinsic(const Node &node) {
+        // Flag bits of aarch64.memory.address's third input (Architectura's
+        // arm64/ordinary_memory.rs).
+        constexpr std::uint64_t kPostIndex = 4; // address = base, then base += delta
+        constexpr std::uint64_t kDirect = 8;    // address = raw, base unchanged
+        const std::string_view name = node.op_name();
+        const auto outs = node.outputs();
+        auto inputs = [&](std::size_t count) -> Result<std::vector<llvm::Value *>> {
+            std::vector<llvm::Value *> values;
+            for (std::size_t i = 0; i < count; ++i) {
+                auto v = in(node, i);
+                if (!v) return std::unexpected(v.error());
+                values.push_back(*v);
+            }
+            return values;
+        };
+        auto u64 = [&](llvm::Value *v) { return b.CreateZExtOrTrunc(v, b.getInt64Ty()); };
+        auto out = [&](std::size_t i, llvm::Value *v) {
+            define(outs[i], b.CreateZExtOrTrunc(v, ity(std::max<unsigned>(1, fragment.bits_of(outs[i])))));
+        };
+
+        if (name == "aarch64.memory.address") {
+            // (base, raw effective address, flags, post-index delta, enabled)
+            //   -> (access address, written-back base)
+            if (node.inputs().size() != 5 || outs.size() != 2) return std::nullopt;
+            auto v = inputs(5);
+            if (!v) return std::unexpected(v.error());
+            llvm::Value *base = u64((*v)[0]), *raw = u64((*v)[1]), *flags = u64((*v)[2]);
+            llvm::Value *delta = u64((*v)[3]);
+            llvm::Value *enabled = b.CreateICmpNE(u64((*v)[4]), b.getInt64(0));
+            auto has = [&](std::uint64_t bit) { return b.CreateICmpNE(b.CreateAnd(flags, bit), b.getInt64(0)); };
+            // Disabled or direct: the access uses raw and the base is kept.
+            llvm::Value *indexed = b.CreateAnd(enabled, b.CreateNot(has(kDirect)));
+            llvm::Value *post = b.CreateAnd(indexed, has(kPostIndex));
+            out(0, b.CreateSelect(post, base, raw));
+            out(1, b.CreateSelect(post, b.CreateAdd(base, delta), b.CreateSelect(indexed, raw, base)));
+            return Result<void>{};
+        }
+        if (name == "aarch64.memory.unprivileged.address") {
+            // (base, raw effective address, uses SP) -> access address
+            if (node.inputs().size() != 3 || outs.size() != 1) return std::nullopt;
+            auto v = inputs(3);
+            if (!v) return std::unexpected(v.error());
+            out(0, u64((*v)[1]));
+            return Result<void>{};
+        }
+        if (name == "aarch64.simd.structure.postindex_address") {
+            // (base, delta) -> written-back base
+            if (node.inputs().size() != 2 || outs.size() != 1) return std::nullopt;
+            auto v = inputs(2);
+            if (!v) return std::unexpected(v.error());
+            out(0, b.CreateAdd(u64((*v)[0]), u64((*v)[1])));
+            return Result<void>{};
+        }
+        return std::nullopt;
+    }
+
     // Opaque intrinsic: a typed call to its wrapper (see opaque_wrapper).
     Result<void> opaque_call(const Node &node, std::size_t index) {
-        if (is_hint(node.op_name())) {
+        if (is_hint_intrinsic(node.op_name())) {
             for (sem::ValueId out : node.outputs())
                 define(out, b.CreateFreeze(llvm::PoisonValue::get(ity(std::max<unsigned>(1, fragment.bits_of(out))))));
             return {};
         }
+        if (auto lowered = address_intrinsic(node)) return *lowered;
         std::optional<archsem::IntrinsicInfo> info = fragment.intrinsic(index);
         std::vector<llvm::Value *> args{mem};
         if (takes_state(info)) args.insert(args.begin(), state);

@@ -63,10 +63,6 @@ struct JitMemory {
     void attach(const image::BinaryImage &image);
 };
 
-// Hint intrinsics without architectural effect (pause, prefetch): the
-// translator lowers them to nothing.
-bool is_hint_intrinsic(std::string_view name);
-
 // A deterministic host model of the opaque intrinsics tests can compare
 // (x86.cpuid, x86.xgetbv): one 64-bit limb per argument and result. Shared by
 // the JIT runtime and the difftest's reference machine so both sides agree.

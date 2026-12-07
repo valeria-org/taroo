@@ -124,7 +124,7 @@ std::string filter(const sem::FragmentRef &fragment, bool in_function = false) {
         std::size_t i = index++;
         if (node.kind() == sem::NodeKind::OpaqueValue) return "opaque value";
         if (node.kind() == sem::NodeKind::Intrinsic && !fragment.fp(i) &&
-            !is_hint_intrinsic(node.op_name()) && !has_opaque_model(node.op_name()))
+            !lift::is_inline_intrinsic(node.op_name()) && !has_opaque_model(node.op_name()))
             return std::format("opaque intrinsic {}", node.op_name());
         if (node.is_memory() && node.memory().space() != archsem::AddressSpace::Data)
             return "non-data address space";
@@ -222,7 +222,7 @@ public:
         // Hints do nothing; modelled intrinsics answer as the JIT runtime does.
         base_->set_opaque([](const archsem::OpaqueCall &call,
                              std::vector<std::vector<std::uint64_t>> &outputs) {
-            if (is_hint_intrinsic(call.name)) return true;
+            if (lift::is_hint_intrinsic(call.name)) return true;
             if (!has_opaque_model(call.name)) return false;
             std::vector<std::uint64_t> args, results(outputs.size(), 0);
             for (const auto &arg : call.arguments) args.push_back(arg.size() == 0 ? 0 : arg[0]);

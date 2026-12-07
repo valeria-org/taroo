@@ -60,6 +60,16 @@ llvm::Value *as_bool(Builder &builder, llvm::Value *v);
 // fragments are only translatable inside a function, whose CFG expands them.
 Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_function = false);
 
+// Hint intrinsics with no architectural effect (pause, prefetch, yield): the
+// translator lowers them to nothing.
+bool is_hint_intrinsic(std::string_view name);
+
+// Opaque intrinsics the translator lowers inline rather than through a
+// runtime call: the hints, and AArch64 address preparation
+// (aarch64.memory.address and its unprivileged / structured-SIMD forms)
+// under the default user-mode environment.
+bool is_inline_intrinsic(std::string_view name);
+
 // Whether a fragment has FP operations with a static (instruction-encoded)
 // rounding mode. Such code switches the FP environment and must be
 // strictfp (all FP operations constrained) to survive optimization.

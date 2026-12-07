@@ -186,10 +186,6 @@ std::size_t rt_wcslen16(const char16_t *s) {
 
 } // namespace
 
-bool is_hint_intrinsic(std::string_view name) {
-    return name == "PAUSE" || name == "x86.pause" || name.starts_with("x86.prefetch");
-}
-
 bool has_opaque_model(std::string_view name) { return name == "x86.cpuid" || name == "x86.xgetbv"; }
 
 bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,

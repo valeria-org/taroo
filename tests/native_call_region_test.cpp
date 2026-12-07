@@ -10,6 +10,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
 #include <gtest/gtest.h>
 
 using namespace taroo;
@@ -197,14 +198,16 @@ TEST(NativeCallRegion, VectorStackRoundTripEliminatesBufferTraffic) {
     auto fn = devirt::lift_region(*module, layout, *lifter, image, *region, "vector", options);
     ASSERT_TRUE(fn);
     ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    std::string ir;
+    llvm::raw_string_ostream(ir) << **fn;
     for (const auto &block : **fn)
         for (const auto &inst : block) {
             if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst))
-                EXPECT_FALSE(store->getValueOperand()->getType()->isIntegerTy(512));
+                EXPECT_FALSE(store->getValueOperand()->getType()->isIntegerTy(512)) << ir;
             if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
                 if (auto *callee = call->getCalledFunction())
                     EXPECT_FALSE(callee->getName().starts_with("__taroo_read") ||
-                        callee->getName().starts_with("__taroo_write"));
+                        callee->getName().starts_with("__taroo_write")) << ir;
         }
 }
 

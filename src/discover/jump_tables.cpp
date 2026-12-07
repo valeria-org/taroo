@@ -597,12 +597,12 @@ std::vector<Candidate> gather_candidates(const Site &site, const JumpTableOption
         if (inst != site.target) operands.push_back(inst);
         for (llvm::Value *op : inst->operands()) work.push_back(op);
     }
-    // A value derived from the leaf counts only if the target is computed
-    // from it: an unrelated `x & 3` elsewhere in the function would otherwise
-    // enumerate just four leaf values and resolve the switch to a subset of
-    // its cases.
-    for (llvm::Value *value : low_bits_values(slice.leaf))
-        if (value == slice.leaf || visited.contains(value)) consider(value, false);
+    // Every bounded value derived from the leaf is a candidate, including
+    // ones the target is not computed from: the guard that bounds a switch
+    // index is often checked on a sibling of it (a re-extended or re-masked
+    // copy), so requiring a data dependency loses ordinary switches. A wrong
+    // candidate is rejected when one of its targets is not valid code.
+    for (llvm::Value *value : low_bits_values(slice.leaf)) consider(value, false);
     for (llvm::Instruction *inst : operands) consider(inst, true);
 
     std::ranges::stable_sort(candidates, [](const Candidate &a, const Candidate &b) {
