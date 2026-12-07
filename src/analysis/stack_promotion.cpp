@@ -153,16 +153,27 @@ private:
     // and writes through guest memory). Each call's area must stay in guest
     // memory, not only the deepest one's. INT64_MIN without calls; nullopt
     // (traced) when nothing may be promoted.
+    //
+    // A tail call (a return right after it) made at or above the entry
+    // SP is no limit: its area lies wholly above the window, and the frame
+    // is dead once it is made.
     std::optional<std::int64_t> window_floor() const {
         std::int64_t floor = std::numeric_limits<std::int64_t>::min();
         for (const auto &[call, sp] : sp_.at_calls()) {
             if (!sp.is_const()) return trace("unknown SP at a call"), std::nullopt;
+            if (sp.value >= kEntry && is_tail(*call)) continue;
             std::optional<std::int64_t> reach = callee_reach_(*call);
             if (!reach) return trace("a callee reaches the stack at an unknown offset"), std::nullopt;
             floor = std::max(floor, wrapping_add(sp.value, std::max(outgoing_area_, *reach)));
         }
         if (floor >= kEntry) return trace("callees reach the entry SP"), std::nullopt;
         return floor;
+    }
+
+    // Whether `call` is directly followed by a return (of its memory token,
+    // or of the one passed in, which the callee returns).
+    static bool is_tail(const llvm::CallInst &call) {
+        return llvm::isa_and_nonnull<llvm::ReturnInst>(call.getNextNode());
     }
 
     // Moves `promoted` (the lowest at `low`) into an alloca named `frame`,

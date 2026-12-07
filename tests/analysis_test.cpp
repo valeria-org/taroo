@@ -211,6 +211,30 @@ TEST(Analysis, ImportTailCallThroughIat) {
     EXPECT_TRUE(facts.functions.at(pid).signature->ret.has_value()); // imports return values
 }
 
+// A tail call made at the entry SP (`jmp program_fib`) does not keep the
+// frame in guest memory: the pushes on program_checked's other path
+// (`push rax; call program_fail`, the callee inlined by then) are promoted.
+TEST(Analysis, TailCallAtEntrySpAllowsStackPromotion) {
+    image::BinaryImage img = load_fixture("program-x64.so");
+    auto program = discover::discover_program(img);
+    ASSERT_TRUE(program);
+    llvm::LLVMContext context;
+    analysis::ProgramLiftOptions options;
+    options.promote_stack = true;
+    auto lifted = analysis::lift_program(context, *program, options);
+    ASSERT_TRUE(lifted);
+    llvm::Function *fn = lifted->module->getFunction(lift::function_name(address_of(img, "program_checked")));
+    ASSERT_NE(fn, nullptr);
+    // Without promotion, both pushes stay guest memory writes.
+    int writes = 0;
+    for (llvm::BasicBlock &block : *fn)
+        for (llvm::Instruction &inst : block)
+            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+                if (llvm::Function *callee = call->getCalledFunction())
+                    writes += callee->getName() == "__taroo_write_64";
+    EXPECT_EQ(writes, 0);
+}
+
 // Pointer parameters with their field accesses, pointers forwarded to
 // callees, pointer results from callers' dereferences, and `return a`.
 class TypeFixtures : public ::testing::TestWithParam<const char *> {};

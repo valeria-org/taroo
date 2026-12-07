@@ -20,7 +20,8 @@
 //     it (or a callee it forwards them to) reads. Only accesses above the
 //     highest such area are promoted. A callee not lifted in the module (an
 //     import, an indirect call) is assumed to read its first 16 stack
-//     arguments.
+//     arguments. A tail call at or above the entry SP sets no such limit:
+//     its area is above the frame, which is dead once it is made.
 
 #include "taroo/analysis/signature.hpp"
 #include "taroo/discover/program.hpp"
