@@ -228,9 +228,6 @@ TEST(FunctionChunks, ChainedUnwindChunkStaysInItsFunction) {
     EXPECT_TRUE(info->tail_targets.contains(*other));
 }
 
-// Closure check: a jump-table bound that held on the incomplete CFG (the
-// range check dominated the jump) is dropped once another resolved table
-// adds an edge into the jump's block; the other table stays resolved.
 // Table-extent scanning (opt-in) resolves a control-flow-flattening
 // dispatcher whose index is opaque: the default bounded methods find only
 // the first state, extent scanning reads the table to its end. It stays off
@@ -255,6 +252,9 @@ TEST(JumpTableClosure, ExtentScanResolvesFlatteningDispatcher) {
     EXPECT_EQ(biggest(on), 4u);    // the whole four-state table
 }
 
+// Closure check: a jump-table bound that held on the incomplete CFG (the
+// range check dominated the jump) is dropped once another resolved table
+// adds an edge into the jump's block; the other table stays resolved.
 TEST(JumpTableClosure, StaleBoundIsDropped) {
     image::BinaryImage img = load_fixture("stale_bound-x64.dll");
     auto entry = address_of(img, "stale");
