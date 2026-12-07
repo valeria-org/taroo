@@ -1,3 +1,4 @@
+#include "taroo/analysis/clean.hpp"
 #include "taroo/analysis/export.hpp"
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
@@ -402,4 +403,39 @@ TEST(Analysis, AbiConformance) {
         for (const auto &[entry, f] : analysis::analyze(*p, *l->module).functions)
             if (f.signature) EXPECT_TRUE(f.abi_conforming) << fixture << " " << f.name << ": " << f.prototype;
     }
+}
+
+// The stack a native entry reserves for its state-passing callees: recursion
+// adds the budget to the bounded need of the other callees, and a recursive
+// callee still counts one activation of its own frame.
+TEST(Analysis, StateCalleeStackAddsRecursionBudget) {
+    constexpr std::uint64_t kCall = 8; // return address
+    analysis::ProgramFacts facts;
+    auto add = [&](std::uint64_t entry, std::int64_t frame, std::set<std::uint64_t> callees) {
+        analysis::FunctionFacts f;
+        f.frame_bytes = frame;
+        f.callees = std::move(callees);
+        facts.functions[entry] = std::move(f);
+    };
+    // E calls A (non-recursive, 128 KiB frame) and B (recursive, 32 KiB frame).
+    add(0xE, 0x10, {0xA, 0xB});
+    add(0xA, 0x20000, {});
+    add(0xB, 0x8000, {0xB});
+    auto state_passing = [](std::uint64_t) { return true; };
+
+    std::map<std::uint64_t, analysis::CalleeStack> memo;
+    const std::uint64_t need = analysis::state_callee_stack(facts, 0xE, state_passing, kCall, memo);
+    EXPECT_EQ(need, kCall + 0x20000 + analysis::kRecursionStackBytes);
+    EXPECT_GE(need, kCall + 0x8000 + analysis::kRecursionStackBytes);
+
+    // B alone: its first activation and its call back into itself, plus the
+    // budget, even when one frame is past 16 KiB.
+    add(0xF, 0x10, {0xB});
+    EXPECT_EQ(analysis::state_callee_stack(facts, 0xF, state_passing, kCall, memo),
+              2 * (kCall + 0x8000) + analysis::kRecursionStackBytes);
+
+    // Without recursion the need is exact.
+    std::map<std::uint64_t, analysis::CalleeStack> fresh;
+    add(0xC, 0x20, {0xA});
+    EXPECT_EQ(analysis::state_callee_stack(facts, 0xC, state_passing, kCall, fresh), kCall + 0x20000);
 }

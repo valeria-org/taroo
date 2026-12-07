@@ -1,3 +1,12 @@
+// Whole-program lifting, the first step after discovery. Every discovered
+// function is translated into one module as a state-passing function
+// `ptr sub_<entry>(ptr State, ptr mem)`. Import stubs and import slots become
+// `import.<name>` declarations, and unresolved indirect transfers call
+// `__taroo_call_indirect`, which emit_dispatcher defines as a switch over the
+// lifted entries. After optimization, resolve_indirect_calls turns calls
+// through constant import slots and relocated code pointers into direct
+// calls. The result feeds analyze() (facts.cpp) and lift_clean (clean.cpp).
+
 #include "taroo/analysis/program_module.hpp"
 
 #include "taroo/analysis/signature.hpp"
@@ -16,6 +25,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 
 namespace taroo::analysis {
 
@@ -37,6 +47,48 @@ llvm::Function *declare_lifted(llvm::Module &module, const std::string &name) {
 std::string import_label(const image::Import &import) {
     if (!import.name.empty()) return import.name;
     return std::format("{}#{}", import.module, import.ordinal.value_or(0));
+}
+
+// The translator's options for one discovered function. The result points
+// into `info` and into `import_tail_calls` (filled here: tail-call site →
+// `import.<name>`), and its callbacks capture `program`; all three must
+// outlive the translate_function call that uses it.
+lift::FunctionOptions function_options(const discover::Program &program, const discover::FunctionInfo &info,
+                                       const ProgramLiftOptions &options,
+                                       std::map<std::uint64_t, std::string> &import_tail_calls) {
+    const image::BinaryImage &image = program.image();
+    lift::FunctionOptions fn_options;
+    fn_options.abi_flags_dead = options.abi_flags_dead;
+    fn_options.jump_targets = &info.jump_tables;
+    fn_options.tail_call_targets = &info.pointer_tail_calls;
+    for (const auto &[site, slot] : info.import_tail_calls)
+        if (const image::Import *import = image.import_at_slot(slot))
+            import_tail_calls[site] = import_function_name(import_label(*import));
+    fn_options.import_tail_calls = &import_tail_calls;
+    // Direct calls to import stubs (PLT, __stubs) name the import.
+    fn_options.callee_name = [&image](std::uint64_t address) {
+        if (const image::Import *import = image.import_at_stub(address))
+            return import_function_name(import_label(*import));
+        return lift::function_name(address);
+    };
+    fn_options.mark_returns = options.analysis_markers;
+    fn_options.dispatch_indirect_jumps = options.dispatcher;
+    fn_options.block_budget = options.block_budget;
+    for (const discover::ExceptionHandler &h : info.handlers)
+        if (h.in_function()) fn_options.exception_edges.push_back({h.try_begin, h.try_end, h.target});
+    fn_options.is_noreturn = [&program, &image](std::uint64_t address) {
+        if (const image::Import *import = image.import_at_stub(address))
+            return discover::is_noreturn_import(import->name);
+        const discover::FunctionInfo *callee = program.function(address);
+        return callee != nullptr && callee->noreturn;
+    };
+    fn_options.is_noreturn_call = [&info, &image](std::uint64_t site) {
+        auto slot = info.import_calls.find(site);
+        if (slot == info.import_calls.end()) return false;
+        const image::Import *import = image.import_at_slot(slot->second);
+        return import != nullptr && discover::is_noreturn_import(import->name);
+    };
+    return fn_options;
 }
 
 } // namespace
@@ -118,46 +170,14 @@ Result<ProgramModule> lift_program(llvm::LLVMContext &context, const discover::P
     out.module = lift::create_module(context, image.name(), image.arch());
     lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
 
-    // Direct calls to import stubs (PLT, __stubs) name the import.
-    auto callee_name = [&image](std::uint64_t address) {
-        if (const image::Import *import = image.import_at_stub(address))
-            return import_function_name(import_label(*import));
-        return lift::function_name(address);
-    };
-
     for (const auto &[entry, info] : program.functions()) {
         if (!info.ok()) {
             out.failed.emplace_back(entry, info.error);
             continue;
         }
         if (image.import_at_stub(entry)) continue; // a stub, not a function
-        lift::FunctionOptions fn_options;
-        fn_options.abi_flags_dead = options.abi_flags_dead;
-        fn_options.jump_targets = &info.jump_tables;
-        fn_options.tail_call_targets = &info.pointer_tail_calls;
-        std::map<std::uint64_t, std::string> import_tail_calls;
-        for (const auto &[site, slot] : info.import_tail_calls)
-            if (const image::Import *import = image.import_at_slot(slot))
-                import_tail_calls[site] = import_function_name(import_label(*import));
-        fn_options.import_tail_calls = &import_tail_calls;
-        fn_options.callee_name = callee_name;
-        fn_options.mark_returns = options.analysis_markers;
-        fn_options.dispatch_indirect_jumps = options.dispatcher;
-        fn_options.block_budget = options.block_budget;
-        for (const discover::ExceptionHandler &h : info.handlers)
-            if (h.in_function()) fn_options.exception_edges.push_back({h.try_begin, h.try_end, h.target});
-        fn_options.is_noreturn = [&program, &image](std::uint64_t address) {
-            if (const image::Import *import = image.import_at_stub(address))
-                return discover::is_noreturn_import(import->name);
-            const discover::FunctionInfo *callee = program.function(address);
-            return callee != nullptr && callee->noreturn;
-        };
-        fn_options.is_noreturn_call = [&info, &image](std::uint64_t site) {
-            auto slot = info.import_calls.find(site);
-            if (slot == info.import_calls.end()) return false;
-            const image::Import *import = image.import_at_slot(slot->second);
-            return import != nullptr && discover::is_noreturn_import(import->name);
-        };
+        std::map<std::uint64_t, std::string> import_tail_calls; // referenced by fn_options
+        const lift::FunctionOptions fn_options = function_options(program, info, options, import_tail_calls);
         auto fn = lift::translate_function(*out.module, layout, *info.cfg, fn_options);
         if (!fn) {
             out.failed.emplace_back(entry, fn.error().message);
