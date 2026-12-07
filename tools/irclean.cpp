@@ -1,3 +1,13 @@
+// taroo-irclean: cleanup stage for recovered LLVM IR.
+//
+// The block exporter (lower_block_semantics.py) is intentionally independent
+// of the native lifter. This final stage applies the same verified MBA and
+// predicate rewrites as taroo's clean pipeline to its standalone LLVM module
+// (or another caller-supplied LLVM module):
+//   1. lift::optimize, then up to kMaxMbaRounds of analysis::simplify_mba;
+//   2. analysis::simplify_predicates, whose proofs go to <output>.proofs.json;
+//   3. with --unary, drop an initial-state pointer parameter that the
+//      optimized code provably never uses.
 #include "taroo/analysis/mba.hpp"
 #include "taroo/lift/optimize.hpp"
 
@@ -15,9 +25,41 @@
 #include <string_view>
 #include <vector>
 
-// The block exporter is intentionally independent of the native lifter. This
-// final stage applies the same verified MBA rewrites as taroo's clean pipeline
-// to its standalone LLVM module (or another caller-supplied LLVM module).
+namespace {
+// A bounded second round catches identities exposed by propagation through
+// guest joins without turning this tool into an unbounded rewrite loop.
+constexpr unsigned kMaxMbaRounds = 2;
+
+// --unary: wrap every `i64 f(i64, ptr %initial)` as `i64 f(i64)`, passing a
+// null state pointer. This is permitted only after optimization proves that
+// the initial memory parameter is unused. Never fill an observable input
+// with zero. Returns false (after printing why) if a function does not fit.
+bool remove_unused_initial_state(llvm::Module &module, llvm::LLVMContext &context) {
+    std::vector<llvm::Function *> functions;
+    for (auto &fn : module) if (!fn.isDeclaration()) functions.push_back(&fn);
+    for (auto *fn : functions) {
+        if (fn->arg_size() != 2 || !fn->getReturnType()->isIntegerTy(64) ||
+            !fn->getArg(0)->getType()->isIntegerTy(64) ||
+            !fn->getArg(1)->getType()->isPointerTy() ||
+            fn->getArg(1)->getName() != "initial" || !fn->getArg(1)->use_empty()) {
+            std::println(stderr, "{}: cannot remove an observable or unrecognized initial-state parameter", fn->getName().str());
+            return false;
+        }
+        auto name = fn->getName().str();
+        fn->setName(name + ".state");
+        fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+        fn->addFnAttr(llvm::Attribute::AlwaysInline);
+        auto *type = llvm::FunctionType::get(fn->getReturnType(), {fn->getArg(0)->getType()}, false);
+        auto *wrapper = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, name, module);
+        wrapper->getArg(0)->setName("argument");
+        llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", wrapper));
+        builder.CreateRet(builder.CreateCall(fn, {wrapper->getArg(0),
+            llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(fn->getArg(1)->getType()))}));
+    }
+    return true;
+}
+}
+
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 4 || (argc == 4 && std::string_view(argv[3]) != "--unary")) {
         std::println(stderr, "usage: taroo-irclean <input.ll> <output.ll> [--unary]");
@@ -31,9 +73,7 @@ int main(int argc, char **argv) {
     std::size_t before = 0, after = 0, rewrites = 0;
     for (const auto &fn : *module) before += taroo::lift::ir_stats(fn).instructions;
     taroo::lift::optimize(*module);
-    // A bounded second round catches identities exposed by propagation through
-    // guest joins without turning this tool into an unbounded rewrite loop.
-    for (unsigned round = 0; round < 2; ++round) {
+    for (unsigned round = 0; round < kMaxMbaRounds; ++round) {
         auto result = taroo::analysis::simplify_mba(*module);
         if (!result) { std::println(stderr, "{}", result.error().message); return 1; }
         rewrites += *result;
@@ -44,29 +84,7 @@ int main(int argc, char **argv) {
     if (!proofs) { std::println(stderr, "{}", proofs.error().message); return 1; }
     if (!proofs->empty()) taroo::lift::optimize(*module);
     if (argc == 4) {
-        // This is permitted only after optimization proves that the initial
-        // memory parameter is unused. Never fill an observable input with zero.
-        std::vector<llvm::Function *> functions;
-        for (auto &fn : *module) if (!fn.isDeclaration()) functions.push_back(&fn);
-        for (auto *fn : functions) {
-            if (fn->arg_size() != 2 || !fn->getReturnType()->isIntegerTy(64) ||
-                !fn->getArg(0)->getType()->isIntegerTy(64) ||
-                !fn->getArg(1)->getType()->isPointerTy() ||
-                fn->getArg(1)->getName() != "initial" || !fn->getArg(1)->use_empty()) {
-                std::println(stderr, "{}: cannot remove an observable or unrecognized initial-state parameter", fn->getName().str());
-                return 1;
-            }
-            auto name = fn->getName().str();
-            fn->setName(name + ".state");
-            fn->setLinkage(llvm::GlobalValue::InternalLinkage);
-            fn->addFnAttr(llvm::Attribute::AlwaysInline);
-            auto *type = llvm::FunctionType::get(fn->getReturnType(), {fn->getArg(0)->getType()}, false);
-            auto *wrapper = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, name, *module);
-            wrapper->getArg(0)->setName("argument");
-            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", wrapper));
-            builder.CreateRet(builder.CreateCall(fn, {wrapper->getArg(0),
-                llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(fn->getArg(1)->getType()))}));
-        }
+        if (!remove_unused_initial_state(*module, context)) return 1;
         taroo::lift::optimize(*module);
     }
     if (llvm::verifyModule(*module, &llvm::errs())) return 1;

@@ -1,3 +1,10 @@
+# taroo's layered static libraries, each exported as a taroo::<name> alias:
+#   core -> image, arch -> sem (archsem lifting) -> lift (LLVM IR)
+#        -> discover -> analysis -> devirt, plus testing (differential tests).
+# A library links only layers below it; LLVM and the Rust libraries are kept
+# PRIVATE wherever the public headers do not need them.
+
+# Errors, Result<T> and the Arch enumeration shared by every layer.
 add_library(taroo_core STATIC
     core/error.cpp
     core/arch.cpp)
@@ -15,6 +22,7 @@ add_library(taroo_image STATIC
 add_library(taroo::image ALIAS taroo_image)
 target_link_libraries(taroo_image PUBLIC taroo::core PRIVATE taroo::llvm)
 
+# Register files of the supported architectures.
 add_library(taroo_arch STATIC
     arch/register_file.cpp
     arch/x86_64.cpp
@@ -22,6 +30,7 @@ add_library(taroo_arch STATIC
 add_library(taroo::arch ALIAS taroo_arch)
 target_link_libraries(taroo_arch PUBLIC taroo::core)
 
+# Instruction semantics from Architectura (archsem-capi).
 add_library(taroo_sem STATIC
     sem/lifter.cpp
     sem/dump.cpp
@@ -30,11 +39,13 @@ add_library(taroo_sem STATIC
 add_library(taroo::sem ALIAS taroo_sem)
 target_link_libraries(taroo_sem PUBLIC taroo::core taroo::image taroo::arch archsem::archsem)
 
+# Bit-vector expression simplification through bitwright.
 add_library(taroo_expr STATIC
     expr/bitwright.cpp)
 add_library(taroo::expr ALIAS taroo_expr)
 target_link_libraries(taroo_expr PUBLIC taroo::core PRIVATE taroo::bitwright)
 
+# Translation of instruction semantics to LLVM IR, and its optimization.
 add_library(taroo_lift STATIC
     lift/module.cpp
     lift/state.cpp

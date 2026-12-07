@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from check_block_semantics import RowExpressionResolver
 
@@ -156,7 +157,6 @@ def create(source, output, proof_index):
         row.update({key:row.get("recovery_timing", {}).get(key) for key in ("cfg_seconds", "semantics_seconds")})
         row["postprocess_wall_seconds"] = sum(v["wall_seconds"] for k, v in row["stages"].items() if k != "recovery")
         if row["return_candidate"]:
-            import re
             log = Path(row["stages"]["clean_return"]["log"]).read_text(errors="replace")
             match = re.search(re.escape(row["name"]) + r": (\d+) instructions, (\d+) blocks, (\d+) loads, (\d+) stores", log)
             if match: row.update(clean_instructions=int(match[1]), clean_loads=int(match[3]), clean_stores=int(match[4]))

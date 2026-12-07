@@ -1,7 +1,12 @@
+# taroo: binary lifter, deobfuscator and devirtualizer built on Architectura's
+# archsem-capi (instruction semantics) and bitwright (bit-vector reasoning).
+# cmake/ holds the dependency and option modules, src/ the libraries, tools/
+# the command-line drivers and pipeline scripts, tests/ the test suite.
 cmake_minimum_required(VERSION 3.28)
 
-# LLVM 21 on this machine is a static /MT, no-RTTI build. Everything linked into
-# taroo (including the Rust archsem staticlib) must use the static release CRT.
+# On MSVC, taroo expects a static /MT, no-RTTI LLVM 21 build. Everything linked
+# into taroo (including the Rust archsem and bitwright staticlibs) must
+# therefore use the static release CRT.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "MSVC runtime library")
 
 project(taroo VERSION 0.1.0 LANGUAGES C CXX)
