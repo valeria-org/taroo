@@ -151,31 +151,23 @@ public:
         // let O2 clean up around the rewrites.
         if (options_.deobfuscate) (void)simplify_mba(module_);
 
-        // Perform final optimization pass against the IR. Continue optimizing
-        // until IR instruction count stabilizes or 10 iterations are reached.
-        //
-        // This pipeline is based off Mergen's optimization pipeline.
-        // See https://github.com/NaC-L/Mergen/blob/main/ARCHITECTURE.md#run_opts-fixpoint-loop
         if (options_.optimize) {
-            // First pass: O1 until inst. count stabilizes + inttoptr promotion to GEP
-            size_t lastInstCount = module_.getInstructionCount();
-            int runs = 0;
-            bool changed = false, rebased = false;
-            do {
-                // Fold 'inttoptr' instructions
-                rebased = rebase_int_pointers();
-                if (!fold_readonly_loads() && !rebased) break;
-                lift::optimize(module_, lift::OptLevel::O1);
-                 size_t newInstCount = module_.getInstructionCount();
-                if (newInstCount < lastInstCount) {
-                  lastInstCount = newInstCount;
-                  changed = true;
-                }
-                runs++;
-            } while ((rebased || changed) && runs < 5);
-
-            // Second pass: O2 pipeline
             lift::optimize(module_, lift::OptLevel::O2);
+            // Folding a read-only load can expose another constant address
+            // (a table read through a table), and rebasing inttoptr into GEPs
+            // off @image lets LLVM see through the arithmetic: repeat until a
+            // round finds nothing to fold or stops shrinking the module.
+            constexpr int kMaxFoldRounds = 8;
+            std::size_t size = module_.getInstructionCount();
+            for (int round = 0; round < kMaxFoldRounds; ++round) {
+                const bool rebased = rebase_int_pointers();
+                const bool folded = fold_readonly_loads();
+                if (!rebased && !folded) break;
+                lift::optimize(module_, lift::OptLevel::O2);
+                const std::size_t new_size = module_.getInstructionCount();
+                if (!folded && new_size >= size) break; // only rebasing, and it gained nothing
+                size = new_size;
+            }
         }
         name_data();
 
@@ -326,9 +318,6 @@ private:
         }
     }
 
-    // Promote 'inttoptr' instructions into GEP instructions with the original source and offset.
-    // NOTE(nubbsterr): Is this actually the case? Code's a bit hard to read. Should also do testing
-    // to see if this is worth keeping since *I believe* LLVM has a better time concretizing 'inttoptr'?
     bool rebase_int_pointers() {
         bool changed = false;
         for (llvm::Function &fn : module_)
@@ -1219,20 +1208,26 @@ private:
 } // namespace
 
 Result<CleanProgram> lift_clean(llvm::LLVMContext &context, const discover::Program &program,
-                                analysis::ProgramModule &mod, const ProgramFacts &facts,
-                                const CleanOptions &clean_options, const analysis::ProgramLiftOptions &lift_options) {
-    // Clean up the lifted IR:
-    // - Lower stack to allocas
-    // - Brighten functions (restore calling convention)
-    // - Perform O1 and O2 optimization passes
+                                const ProgramFacts &facts, const CleanOptions &options) {
+    // The cleaner needs its own lift: unoptimized (it inlines and promotes the
+    // State itself), without analysis markers, and with the dispatcher, so an
+    // unresolved indirect jump still has a callee to lower. The analysis
+    // module behind `facts` was lifted with different options and cannot be
+    // reused.
+    ProgramLiftOptions lift_options;
+    lift_options.optimize = false;
+    lift_options.abi_flags_dead = true;
+    lift_options.dispatcher = true;
+    auto lifted = lift_program(context, program, lift_options);
+    if (!lifted) return std::unexpected(lifted.error());
     // Indirect calls become @taroo.icall calls, not the state dispatcher.
-    if (llvm::Function *dispatch = mod.module->getFunction(std::string(lift::runtime::kCallIndirect)))
+    if (llvm::Function *dispatch = lifted->module->getFunction(std::string(lift::runtime::kCallIndirect)))
         dispatch->deleteBody();
-    Cleaner cleaner(context, program, facts, clean_options, *mod.module);
+    Cleaner cleaner(context, program, facts, options, *lifted->module);
     auto out = cleaner.run();
     if (!out) return out;
-    out->module = std::move(mod.module);
-    out->failed = std::move(mod.failed);
+    out->module = std::move(lifted->module);
+    out->failed = std::move(lifted->failed);
     return out;
 }
 

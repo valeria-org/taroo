@@ -1996,7 +1996,7 @@ int cmd_lift_clean(std::span<char *const> raw_args) {
     taroo::analysis::CleanOptions clean_options;
     clean_options.optimize = !has_flag(*args, "--no-opt");
     clean_options.deobfuscate = !has_flag(*args, "--no-deobfuscate");
-    auto clean = taroo::analysis::lift_clean(context, *program, *analysis, facts, clean_options, options);
+    auto clean = taroo::analysis::lift_clean(context, *program, facts, clean_options);
     if (!clean) {
         std::println(stderr, "error: {}", clean.error().message);
         return 1;
