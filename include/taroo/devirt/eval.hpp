@@ -310,7 +310,10 @@ enum class EvalStop : std::uint8_t {
     Fault,       // the region's fault path
     Unknown,     // an address or a dispatch target that is not determined
     Unsupported, // an instruction the evaluator does not model
-    Budget,      // EvalOptions::max_steps ran out (e.g. a loop the path never leaves)
+    Budget,      // a budget ran out: EvalOptions::max_steps here (e.g. a loop
+                 // the path never leaves), or a caller's path, evaluation or
+                 // cache budget (explore reuses it for its own limits). Also
+                 // the default `stop` value while evaluation is still running.
 };
 
 std::string_view to_string(EvalStop stop) noexcept;
