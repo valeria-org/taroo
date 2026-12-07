@@ -1,3 +1,13 @@
+// Symbolic transfer functions for one recovered guest block (stage 5).
+//
+// recover_block_semantics turns the entry state into symbolic inputs
+// (ByteStore::begin_semantic_block), then replays the block's handlers one
+// after another, forking at each data branch or finite indexed read the way
+// explore_paths does. Every finished path becomes a BlockOutcome: its guards,
+// the final expression of every byte it wrote, its ordered memory accesses
+// and how it left the block. Anything the evaluator could not express is
+// recorded as a gap, and such an outcome is not `exact`.
+
 #include "taroo/devirt/block_semantics.hpp"
 #include "replay_inputs.hpp"
 #include <llvm/IR/LLVMContext.h>

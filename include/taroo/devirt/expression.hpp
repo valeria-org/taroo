@@ -1,5 +1,14 @@
 #pragma once
 
+// Symbolic expressions as the devirtualizer hands them out.
+//
+// SemanticExpression is an immutable handle to a bitwright expression in a
+// shared arena, with a printable and JSON form. Guards, written bytes and
+// memory accesses of recovered semantics (block_semantics.hpp, EvalResult)
+// are expressed with it. ConstantProof / ConstantProofCache carry Z3 proofs
+// that a subexpression is constant (prove_constants.cpp), so a later run can
+// reuse them after checking each one again.
+
 #include "taroo/core/error.hpp"
 #include <llvm/ADT/APInt.h>
 #include <llvm/Support/KnownBits.h>

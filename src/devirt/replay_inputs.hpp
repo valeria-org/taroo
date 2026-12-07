@@ -1,5 +1,13 @@
 #pragma once
 
+// Seeding a saved entry state before handler replays.
+//
+// When explore_paths, recover_guest_cfg or recover_block_semantics replay one
+// handler once per fork arm, every replay starts from a copy of the same
+// saved entry. prepare_replay_inputs writes the options' register values and
+// return address into that entry, and creates its symbolic inputs once, so
+// all sibling replays share them.
+
 #include "taroo/devirt/eval.hpp"
 #include "taroo/lift/state.hpp"
 #include <algorithm>

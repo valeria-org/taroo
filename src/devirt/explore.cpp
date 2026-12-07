@@ -1,3 +1,18 @@
+// Running handler after handler, and forking at guest data (stage 3).
+//
+// explore_paths evaluates the handler at a guest entry, follows its dispatch
+// to the next handler, and so on. When the evaluator stops at a DataBranch (a
+// branch on guest data, or a read from a finite set of addresses) it replays
+// that handler from its saved entry state once per arm, so the result is a
+// bounded path tree (ExploreResult): nodes are straight runs of handlers,
+// edges are the choices taken at forks.
+//
+// NativeHandlerCache is the default HandlerEvaluator: it recovers each
+// handler's Region (region.cpp), lifts it (lift.cpp) -- preferably by
+// appending to one shared, unoptimized function so overlapping handlers
+// share IR -- and evaluates the result with the byte-level evaluator
+// (eval.hpp). It can also save and load prepared bitcode snapshots.
+
 #include "taroo/devirt/explore.hpp"
 #include "taroo/devirt/lift.hpp"
 #include "taroo/lift/module.hpp"
@@ -27,6 +42,25 @@
 #include <chrono>
 
 namespace taroo::devirt {
+
+namespace {
+
+// Native instruction addresses NativeHandlerCache remembers as reusable
+// entries into already-lifted code. Past this, new handlers are still lifted
+// and cached; they are just not offered as entries for later ones.
+constexpr std::size_t kMaxSharedNativeEntries = 32768;
+
+// Schema tag of a prepared-handler manifest, also mixed into its binding.
+constexpr char kPreparedSchema[] = "taroo.prepared_handlers.v1";
+
+// The lifted function of the handler at `address`, in every module the cache
+// builds, saves or loads.
+std::string region_function_name(std::uint64_t address) { return std::format("region_{:x}", address); }
+
+// The bitcode file of one prepared handler inside a snapshot directory.
+std::string prepared_handler_file(std::uint64_t address) { return std::format("{:016x}.bc", address); }
+
+} // namespace
 
 Result<ExploreResult> explore_paths(const HandlerEvaluator &evaluate_handler,
                                     std::uint64_t entry, ByteStore memory,
@@ -211,7 +245,7 @@ struct NativeHandlerCache::Impl {
                     ++reuse_rejected_dependencies; return;
                 }
         for (const auto &block : fn) {
-            if (native_entries.size() >= 32768) break;
+            if (native_entries.size() >= kMaxSharedNativeEntries) break;
             if (&block == &start || block.empty() || !block.phis().empty()) continue;
             if (auto pc = lift::guest_pc(block.front()); pc && region.steps.contains(*pc))
                 // Native instruction blocks precede translator helper blocks.
@@ -269,7 +303,7 @@ struct NativeHandlerCache::Impl {
                 if (!shared_module) shared_module = lift::create_module(context, image.name(), image.arch());
                 auto appended = timed(&EvalAllocationDiagnostic::lift_seconds, [&] {
                     return detail::append_native_region(*shared_module, layout, lifter, image, *region,
-                        std::format("region_{:x}", at), shared_regions);
+                        region_function_name(at), shared_regions);
                 });
                 if (appended) {
                     lifted_instruction_instances += appended->new_native_instructions;
@@ -279,7 +313,7 @@ struct NativeHandlerCache::Impl {
                     // supplies explicit native starts, never translator helpers.
                     const bool complete = region->complete();
                     for (const auto &[pc, step] : region->steps) {
-                        if (native_entries.size() >= 32768) break;
+                        if (native_entries.size() >= kMaxSharedNativeEntries) break;
                         native_entries.try_emplace(pc, Entry{appended->function,
                             shared_regions.blocks.at(pc), complete});
                     }
@@ -291,7 +325,7 @@ struct NativeHandlerCache::Impl {
                     lift_options.stack_memory = false;
                     auto fn = timed(&EvalAllocationDiagnostic::lift_seconds, [&] {
                         return lift_region(*module, layout, lifter, image, *region,
-                                           std::format("region_{:x}", at), lift_options);
+                                           region_function_name(at), lift_options);
                     });
                     if (!fn) { if (profile) profile->mark_failed(); return std::unexpected(fn.error()); }
                     lifted_instruction_instances += region->steps.size();
@@ -317,7 +351,7 @@ struct NativeHandlerCache::Impl {
         auto string = [&](std::string_view value) {
             number(value.size()); hash.update(llvm::StringRef(value));
         };
-        string("taroo.prepared_handlers.v1"); string(producer);
+        string(kPreparedSchema); string(producer);
         string(to_string(image.arch())); string(to_string(lifter.arch())); number(image.image_base());
         number(lifter.optimizes_fragments());
         number(region_options.max_instructions); number(region_options.max_states);
@@ -344,7 +378,7 @@ struct NativeHandlerCache::Impl {
         llvm::raw_string_ostream errors(diagnostic);
         if (llvm::verifyModule(module, &errors))
             return make_error(ErrorCode::InvalidArgument, "invalid prepared module IR: " + diagnostic);
-        auto *fn = module.getFunction(std::format("region_{:x}", entry));
+        auto *fn = module.getFunction(region_function_name(entry));
         auto *ptr = llvm::PointerType::getUnqual(context);
         auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {ptr, ptr}, false);
         if (!fn || fn->isDeclaration() || fn->getFunctionType() != type ||
@@ -427,7 +461,7 @@ Result<void> NativeHandlerCache::save_prepared(const std::filesystem::path &dire
             auto *fn = llvm::dyn_cast_or_null<llvm::Function>(mapping.lookup(handler.function));
             auto *block = llvm::dyn_cast_or_null<llvm::BasicBlock>(mapping.lookup(handler.entry));
             if (!fn || !block) return make_error(ErrorCode::InvalidArgument, "cannot materialize shared native entry");
-            fn->setName(std::format("region_{:x}", at));
+            fn->setName(region_function_name(at));
             llvm::cast<llvm::BranchInst>(fn->getEntryBlock().getTerminator())->setSuccessor(0, block);
             llvm::removeUnreachableBlocks(*fn);
             module = alias.get();
@@ -437,14 +471,14 @@ Result<void> NativeHandlerCache::save_prepared(const std::filesystem::path &dire
         llvm::raw_svector_ostream stream(bytes);
         llvm::WriteBitcodeToFile(*module, stream);
         llvm::StringRef data(bytes.data(), bytes.size());
-        const auto name = std::format("{:016x}.bc", at);
+        const auto name = prepared_handler_file(at);
         if (auto written = prepared_write(directory / name, data); !written) return written;
         entries.push_back(llvm::json::Object{{"entry", std::format("{:x}", at)},
             {"bytes", bytes.size()}, {"sha256", prepared_digest(data)}});
     }
     std::string text;
     llvm::raw_string_ostream out(text);
-    out << llvm::json::Value(llvm::json::Object{{"schema", "taroo.prepared_handlers.v1"},
+    out << llvm::json::Value(llvm::json::Object{{"schema", kPreparedSchema},
         {"producer", std::string(producer)}, {"binding", impl_->binding(producer)}, {"handlers", std::move(entries)}});
     // The manifest is the completion marker; missing/truncated manifests fail
     // to load. This trusted-local format does not promise crash durability.
@@ -461,7 +495,7 @@ Result<std::size_t> NativeHandlerCache::load_prepared(const std::filesystem::pat
     auto parsed = llvm::json::parse((*manifest)->getBuffer());
     if (!parsed) return make_error(ErrorCode::InvalidArgument, llvm::toString(parsed.takeError()));
     const auto *root = parsed->getAsObject();
-    if (!root || root->getString("schema") != "taroo.prepared_handlers.v1" ||
+    if (!root || root->getString("schema") != kPreparedSchema ||
         root->getString("producer") != llvm::StringRef(producer) || root->getString("binding") != impl_->binding(producer))
         return make_error(ErrorCode::InvalidArgument, "prepared cache image, producer or options mismatch");
     const auto *entries = root->getArray("handlers");
@@ -481,7 +515,7 @@ Result<std::size_t> NativeHandlerCache::load_prepared(const std::filesystem::pat
             !impl_->image.is_executable(at) || pending.contains(at))
             return make_error(ErrorCode::InvalidArgument, "invalid or duplicate prepared handler address");
         // The path is derived from a parsed address, never from manifest text.
-        auto bytes = llvm::MemoryBuffer::getFile((directory / std::format("{:016x}.bc", at)).string());
+        auto bytes = llvm::MemoryBuffer::getFile((directory / prepared_handler_file(at)).string());
         if (!bytes) return make_error(ErrorCode::Io, "cannot read prepared handler bitcode");
         if ((*bytes)->getBufferSize() != static_cast<std::uint64_t>(*size) ||
             prepared_digest((*bytes)->getBuffer()) != *digest)
