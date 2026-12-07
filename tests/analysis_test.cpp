@@ -1,19 +1,23 @@
 #include "taroo/analysis/export.hpp"
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
+#include "taroo/analysis/stack_pointer.hpp"
 #include "taroo/image/loader.hpp"
 #include "taroo/lift/function.hpp"
 
 #include <gtest/gtest.h>
 
+#include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <filesystem>
+#include <limits>
 
 using namespace taroo;
 
@@ -402,4 +406,114 @@ TEST(Analysis, AbiConformance) {
         for (const auto &[entry, f] : analysis::analyze(*p, *l->module).functions)
             if (f.signature) EXPECT_TRUE(f.abi_conforming) << fixture << " " << f.name << ": " << f.prototype;
     }
+}
+
+// ─── StackPointerAnalysis on hand-written IR ────────────────────────────────
+
+namespace {
+
+// The State's stack pointer field in the hand-written functions below (a
+// register field, rax-like, sits at 0).
+constexpr std::uint64_t kTestSpField = 32;
+
+std::unique_ptr<llvm::Module> parse_ir(llvm::LLVMContext &context, std::string_view source) {
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyString(llvm::StringRef(source.data(), source.size()), diagnostic, context);
+    if (!module) ADD_FAILURE() << diagnostic.getMessage().str();
+    return module;
+}
+
+const llvm::Value *named(const llvm::Function &fn, std::string_view name) {
+    for (const llvm::BasicBlock &block : fn)
+        for (const llvm::Instruction &inst : block)
+            if (inst.getName() == llvm::StringRef(name.data(), name.size())) return &inst;
+    ADD_FAILURE() << "no %" << name;
+    return nullptr;
+}
+
+} // namespace
+
+// A callee that zeroes registers through a merged memset, or a wide store
+// from a lower field, writes them; storing back a loaded value does not.
+TEST(StackPointer, PreservesSeesMemsetAndWideStores) {
+    llvm::LLVMContext context;
+    auto module = parse_ir(context, R"(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @sub_1000(ptr %state, ptr %mem) {
+  ret void
+}
+define void @sub_2000(ptr %state, ptr %mem) {
+  %f = getelementptr i8, ptr %state, i64 8
+  call void @llvm.memset.p0.i64(ptr %f, i8 0, i64 16, i1 false)
+  ret void
+}
+define void @sub_3000(ptr %state, ptr %mem) {
+  store i128 0, ptr %state
+  ret void
+}
+define void @sub_4000(ptr %state, ptr %mem) {
+  %f = getelementptr i8, ptr %state, i64 8
+  %v = load i64, ptr %f
+  store i64 %v, ptr %f
+  ret void
+}
+)");
+    ASSERT_TRUE(module);
+    analysis::StackPointerAnalysis sp(*module->getFunction("sub_1000"), 0x1000, kTestSpField, 8);
+    EXPECT_FALSE(sp.preserves(module->getFunction("sub_2000"), 8));
+    EXPECT_FALSE(sp.preserves(module->getFunction("sub_2000"), 16));
+    EXPECT_TRUE(sp.preserves(module->getFunction("sub_2000"), 0));
+    EXPECT_FALSE(sp.preserves(module->getFunction("sub_3000"), 8));
+    EXPECT_TRUE(sp.preserves(module->getFunction("sub_4000"), 8));
+}
+
+// `mov eax, N; sub rsp, rax` resolves through the constant stored to rax,
+// unless a runtime call given the State may have changed rax in between.
+TEST(StackPointer, StoredConstantEndsAtStateWritingCall) {
+    llvm::LLVMContext context;
+    auto module = parse_ir(context, R"(
+declare void @__taroo_op.test(ptr) memory(argmem: readwrite)
+define void @sub_1000(ptr %state, ptr %mem) {
+  %spp = getelementptr i8, ptr %state, i64 32
+  store i64 4096, ptr %state
+  %n1 = load i64, ptr %state
+  %sp0 = load i64, ptr %spp
+  %kept = sub i64 %sp0, %n1
+  call void @__taroo_op.test(ptr %state)
+  %n2 = load i64, ptr %state
+  %clobbered = sub i64 %sp0, %n2
+  ret void
+}
+)");
+    ASSERT_TRUE(module);
+    const llvm::Function &fn = *module->getFunction("sub_1000");
+    analysis::StackPointerAnalysis sp(fn, 0x1000, kTestSpField, 8);
+    analysis::SpValue kept = sp.offset(named(fn, "kept"));
+    ASSERT_TRUE(kept.is_const());
+    EXPECT_EQ(kept.value, -4096);
+    EXPECT_FALSE(sp.offset(named(fn, "clobbered")).is_const());
+}
+
+// SP offsets wrap like guest addresses (no signed overflow).
+TEST(StackPointer, OffsetsWrap) {
+    llvm::LLVMContext context;
+    auto module = parse_ir(context, R"(
+define void @sub_1000(ptr %state, ptr %mem) {
+  %spp = getelementptr i8, ptr %state, i64 32
+  %sp0 = load i64, ptr %spp
+  %low = sub i64 %sp0, -9223372036854775808
+  %high = add i64 %low, 9223372036854775807
+  %back = add i64 %high, 1
+  ret void
+}
+)");
+    ASSERT_TRUE(module);
+    const llvm::Function &fn = *module->getFunction("sub_1000");
+    analysis::StackPointerAnalysis sp(fn, 0x1000, kTestSpField, 8);
+    analysis::SpValue low = sp.offset(named(fn, "low"));
+    ASSERT_TRUE(low.is_const());
+    EXPECT_EQ(low.value, std::numeric_limits<std::int64_t>::min());
+    analysis::SpValue back = sp.offset(named(fn, "back"));
+    ASSERT_TRUE(back.is_const());
+    EXPECT_EQ(back.value, 0);
 }
