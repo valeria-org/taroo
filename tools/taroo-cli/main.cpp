@@ -1,17 +1,21 @@
-// taroo command-line driver.
+// taroo command-line driver: one cmd_<name> function per subcommand, picked
+// by main(). usage() lists every command and its flags.
 //
-//   taroo version
-//   taroo disasm [--raw] [--addr <hex>] <arch> <hex bytes...>
-//   taroo info <file> [--arch <a>] [--seeds|--imports|--exports|--all] [--no-eh-frame]
-//   taroo cfg <file> [<hex address|symbol>] [--arch <a>] [--raw] [--nodes]
-//   taroo simplify [--width <bits>] [--deobfuscate] <expression>
-//   taroo state <arch>
-//   taroo regcheck <arch> [--random <n>] [--seed <s>] [--file <path>] [--raw]
-//   taroo lift <arch> <hex bytes...>             (instruction function as LLVM IR)
-//   taroo lift-fn <file> [<hex address|symbol>] [--opt] [--abi] [--raw] [--stats]
-//   taroo difftest <arch> [--random <n>] [--seed <s>] [--raw] [--states <n>]
+// Most commands take a binary: parse_file_args() collects its path, the
+// positionals after it and every '-'-prefixed flag, which each command then
+// queries with has_flag() / flag_value(). Commands that work on raw bytes
+// (disasm, lift, difftest, ...) parse their own arguments. Bytes may be given
+// as separate tokens ("48 01 d8") or joined ("4801d8"); addresses are hex;
+// counts are decimal.
 //
-// Bytes may be given as separate tokens ("48 01 d8") or joined ("4801d8").
+// Command groups, in file order: inspection (version, disasm, info, cfg),
+// VM devirtualization (vmeval, vmlift, vmregion), expressions and registers
+// (simplify, state, regcheck), lifting (lift, lift-fn, optstats), whole
+// programs (discover, cleantest, lift-clean, lift-program, analyze) and the
+// differential tests (fndifftest, difftest).
+//
+// Exit codes: 0 success, 1 an error or a failing test, 2 a usage error (and
+// vmeval --explore with some path left unresolved).
 
 #include "taroo/analysis/clean.hpp"
 #include "taroo/analysis/export.hpp"
@@ -28,7 +32,6 @@
 #include "taroo/lift/module.hpp"
 #include "taroo/sem/dump.hpp"
 #include "taroo/sem/lifter.hpp"
-#include <cstdio>
 #include "taroo/sem/registers.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/lift/translator.hpp"
@@ -36,6 +39,8 @@
 #include "taroo/lift/optimize.hpp"
 #include "taroo/testing/clean_difftest.hpp"
 #include "taroo/testing/difftest.hpp"
+
+#include "frontier_hash.hpp"
 
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Config/llvm-config.h>
@@ -50,7 +55,6 @@
 #include <llvm/Support/Signals.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
-#include "frontier_hash.hpp"
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -60,6 +64,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <random>
 #include <set>
@@ -87,10 +92,12 @@ int usage() {
                  "  taroo lift <arch> <hex bytes...>\n"
                  "  taroo lift-fn <file> [<hex address|symbol>] [--opt] [--abi] [--raw] [--stats]\n"
                  "  taroo optstats <file> [--limit=<n>]\n"
-                 "  taroo vmregion <file> <hex address|symbol> [--no-calls] [--summary] [--raw]\n"
-                 "  taroo vmlift <file> <hex address|symbol> [--set=rsp=<hex>,r9=<hex>] [--no-opt] [--stats] [--module] [--close-calls|--inline-helpers] [--fold-carry-loops]\n"
+                 "  taroo vmregion <file> <hex address|symbol> [<hex instruction budget>] [--no-calls] [--summary] [--raw]\n"
+                 "  taroo vmlift <file> <hex address|symbol> [--set=rsp=<hex>,r9=<hex>] [--no-opt] [--no-deobfuscate] [--stats] [--module] [--close-calls|--inline-helpers] [--fold-carry-loops]\n"
                  "  taroo vmeval <file> <hex address|symbol> [--set=rsp=<hex>,r8=<hex>] [--unknown-memory=<hex>:<bytes>] [--observe-memory=<hex>:<bytes>] [--observe-each-region] [--take-at=<hex>:<0|1>] [--inline-helpers] [--prove-constants] [--semantics-json=<path>] [--frontier-json=<path>]\n"
                  "               [--chain=N] [--take=01] [--fork-reads] [--pick=0,1] [--normalize-state]\n"
+                 "               [--summary [--program]] (summarize the walk's handlers, or print them as a program)\n"
+                 "               [--constant-proofs-from=<JSON array of SMT-LIB queries>] (with --prove-constants)\n"
                  "               [--constant-proof-rounds=N] [--constant-root-timeout-ms=N] [--arena-nodes=N]\n"
                  "               [--dispatch-at=<hex native address>:<hex target>]\n"
                  "               [--memory-at=<hex native address>:<hex memory address>]\n"
@@ -102,8 +109,9 @@ int usage() {
                  "               [--explore] [--max-paths=N] [--max-evals=N] [--max-cache=N]\n"
                  "               [--tree-json=<path>] [--tree-dot=<path>]\n"
                  "  taroo discover <file> [--stripped] [--list] [--no-jump-tables] [--extent-scan]\n"
-                 "  taroo lift-program <file> [-o=<out.ll|out.bc>] [--no-opt] [--faithful] [--promote-stack]\n"
+                 "  taroo lift-program <file> [-o=<out.ll|out.bc>] [--no-opt] [--faithful] [--markers] [--promote-stack] [--extent-scan]\n"
                  "  taroo lift-clean <file> [-o=<out.ll>] [--no-opt] [--no-deobfuscate] [--extent-scan]\n"
+                 "  taroo cleantest <file> [--extent-scan]\n"
                  "  taroo analyze <file> [--json=<path>] [--dot=<path>] [--cfg=<fn>@<path>] [--extent-scan]\n"
                  "  taroo fndifftest <file> [<address|symbol>...] [--opt] [--abi] [--raw] "
                  "[--limit=<n>] [--states=<n>]\n"
@@ -239,6 +247,28 @@ bool has_flag(const FileArgs &args, std::string_view flag) {
     return std::ranges::find(args.flags, flag) != args.flags.end();
 }
 
+// Register values from every --set=<reg>=<hex>,<reg>=<hex>,... flag, by
+// register name. Items without '=' or with a value that is not hex are
+// ignored; the first value given for a register wins.
+std::map<std::string, std::uint64_t> parse_register_assignments(const FileArgs &args) {
+    std::map<std::string, std::uint64_t> by_name;
+    for (std::string_view flag : args.flags) {
+        if (!flag.starts_with("--set=")) continue;
+        std::string_view list = flag.substr(6);
+        while (!list.empty()) {
+            const std::size_t comma = list.find(',');
+            std::string_view item = list.substr(0, comma);
+            const std::size_t eq = item.find('=');
+            if (eq != std::string_view::npos)
+                if (auto value = parse_hex(item.substr(eq + 1)))
+                    by_name.emplace(std::string(item.substr(0, eq)), *value);
+            if (comma == std::string_view::npos) break;
+            list = list.substr(comma + 1);
+        }
+    }
+    return by_name;
+}
+
 std::optional<taroo::image::BinaryImage> load_or_report(const FileArgs &args) {
     auto image = taroo::image::load_file(args.path, args.options);
     if (!image) {
@@ -247,6 +277,20 @@ std::optional<taroo::image::BinaryImage> load_or_report(const FileArgs &args) {
         return std::nullopt;
     }
     return std::move(*image);
+}
+
+// Program discovery for the whole-program commands (--extent-scan widens
+// jump-table extents); prints the error on failure.
+std::optional<taroo::discover::Program> discover_or_report(const taroo::image::BinaryImage &image,
+                                                           const FileArgs &args) {
+    taroo::discover::DiscoveryOptions options;
+    options.jump_tables.extent_scan = has_flag(args, "--extent-scan");
+    auto program = taroo::discover::discover_program(image, options);
+    if (!program) {
+        std::println(stderr, "error: {}", program.error().message);
+        return std::nullopt;
+    }
+    return std::move(*program);
 }
 
 int cmd_info(std::span<char *const> raw_args) {
@@ -370,9 +414,10 @@ int cmd_cfg(std::span<char *const> raw_args) {
     return 0;
 }
 
-// Evaluates a region from a concrete VM state: the bookkeeping comes out as
-// numbers (including the next handler), the guest's data stays unknown, and a
-// branch the evaluator cannot decide is the guest's own conditional.
+// ─── vmeval / vmlift / vmregion ─────────────────────────────────────────────
+
+// The native address a lifted block stands for: from its "i_<hex>" name, else
+// from the first taroo.pc metadata in it.
 std::optional<std::uint64_t> native_block_address(const llvm::BasicBlock &block) {
     const auto name=block.getName();
     if (name.starts_with("i_")) {
@@ -389,6 +434,9 @@ std::optional<std::uint64_t> native_block_address(const llvm::BasicBlock &block)
     return std::nullopt;
 }
 
+// The native successors (taken, not taken) of the one conditional branch at
+// native `address` in `function`; nullopt when there is none, or more than
+// one (a cloned location is ambiguous).
 std::optional<std::array<std::optional<std::uint64_t>,2>> native_branch_targets(
         const llvm::Function &function,std::uint64_t address) {
     std::optional<std::array<std::optional<std::uint64_t>,2>> result;
@@ -414,6 +462,10 @@ struct ResumeChoice {
     std::uint64_t instruction = 0, value = 0, visit = 0;
 };
 
+// The vmeval resume protocol: polls `path` until it holds a valid request
+// for this frontier (schema taroo.vmeval.resume.v1, the frontier's SHA-256 and
+// `generation`) that does not conflict with the choices already made, and
+// returns it. Invalid or stale requests are reported on stderr and ignored.
 ResumeChoice wait_for_resume(const std::string &path, std::string_view frontier_hash,
                              std::uint64_t generation, const taroo::devirt::EvalOptions &base,
                              const std::map<std::uint64_t,std::uint64_t> &native_choices,
@@ -501,6 +553,10 @@ ResumeChoice wait_for_resume(const std::string &path, std::string_view frontier_
     }
 }
 
+// Evaluates VM handler regions from a concrete VM state, one after another:
+// the bookkeeping comes out as numbers (including the next handler), the
+// guest's data stays unknown, and a branch the evaluator cannot decide is the
+// guest's own conditional. --explore forks at those branches instead.
 int cmd_vmeval(std::span<char *const> raw_args) {
     auto args = parse_file_args(raw_args);
     if (!args) return usage();
@@ -515,21 +571,7 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         std::println(stderr, "error: no such address or symbol");
         return 1;
     }
-    std::map<std::string, std::uint64_t> by_name;
-    for (std::string_view flag : args->flags) {
-        if (!flag.starts_with("--set=")) continue;
-        std::string_view list = flag.substr(6);
-        while (!list.empty()) {
-            const std::size_t comma = list.find(',');
-            std::string_view item = list.substr(0, comma);
-            const std::size_t eq = item.find('=');
-            if (eq != std::string_view::npos)
-                if (auto value = parse_hex(item.substr(eq + 1)))
-                    by_name.emplace(std::string(item.substr(0, eq)), *value);
-            if (comma == std::string_view::npos) break;
-            list = list.substr(comma + 1);
-        }
-    }
+    const std::map<std::string, std::uint64_t> by_name = parse_register_assignments(*args);
 
     auto lifter = taroo::sem::Lifter::create(image->arch());
     if (!lifter) {
@@ -1405,21 +1447,7 @@ int cmd_vmlift(std::span<char *const> raw_args) {
         std::println(stderr, "error: no such address or symbol");
         return 1;
     }
-    std::map<std::string, std::uint64_t> by_name;
-    for (std::string_view flag : args->flags) {
-        if (!flag.starts_with("--set=")) continue;
-        std::string_view list = flag.substr(6);
-        while (!list.empty()) {
-            const std::size_t comma = list.find(',');
-            std::string_view item = list.substr(0, comma);
-            const std::size_t eq = item.find('=');
-            if (eq != std::string_view::npos)
-                if (auto value = parse_hex(item.substr(eq + 1)))
-                    by_name.emplace(std::string(item.substr(0, eq)), *value);
-            if (comma == std::string_view::npos) break;
-            list = list.substr(comma + 1);
-        }
-    }
+    const std::map<std::string, std::uint64_t> by_name = parse_register_assignments(*args);
 
     auto lifter = taroo::sem::Lifter::create(image->arch());
     if (!lifter) {
@@ -1506,7 +1534,7 @@ int cmd_vmregion(std::span<char *const> raw_args) {
     }
     taroo::devirt::RegionOptions options;
     if (has_flag(*args, "--no-calls")) options.obfuscated_flow = false;
-    // An optional second positional: the instruction budget.
+    // An optional second positional: the instruction budget, in hex.
     if (args->rest.size() > 1)
         if (auto limit = parse_hex(args->rest[1])) options.max_instructions = *limit;
     auto region = taroo::devirt::recover_region(*lifter, *image, *entry, options);
@@ -1538,6 +1566,8 @@ int cmd_vmregion(std::span<char *const> raw_args) {
             std::println("  {} at {:#x} (no instruction)", taroo::devirt::to_string(exit), address);
     return 0;
 }
+
+// ─── expressions, registers, single lifts ───────────────────────────────────
 
 int cmd_simplify(std::span<char *const> args) {
     std::uint16_t width = 64;
@@ -1585,23 +1615,12 @@ int cmd_state(std::span<char *const> args) {
     return 0;
 }
 
-// Fills `out` with a candidate x86 instruction: random bytes, often behind a
-// prefix / escape template so SSE, AVX, AVX-512 and x87 encodings show up.
-void random_x86(std::mt19937_64 &rng, std::array<std::uint8_t, 15> &out) {
-    static constexpr std::array<std::array<std::uint8_t, 4>, 12> templates{{
-        {0, 0, 0, 0},       {1, 0x0f, 0, 0},    {2, 0x0f, 0x38, 0}, {2, 0x0f, 0x3a, 0},
-        {2, 0x66, 0x0f, 0}, {2, 0xf2, 0x0f, 0}, {2, 0xf3, 0x0f, 0}, {1, 0xc5, 0, 0},
-        {1, 0xc4, 0, 0},    {1, 0x62, 0, 0},    {1, 0xd9, 0, 0},    {1, 0x48, 0, 0},
-    }};
-    for (auto &byte : out) byte = static_cast<std::uint8_t>(rng());
-    const auto &t = templates[rng() % templates.size()];
-    for (std::uint8_t i = 0; i < t[0]; ++i) out[i] = t[1 + i];
-    if (t[0] == 1 && (t[1] == 0xd9)) out[0] = static_cast<std::uint8_t>(0xd8 + rng() % 8);
-}
-
 // Bytes regcheck sweeps from a seed whose symbol carries no size.
 constexpr std::uint64_t kSeedSweepBytes = 256;
 
+// Register-coverage sweep: lifts random encodings (and, with --file, every
+// seed of a binary) and checks each fragment's register accesses against the
+// register file.
 int cmd_regcheck(std::span<char *const> raw_args) {
     if (raw_args.empty()) return usage();
     auto arch = taroo::parse_arch(raw_args[0]);
@@ -1642,10 +1661,10 @@ int cmd_regcheck(std::span<char *const> raw_args) {
 
     std::mt19937_64 rng(seed);
     for (std::uint64_t n = 0; n < random; ++n) {
-        std::array<std::uint8_t, 15> bytes{};
-        std::size_t len = 15;
+        std::array<std::uint8_t, taroo::testing::kMaxX86InstructionBytes> bytes{};
+        std::size_t len = bytes.size();
         if (*arch == taroo::Arch::X86_64) {
-            random_x86(rng, bytes);
+            taroo::testing::random_x86_encoding(rng, bytes);
         } else {
             std::uint32_t word = static_cast<std::uint32_t>(rng());
             std::memcpy(bytes.data(), &word, 4);
@@ -1705,7 +1724,10 @@ int cmd_lift(std::span<char *const> args) {
     for (std::size_t i = 1; i < args.size(); ++i)
         if (!append_bytes(args[i], bytes)) return usage();
     auto lifter = taroo::sem::Lifter::create(*arch);
-    if (!lifter) return 1;
+    if (!lifter) {
+        std::println(stderr, "error: {}", lifter.error().message);
+        return 1;
+    }
     auto fragment = lifter->lift_instruction(bytes, 0x1000);
     if (!fragment) {
         std::println(stderr, "error: {}", fragment.error().message);
@@ -1739,7 +1761,10 @@ int cmd_lift_fn(std::span<char *const> raw_args) {
     }
     auto lifter =
         taroo::sem::Lifter::create(image->arch(), {.optimize = !has_flag(*args, "--raw")});
-    if (!lifter) return 1;
+    if (!lifter) {
+        std::println(stderr, "error: {}", lifter.error().message);
+        return 1;
+    }
     auto function = lifter->discover(*image, *entry);
     if (!function) {
         std::println(stderr, "error: {}", function.error().message);
@@ -1802,7 +1827,10 @@ int cmd_optstats(std::span<char *const> raw_args) {
     }
 
     auto lifter = taroo::sem::Lifter::create(image->arch());
-    if (!lifter) return 1;
+    if (!lifter) {
+        std::println(stderr, "error: {}", lifter.error().message);
+        return 1;
+    }
     std::vector<taroo::sem::Function> functions;
     std::size_t archsem_instructions = 0;
     for (const auto &seed : image->seeds()) {
@@ -1856,6 +1884,8 @@ int cmd_optstats(std::span<char *const> raw_args) {
                      100.0 * (1.0 - double(abi.instructions) / double(faithful.instructions)));
     return 0;
 }
+
+// ─── whole programs ─────────────────────────────────────────────────────────
 
 // Program-wide discovery. --stripped drops symbol / exception-table /
 // unwind seeds and then scores the result against them as ground truth.
@@ -1969,20 +1999,14 @@ bool write_file(const std::string &path, std::string_view contents) {
     return true;
 }
 
-// Discovers and lifts a whole program into one module (.ll or .bc).
 // Clean IR against the state-passing lift, called with the same arguments.
 int cmd_cleantest(std::span<char *const> raw_args) {
     auto args = parse_file_args(raw_args);
     if (!args) return usage();
     auto image = load_or_report(*args);
     if (!image) return 1;
-    taroo::discover::DiscoveryOptions disc_options;
-    disc_options.jump_tables.extent_scan = has_flag(*args, "--extent-scan");
-    auto program = taroo::discover::discover_program(*image, disc_options);
-    if (!program) {
-        std::println(stderr, "error: {}", program.error().message);
-        return 1;
-    }
+    auto program = discover_or_report(*image, *args);
+    if (!program) return 1;
     llvm::LLVMContext context;
     taroo::analysis::ProgramLiftOptions options;
     options.analysis_markers = true;
@@ -2008,13 +2032,8 @@ int cmd_lift_clean(std::span<char *const> raw_args) {
     if (!args) return usage();
     auto image = load_or_report(*args);
     if (!image) return 1;
-    taroo::discover::DiscoveryOptions disc_options;
-    disc_options.jump_tables.extent_scan = has_flag(*args, "--extent-scan");
-    auto program = taroo::discover::discover_program(*image, disc_options);
-    if (!program) {
-        std::println(stderr, "error: {}", program.error().message);
-        return 1;
-    }
+    auto program = discover_or_report(*image, *args);
+    if (!program) return 1;
     llvm::LLVMContext analysis_context;
     taroo::analysis::ProgramLiftOptions options;
     options.analysis_markers = true;
@@ -2048,18 +2067,14 @@ int cmd_lift_clean(std::span<char *const> raw_args) {
     return 0;
 }
 
+// Discovers and lifts a whole program into one module (.ll or .bc).
 int cmd_lift_program(std::span<char *const> raw_args) {
     auto args = parse_file_args(raw_args);
     if (!args) return usage();
     auto image = load_or_report(*args);
     if (!image) return 1;
-    taroo::discover::DiscoveryOptions disc_options;
-    disc_options.jump_tables.extent_scan = has_flag(*args, "--extent-scan");
-    auto program = taroo::discover::discover_program(*image, disc_options);
-    if (!program) {
-        std::println(stderr, "error: {}", program.error().message);
-        return 1;
-    }
+    auto program = discover_or_report(*image, *args);
+    if (!program) return 1;
     llvm::LLVMContext context;
     taroo::analysis::ProgramLiftOptions options;
     options.optimize = !has_flag(*args, "--no-opt");
@@ -2111,13 +2126,8 @@ int cmd_analyze(std::span<char *const> raw_args) {
     if (!args) return usage();
     auto image = load_or_report(*args);
     if (!image) return 1;
-    taroo::discover::DiscoveryOptions disc_options;
-    disc_options.jump_tables.extent_scan = has_flag(*args, "--extent-scan");
-    auto program = taroo::discover::discover_program(*image, disc_options);
-    if (!program) {
-        std::println(stderr, "error: {}", program.error().message);
-        return 1;
-    }
+    auto program = discover_or_report(*image, *args);
+    if (!program) return 1;
     llvm::LLVMContext context;
     taroo::analysis::ProgramLiftOptions lift_options;
     lift_options.analysis_markers = true;
@@ -2188,6 +2198,10 @@ int cmd_analyze(std::span<char *const> raw_args) {
     return 0;
 }
 
+// ─── differential tests ─────────────────────────────────────────────────────
+
+// Whole functions of a binary against archsem's reference machine: the named
+// functions, or the first --limit=<n> seeds.
 int cmd_fndifftest(std::span<char *const> raw_args) {
     auto args = parse_file_args(raw_args);
     if (!args) return usage();
@@ -2237,6 +2251,8 @@ int cmd_fndifftest(std::span<char *const> raw_args) {
     return report->failed == 0 ? 0 : 1;
 }
 
+// Single instructions against archsem's reference machine: random encodings
+// (--random <n>) or the given hex encodings.
 int cmd_difftest(std::span<char *const> raw_args) {
     if (raw_args.empty()) return usage();
     auto arch = taroo::parse_arch(raw_args[0]);
