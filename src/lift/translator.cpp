@@ -1,3 +1,16 @@
+// Fragment → LLVM IR (see taroo/lift/translator.hpp).
+//
+// FragmentTranslator::Impl walks one archsem fragment's nodes in order and
+// keeps an archsem value id → llvm::Value map (`values`). Integers are always
+// kept at exactly the width archsem gives the value (fit()). Registers go
+// through StateLayout, guest memory through the __taroo_* runtime calls,
+// floating point is bitcast int <-> float around LLVM FP operations
+// (constrained intrinsics in strictfp functions), and opaque intrinsics
+// become calls to typed `__taroo_op.*` wrappers around __taroo_opaque.
+//
+// build_instruction_function at the end of the file wraps one fragment as a
+// complete single-step function that also computes the next PC.
+
 #include "taroo/lift/translator.hpp"
 
 #include "taroo/lift/runtime.hpp"
@@ -10,6 +23,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/ModRef.h>
 
+#include <array>
 #include <format>
 
 namespace taroo::lift {
@@ -43,9 +57,7 @@ Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_functi
                           std::format("control {}", archsem::to_string(fragment.control().kind())));
     default: break;
     }
-    std::size_t index = 0;
     for (Node node : fragment.nodes()) {
-        std::size_t i = index++;
         switch (node.kind()) {
         case NodeKind::LoadTry:
             return make_error(ErrorCode::Unsupported, "fault-reporting load requires a fallible memory callback");
@@ -78,7 +90,6 @@ Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_functi
             break;
         default: break;
         }
-        (void)i;
     }
     for (std::size_t i = 0; i < fragment.nodes().size(); ++i)
         if (auto info = fragment.fp(i); info && is_round_to_odd(*info))
@@ -86,18 +97,30 @@ Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_functi
     return {};
 }
 
+llvm::FunctionType *lifted_function_type(llvm::LLVMContext &context) {
+    llvm::Type *ptr = llvm::PointerType::getUnqual(context);
+    return llvm::FunctionType::get(ptr, {ptr, ptr}, false);
+}
+
+llvm::Value *as_bool(Builder &builder, llvm::Value *v) {
+    if (v->getType()->isIntegerTy(1)) return v;
+    return builder.CreateICmpNE(v, llvm::ConstantInt::get(v->getType(), 0));
+}
+
 // ─── emission ───────────────────────────────────────────────────────────────
 
+// Per-fragment emission state. node() translates one node; everything else
+// is a helper for a family of nodes.
 struct FragmentTranslator::Impl {
     llvm::Module &module;
     const StateLayout &layout;
     const arch::RegisterFile &file;
     Builder &b;
-    llvm::Value *state;
-    llvm::Value *mem;
+    llvm::Value *state; // the working State the fragment reads and writes
+    llvm::Value *mem;   // the runtime's memory token
     const sem::FragmentRef &fragment;
-    std::vector<llvm::Value *> &values;
-    std::uint64_t pc;
+    std::vector<llvm::Value *> &values; // archsem value id -> IR value
+    std::uint64_t pc;                   // stored to the program counter on a fault
     const FragmentTranslator::ExitHook &exit_hook;
     const FragmentTranslator::LeaveHook &leave_hook;
     const FragmentTranslator::FaultHook &fault_hook;
@@ -120,10 +143,7 @@ struct FragmentTranslator::Impl {
         return have < bits ? b.CreateZExt(v, ity(bits)) : b.CreateTrunc(v, ity(bits));
     }
 
-    llvm::Value *as_bool(llvm::Value *v) {
-        if (v->getType()->isIntegerTy(1)) return v;
-        return b.CreateICmpNE(v, llvm::ConstantInt::get(v->getType(), 0));
-    }
+    llvm::Value *as_bool(llvm::Value *v) { return lift::as_bool(b, v); }
 
     void define(sem::ValueId id, llvm::Value *v) {
         if (id >= values.size()) values.resize(id + 1, nullptr);
@@ -168,6 +188,9 @@ struct FragmentTranslator::Impl {
     }
 
     // ── faults ──
+    // A block that leaves through the fault path: store the PC to the
+    // working state, then either hand over to the fault hook, or call
+    // __taroo_fault and end the path (leave hook, else `ret %mem`).
     llvm::BasicBlock *fault_block(std::string_view name) {
         llvm::Function *fn = b.GetInsertBlock()->getParent();
         auto *block = llvm::BasicBlock::Create(ctx(), "fault", fn);
@@ -209,23 +232,28 @@ struct FragmentTranslator::Impl {
     }
 
     // llvm.set.rounding encoding: 0 toward zero, 1 nearest-even, 2 upward,
-    // 3 downward, 4 nearest-away. -1: leave the mode alone.
+    // 3 downward, 4 nearest-away. kKeepRounding: leave the mode alone.
+    static constexpr int kKeepRounding = -1;
     static int rounding_code(archsem::Rounding r) {
         switch (r) {
         case archsem::Rounding::Zero: return 0;
         case archsem::Rounding::Up: return 2;
         case archsem::Rounding::Down: return 3;
         case archsem::Rounding::NearestAway: return 4;
-        default: return -1; // dynamic, nearest-even (the default mode)
+        // Dynamic and nearest-even run in the current (default) mode.
+        // Round-to-odd never gets here: it is rejected as Unsupported.
+        default: return kKeepRounding;
         }
     }
 
     // Runs `body` under rounding mode `r`, restoring the previous mode.
-    // TODO(P4): mark the function strictfp and use constrained intrinsics so
-    // optimization cannot move FP operations across the mode switch.
+    // This is sound under optimization because any fragment with a static
+    // rounding mode makes the function strictfp (needs_strict_fp), so the
+    // builder emits constrained FP operations that cannot move across the
+    // get/set_rounding bracket.
     llvm::Value *with_rounding(archsem::Rounding r, const std::function<llvm::Value *()> &body) {
         int code = rounding_code(r);
-        if (code < 0) return body();
+        if (code == kKeepRounding) return body();
         llvm::ArrayRef<llvm::Type *> none;
         llvm::Value *saved = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::get_rounding,
                                                llvm::ArrayRef<llvm::Value *>{});
@@ -235,17 +263,39 @@ struct FragmentTranslator::Impl {
         return result;
     }
 
+    // The constrained (strictfp) twin of an FP intrinsic fp_call emits.
+    static llvm::Intrinsic::ID constrained_of(llvm::Intrinsic::ID plain) {
+        switch (plain) {
+        case llvm::Intrinsic::rint: return llvm::Intrinsic::experimental_constrained_rint;
+        case llvm::Intrinsic::roundeven: return llvm::Intrinsic::experimental_constrained_roundeven;
+        case llvm::Intrinsic::round: return llvm::Intrinsic::experimental_constrained_round;
+        case llvm::Intrinsic::trunc: return llvm::Intrinsic::experimental_constrained_trunc;
+        case llvm::Intrinsic::ceil: return llvm::Intrinsic::experimental_constrained_ceil;
+        case llvm::Intrinsic::floor: return llvm::Intrinsic::experimental_constrained_floor;
+        case llvm::Intrinsic::minimum: return llvm::Intrinsic::experimental_constrained_minimum;
+        case llvm::Intrinsic::maximum: return llvm::Intrinsic::experimental_constrained_maximum;
+        case llvm::Intrinsic::minnum: return llvm::Intrinsic::experimental_constrained_minnum;
+        case llvm::Intrinsic::maxnum: return llvm::Intrinsic::experimental_constrained_maxnum;
+        case llvm::Intrinsic::fma: return llvm::Intrinsic::experimental_constrained_fma;
+        case llvm::Intrinsic::sqrt: return llvm::Intrinsic::experimental_constrained_sqrt;
+        case llvm::Intrinsic::sin: return llvm::Intrinsic::experimental_constrained_sin;
+        case llvm::Intrinsic::cos: return llvm::Intrinsic::experimental_constrained_cos;
+        case llvm::Intrinsic::tan: return llvm::Intrinsic::experimental_constrained_tan;
+        default: return llvm::Intrinsic::not_intrinsic;
+        }
+    }
+
     // An FP intrinsic that depends on the FP environment: its constrained
     // form in strictfp code (the builder is FP-constrained), else the plain one.
-    llvm::Value *fp_call(llvm::Intrinsic::ID plain, llvm::Intrinsic::ID constrained,
-                         std::initializer_list<llvm::Value *> args) {
+    llvm::Value *fp_call(llvm::Intrinsic::ID plain, std::initializer_list<llvm::Value *> args) {
         llvm::Type *type = (*args.begin())->getType();
         std::vector<llvm::Value *> list(args);
         if (!b.getIsFPConstrained()) return b.CreateIntrinsic(plain, {type}, list);
-        llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(&module, constrained, {type});
+        llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(&module, constrained_of(plain), {type});
         return b.CreateConstrainedFPCall(fn, list);
     }
 
+    // Rounds to an integral value in mode `r` (rint: the current mode).
     llvm::Value *round_integral(llvm::Value *f, archsem::Rounding r) {
         llvm::Intrinsic::ID id = llvm::Intrinsic::rint;
         switch (r) {
@@ -256,16 +306,7 @@ struct FragmentTranslator::Impl {
         case archsem::Rounding::Down: id = llvm::Intrinsic::floor; break;
         default: break;
         }
-        llvm::Intrinsic::ID strict = llvm::Intrinsic::experimental_constrained_rint;
-        switch (id) {
-        case llvm::Intrinsic::roundeven: strict = llvm::Intrinsic::experimental_constrained_roundeven; break;
-        case llvm::Intrinsic::round: strict = llvm::Intrinsic::experimental_constrained_round; break;
-        case llvm::Intrinsic::trunc: strict = llvm::Intrinsic::experimental_constrained_trunc; break;
-        case llvm::Intrinsic::ceil: strict = llvm::Intrinsic::experimental_constrained_ceil; break;
-        case llvm::Intrinsic::floor: strict = llvm::Intrinsic::experimental_constrained_floor; break;
-        default: break;
-        }
-        return fp_call(id, strict, {f});
+        return fp_call(id, {f});
     }
 
     Result<llvm::Value *> fp_binary(FpOp op, std::span<llvm::Value *const> args, unsigned bits,
@@ -286,17 +327,13 @@ struct FragmentTranslator::Impl {
             case FpOp::Mul: return b.CreateFMul(f[0], f[1]);
             case FpOp::Div: return b.CreateFDiv(f[0], f[1]);
             case FpOp::Rem: return b.CreateFRem(f[0], f[1]);
-            case FpOp::Min:
-                return fp_call(llvm::Intrinsic::minimum, llvm::Intrinsic::experimental_constrained_minimum, {f[0], f[1]});
-            case FpOp::Max:
-                return fp_call(llvm::Intrinsic::maximum, llvm::Intrinsic::experimental_constrained_maximum, {f[0], f[1]});
-            case FpOp::MinNm:
-                return fp_call(llvm::Intrinsic::minnum, llvm::Intrinsic::experimental_constrained_minnum, {f[0], f[1]});
-            case FpOp::MaxNm:
-                return fp_call(llvm::Intrinsic::maxnum, llvm::Intrinsic::experimental_constrained_maxnum, {f[0], f[1]});
+            case FpOp::Min: return fp_call(llvm::Intrinsic::minimum, {f[0], f[1]});
+            case FpOp::Max: return fp_call(llvm::Intrinsic::maximum, {f[0], f[1]});
+            case FpOp::MinNm: return fp_call(llvm::Intrinsic::minnum, {f[0], f[1]});
+            case FpOp::MaxNm: return fp_call(llvm::Intrinsic::maxnum, {f[0], f[1]});
             case FpOp::Fma:
                 if (f.size() < 3) return nullptr;
-                return fp_call(llvm::Intrinsic::fma, llvm::Intrinsic::experimental_constrained_fma, {f[0], f[1], f[2]});
+                return fp_call(llvm::Intrinsic::fma, {f[0], f[1], f[2]});
             default: return nullptr;
             }
         });
@@ -304,6 +341,8 @@ struct FragmentTranslator::Impl {
         return b.CreateBitCast(result, ity(bits));
     }
 
+    // A node with typed FP detail (FpInfo): binary, FMA, unary, compare,
+    // float <-> float / int conversions.
     Result<llvm::Value *> fp_intrinsic(const Node &node, const archsem::FpInfo &info) {
         if (is_round_to_odd(info))
             return make_error(ErrorCode::Unsupported, "round-to-odd floating point");
@@ -328,16 +367,14 @@ struct FragmentTranslator::Impl {
             llvm::Value *r = nullptr;
             switch (info.unop()) {
             case archsem::FpUnOp::Sqrt:
-                r = with_rounding(info.rounding(), [&] {
-                    return fp_call(llvm::Intrinsic::sqrt, llvm::Intrinsic::experimental_constrained_sqrt, {a});
-                });
+                r = with_rounding(info.rounding(), [&] { return fp_call(llvm::Intrinsic::sqrt, {a}); });
                 break;
             case archsem::FpUnOp::Neg: r = b.CreateFNeg(a); break;
             case archsem::FpUnOp::Abs: r = b.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, a); break;
             case archsem::FpUnOp::Round: r = round_integral(a, info.rounding()); break;
-            case archsem::FpUnOp::Sin: r = fp_call(llvm::Intrinsic::sin, llvm::Intrinsic::experimental_constrained_sin, {a}); break;
-            case archsem::FpUnOp::Cos: r = fp_call(llvm::Intrinsic::cos, llvm::Intrinsic::experimental_constrained_cos, {a}); break;
-            case archsem::FpUnOp::Tan: r = fp_call(llvm::Intrinsic::tan, llvm::Intrinsic::experimental_constrained_tan, {a}); break;
+            case archsem::FpUnOp::Sin: r = fp_call(llvm::Intrinsic::sin, {a}); break;
+            case archsem::FpUnOp::Cos: r = fp_call(llvm::Intrinsic::cos, {a}); break;
+            case archsem::FpUnOp::Tan: r = fp_call(llvm::Intrinsic::tan, {a}); break;
             default: break;
             }
             if (r == nullptr) break;
@@ -417,9 +454,10 @@ struct FragmentTranslator::Impl {
                name.starts_with("arm.prefetch") || name == "arm.yield";
     }
 
-    // `__taroo_op.<name>.<signature>`: one typed wrapper per intrinsic and
-    // signature, with the memory effects its descriptor allows, whose body
-    // marshals to the generic __taroo_opaque(state, mem, name, args, results).
+    // `__taroo_op.<name>.<signature>[.<contract>]`: one typed wrapper per
+    // intrinsic, signature and descriptor contract, with the memory effects
+    // its descriptor allows, whose body marshals to the generic
+    // __taroo_opaque(state, mem, name, args, results).
     llvm::Function *opaque_wrapper(const Node &node, const std::optional<archsem::IntrinsicInfo> &info,
                                    const std::vector<llvm::Type *> &args,
                                    const std::vector<unsigned> &results) {
@@ -719,6 +757,309 @@ struct FragmentTranslator::Impl {
         return {};
     }
 
+    // ── node helpers ──
+    // The first N inputs of `node`, or the first missing one's error.
+    template <std::size_t N>
+    Result<std::array<llvm::Value *, N>> inputs(const Node &node) {
+        std::array<llvm::Value *, N> out{};
+        for (std::size_t i = 0; i < N; ++i) {
+            auto v = in(node, i);
+            if (!v) return std::unexpected(v.error());
+            out[i] = *v;
+        }
+        return out;
+    }
+
+    // Every input of `node`.
+    Result<std::vector<llvm::Value *>> all_inputs(const Node &node) {
+        std::vector<llvm::Value *> out;
+        for (std::size_t i = 0; i < node.inputs().size(); ++i) {
+            auto v = in(node, i);
+            if (!v) return std::unexpected(v.error());
+            out.push_back(*v);
+        }
+        return out;
+    }
+
+    // Emits `body` only when the i1 `condition` holds:
+    //   br %condition, %<then_name>, %<join_name>
+    // and leaves the builder at the start of the join block. Returns the
+    // block `body` ended in (the then-side predecessor of the join).
+    template <class Body>
+    Result<llvm::BasicBlock *> when(llvm::Value *condition, const char *then_name, const char *join_name,
+                                    Body &&body) {
+        llvm::Function *fn = b.GetInsertBlock()->getParent();
+        auto *then = llvm::BasicBlock::Create(ctx(), then_name, fn);
+        auto *join = llvm::BasicBlock::Create(ctx(), join_name, fn);
+        b.CreateCondBr(condition, then, join);
+        b.SetInsertPoint(then);
+        if (Result<void> ok = body(); !ok) return std::unexpected(ok.error());
+        llvm::BasicBlock *then_end = b.GetInsertBlock();
+        b.CreateBr(join);
+        b.SetInsertPoint(join);
+        return then_end;
+    }
+
+    // ── register nodes ──
+    Result<void> write_register_if(const Node &n) {
+        auto ops = inputs<2>(n); // value, condition
+        if (!ops) return std::unexpected(ops.error());
+        llvm::Value *value = (*ops)[0], *condition = (*ops)[1];
+        auto done = when(as_bool(condition), "reg.write", "reg.done",
+                         [&] { return write_register(n.reg(), value, n.write_policy()); });
+        if (!done) return std::unexpected(done.error());
+        return {};
+    }
+
+    // A register selected at run time from `lane` consecutive registers
+    // (base, base+1, ...): a read selects among all of them, a write
+    // rewrites each with either the new element or its current value.
+    Result<void> indexed_register(const Node &n) {
+        auto idx = in(n, 0);
+        if (!idx) return std::unexpected(idx.error());
+        sem::Register base = n.reg();
+        arch::RegKey key = sem::key_of(base);
+        llvm::Value *index_value = fit(*idx, 32);
+        llvm::Value *result = nullptr;
+        llvm::Value *element = nullptr;
+        if (n.kind() == NodeKind::IndexedRegisterWrite) {
+            auto v = in(n, 1);
+            if (!v) return std::unexpected(v.error());
+            element = fit(*v, base.bits());
+        }
+        for (std::uint32_t i = 0; i < n.lane(); ++i) {
+            auto slice = file.resolve({key.bank, key.role, key.cid + i}, base.offset(), base.bits());
+            if (!slice) return std::unexpected(slice.error());
+            llvm::Value *hit = b.CreateICmpEQ(index_value, b.getInt32(i));
+            llvm::Value *current = layout.read(b, state, *slice);
+            if (element == nullptr) {
+                result = result == nullptr ? current : b.CreateSelect(hit, current, result);
+            } else {
+                layout.write(b, state, *slice, b.CreateSelect(hit, element, current),
+                             arch::WritePolicy::Default);
+            }
+        }
+        if (result != nullptr) define(n, result);
+        return {};
+    }
+
+    // ── value nodes ──
+    Result<llvm::Value *> convert(const Node &n) {
+        auto v = in(n, 0);
+        if (!v) return std::unexpected(v.error());
+        llvm::Type *to = ity(n.bits());
+        unsigned have = (*v)->getType()->getIntegerBitWidth();
+        if (have == n.bits()) return *v;
+        switch (n.convert()) {
+        case ConvertOp::Zext: return b.CreateZExt(*v, to);
+        case ConvertOp::Sext: return b.CreateSExt(*v, to);
+        case ConvertOp::Trunc: return b.CreateTrunc(*v, to);
+        }
+        return make_error(ErrorCode::Unsupported, "convert");
+    }
+
+    Result<llvm::Value *> select(const Node &n) {
+        auto ops = inputs<3>(n); // condition, true value, false value
+        if (!ops) return std::unexpected(ops.error());
+        auto [c, t, f] = *ops;
+        unsigned bits = t->getType()->getIntegerBitWidth();
+        return b.CreateSelect(as_bool(c), t, fit(f, bits));
+    }
+
+    // Lane `n.lane()` (of width n.bits()) of a packed vector value.
+    Result<llvm::Value *> extract_element(const Node &n) {
+        auto v = in(n, 0);
+        if (!v) return std::unexpected(v.error());
+        std::uint64_t shift_bits = std::uint64_t{n.lane()} * n.bits();
+        llvm::Value *x = *v;
+        if (shift_bits != 0) x = b.CreateLShr(x, shift_bits);
+        return fit(x, n.bits());
+    }
+
+    // The packed vector with lane `n.lane()` replaced by the element.
+    Result<llvm::Value *> insert_element(const Node &n) {
+        auto ops = inputs<2>(n); // vector, element
+        if (!ops) return std::unexpected(ops.error());
+        auto [v, e] = *ops;
+        unsigned width = v->getType()->getIntegerBitWidth();
+        unsigned element = e->getType()->getIntegerBitWidth();
+        std::uint64_t offset = std::uint64_t{n.lane()} * element;
+        llvm::APInt mask = llvm::APInt::getBitsSet(width, offset, offset + element);
+        llvm::Value *kept = b.CreateAnd(v, llvm::ConstantInt::get(ctx(), ~mask));
+        llvm::Value *placed = b.CreateShl(fit(e, width), offset);
+        return b.CreateOr(kept, placed);
+    }
+
+    Result<llvm::Value *> choice(const Node &n, std::size_t index) {
+        auto info = fragment.choice(index);
+        if (!info) return b.CreateFreeze(llvm::PoisonValue::get(ity(n.bits())));
+        std::vector<std::uint64_t> limbs = sem::canonical_choice(info->request());
+        llvm::Value *canonical = llvm::ConstantInt::get(ctx(), llvm::APInt(n.bits(), limbs));
+        // Values from the environment (rdtsc, rdrand, ...): ask the runtime,
+        // which may answer with the canonical value.
+        bool environment = info->kind() == archsem::ChoiceKind::Environment ||
+                           info->kind() == archsem::ChoiceKind::Entropy;
+        if (!environment || n.bits() > 64) return canonical;
+        llvm::Value *value = b.CreateCall(runtime::environment(module),
+                                          {mem, b.getInt32(static_cast<std::uint32_t>(info->kind())),
+                                           b.getInt32(info->id()), fit(canonical, 64)});
+        return fit(value, n.bits());
+    }
+
+    // ── memory nodes ──
+    // A load that only happens when its condition holds; 0 otherwise.
+    Result<llvm::Value *> load_if(const Node &n) {
+        auto ops = inputs<2>(n); // address, condition
+        if (!ops) return std::unexpected(ops.error());
+        llvm::Value *a = (*ops)[0], *c = (*ops)[1];
+        unsigned bits = n.memory().data_bits();
+        llvm::BasicBlock *from = b.GetInsertBlock();
+        llvm::Value *loaded = nullptr;
+        auto then_end = when(as_bool(c), "load.then", "load.join", [&]() -> Result<void> {
+            loaded = load(address(a), bits);
+            return {};
+        });
+        if (!then_end) return std::unexpected(then_end.error());
+        llvm::PHINode *phi = b.CreatePHI(ity(bits), 2);
+        phi->addIncoming(loaded, *then_end);
+        phi->addIncoming(llvm::ConstantInt::get(ity(bits), 0), from);
+        return phi;
+    }
+
+    Result<void> store_node(const Node &n) {
+        auto ops = inputs<2>(n); // address, value
+        if (!ops) return std::unexpected(ops.error());
+        llvm::Value *a = (*ops)[0], *v = (*ops)[1];
+        unsigned bits = n.memory().data_bits();
+        if (n.kind() == NodeKind::Store) {
+            store(address(a), v, bits);
+            return {};
+        }
+        auto c = in(n, 2); // StoreCond: the condition
+        if (!c) return std::unexpected(c.error());
+        auto done = when(as_bool(*c), "store.then", "store.join", [&]() -> Result<void> {
+            store(address(a), v, bits);
+            return {};
+        });
+        if (!done) return std::unexpected(done.error());
+        return {};
+    }
+
+    // Atomics are single-threaded here: a load, the operation, a store.
+    Result<llvm::Value *> atomic_rmw(const Node &n) {
+        auto ops = inputs<2>(n); // address, operand
+        if (!ops) return std::unexpected(ops.error());
+        auto [a, v] = *ops;
+        unsigned bits = n.memory().data_bits();
+        llvm::Value *addr = address(a);
+        llvm::Value *old = load(addr, bits);
+        llvm::Value *updated = atomic_op(n.atomic(), old, fit(v, bits));
+        if (updated == nullptr) return make_error(ErrorCode::Unsupported, "atomic op");
+        store(addr, updated, bits);
+        return old;
+    }
+
+    // Outputs: the old value, and whether it matched (and was replaced).
+    Result<void> atomic_cmpxchg(const Node &n) {
+        auto ops = inputs<3>(n); // address, expected, desired
+        if (!ops) return std::unexpected(ops.error());
+        llvm::Value *a = (*ops)[0], *expected = (*ops)[1], *desired = (*ops)[2];
+        unsigned bits = n.memory().data_bits();
+        llvm::Value *addr = address(a);
+        llvm::Value *old = load(addr, bits);
+        llvm::Value *ok = b.CreateICmpEQ(old, fit(expected, bits));
+        auto done = when(ok, "cas.store", "cas.join", [&]() -> Result<void> {
+            store(addr, desired, bits);
+            return {};
+        });
+        if (!done) return std::unexpected(done.error());
+        auto outs = n.outputs();
+        if (outs.size() > 0) define(outs[0], old);
+        if (outs.size() > 1) define(outs[1], ok);
+        return {};
+    }
+
+    // Load-exclusive: arm the runtime's monitor on the address, then load.
+    Result<llvm::Value *> load_exclusive(const Node &n) {
+        auto a = in(n, 0);
+        if (!a) return std::unexpected(a.error());
+        unsigned bits = n.memory().data_bits();
+        llvm::Value *addr = address(*a);
+        b.CreateCall(runtime::monitor_arm(module), {mem, addr, b.getInt64((bits + 7) / 8)});
+        return load(addr, bits);
+    }
+
+    // Store-exclusive: store only while the monitor still holds.
+    Result<llvm::Value *> store_exclusive(const Node &n) {
+        auto ops = inputs<2>(n); // address, value
+        if (!ops) return std::unexpected(ops.error());
+        llvm::Value *a = (*ops)[0], *v = (*ops)[1];
+        unsigned bits = n.memory().data_bits();
+        llvm::Value *addr = address(a);
+        llvm::Value *held = b.CreateCall(runtime::monitor_check(module), {mem, addr, b.getInt64((bits + 7) / 8)});
+        auto done = when(held, "stx.store", "stx.join", [&]() -> Result<void> {
+            store(addr, v, bits);
+            return {};
+        });
+        if (!done) return std::unexpected(done.error());
+        // Status: 0 on success, 1 on failure (AArch64 STXR convention).
+        return b.CreateZExt(b.CreateNot(held), ity(32));
+    }
+
+    // ── floating-point nodes ──
+    // FpBinOp / FpFma: the operation is on the node itself; FpInfo, when
+    // present, adds the format and rounding mode.
+    Result<void> fp_node(const Node &n, std::size_t index) {
+        auto args = all_inputs(n);
+        if (!args) return std::unexpected(args.error());
+        auto info = fragment.fp(index);
+        // ABI 4.9 omits FpInfo for the dedicated FMA node. The default
+        // three-operand form carries its rounding mode in the node view.
+        if (n.kind() == NodeKind::FpFma && !info &&
+            (n.inputs().size() != 3 || n.op_name() != "fma.Dynamic" ||
+             n.detail() != "round_source=None, control=None"))
+            return make_error(ErrorCode::Unsupported, "fma with explicit rounding or control");
+        auto r = fp_binary(n.fpop(), *args, n.bits(), info);
+        if (!r) return std::unexpected(r.error());
+        define(n, *r);
+        if (info && info->status() && n.outputs().size() > 1)
+            define(*info->status(), llvm::ConstantInt::get(ity(fragment.bits_of(*info->status())), 0));
+        return {};
+    }
+
+    // Nodes whose operation is described by FpInfo, and opaque intrinsics
+    // (an Intrinsic node without FpInfo).
+    Result<void> typed_intrinsic(const Node &n, std::size_t index) {
+        if (auto info = fragment.fp(index)) {
+            auto r = fp_intrinsic(n, *info);
+            if (!r) return std::unexpected(r.error());
+            define(n, *r);
+            // Raised-exception status is not modeled yet: report none.
+            if (info->status())
+                define(*info->status(),
+                       llvm::ConstantInt::get(ity(std::max<unsigned>(1, fragment.bits_of(*info->status()))), 0));
+            return {};
+        }
+        if (n.kind() == NodeKind::Intrinsic) return opaque_call(n, index);
+        return make_error(ErrorCode::Unsupported, "typed floating-point operation without supported detail");
+    }
+
+    // ── fault nodes ──
+    // Leaves through the fault path when the i1 `fault` holds.
+    Result<void> fault_if(const Node &n, std::string_view name, bool fault_when, const char *continue_name) {
+        auto c = in(n, 0);
+        if (!c) return std::unexpected(c.error());
+        llvm::Function *fn = b.GetInsertBlock()->getParent();
+        auto *cont = llvm::BasicBlock::Create(ctx(), continue_name, fn);
+        llvm::BasicBlock *fault = fault_block(name);
+        if (fault_when)
+            b.CreateCondBr(as_bool(*c), fault, cont);
+        else
+            b.CreateCondBr(as_bool(*c), cont, fault);
+        b.SetInsertPoint(cont);
+        return {};
+    }
+
     // ── one node ──
     Result<void> node(const Node &n, std::size_t index) {
         auto set = [&](Result<llvm::Value *> v) -> Result<void> {
@@ -734,299 +1075,57 @@ struct FragmentTranslator::Impl {
             llvm::APInt value(n.bits(), llvm::ArrayRef<std::uint64_t>(limbs.begin(), limbs.size()));
             return set(llvm::ConstantInt::get(ctx(), value));
         }
-        case NodeKind::OpaqueValue:
-            return set(b.CreateFreeze(llvm::PoisonValue::get(ity(n.bits()))));
-        case NodeKind::Choice: {
-            if (auto info = fragment.choice(index)) {
-                std::vector<std::uint64_t> limbs = sem::canonical_choice(info->request());
-                llvm::Value *canonical = llvm::ConstantInt::get(ctx(), llvm::APInt(n.bits(), limbs));
-                // Values from the environment (rdtsc, rdrand, ...): ask the
-                // runtime, which may answer with the canonical value.
-                bool environment = info->kind() == archsem::ChoiceKind::Environment ||
-                                   info->kind() == archsem::ChoiceKind::Entropy;
-                if (environment && n.bits() <= 64) {
-                    llvm::Value *value = b.CreateCall(
-                        runtime::environment(module),
-                        {mem, b.getInt32(static_cast<std::uint32_t>(info->kind())), b.getInt32(info->id()),
-                         fit(canonical, 64)});
-                    return set(fit(value, n.bits()));
-                }
-                return set(canonical);
-            }
-            return set(b.CreateFreeze(llvm::PoisonValue::get(ity(n.bits()))));
-        }
+        case NodeKind::OpaqueValue: return set(b.CreateFreeze(llvm::PoisonValue::get(ity(n.bits()))));
+        case NodeKind::Choice: return set(choice(n, index));
         case NodeKind::ReadReg: return set(read_register(n.reg()));
         case NodeKind::WriteReg: {
             auto v = in(n, 0);
             if (!v) return std::unexpected(v.error());
             return write_register(n.reg(), *v, n.write_policy());
         }
-        case NodeKind::WriteRegCond: {
-            auto value = in(n, 0), condition = in(n, 1);
-            if (!value) return std::unexpected(value.error());
-            if (!condition) return std::unexpected(condition.error());
-            auto *fn = b.GetInsertBlock()->getParent();
-            auto *write = llvm::BasicBlock::Create(ctx(), "reg.write", fn);
-            auto *done = llvm::BasicBlock::Create(ctx(), "reg.done", fn);
-            b.CreateCondBr(as_bool(*condition), write, done);
-            b.SetInsertPoint(write);
-            if (auto result = write_register(n.reg(), *value, n.write_policy()); !result) return result;
-            b.CreateBr(done);
-            b.SetInsertPoint(done);
-            return {};
-        }
+        case NodeKind::WriteRegCond: return write_register_if(n);
+        case NodeKind::IndexedRegisterRead:
+        case NodeKind::IndexedRegisterWrite: return indexed_register(n);
         case NodeKind::BinOp: return set(binop(n));
         case NodeKind::UnOp: return set(unop(n));
         case NodeKind::Compare: return set(compare(n));
-        case NodeKind::Convert: {
-            auto v = in(n, 0);
-            if (!v) return std::unexpected(v.error());
-            llvm::Type *to = ity(n.bits());
-            unsigned have = (*v)->getType()->getIntegerBitWidth();
-            if (have == n.bits()) return set(*v);
-            switch (n.convert()) {
-            case ConvertOp::Zext: return set(b.CreateZExt(*v, to));
-            case ConvertOp::Sext: return set(b.CreateSExt(*v, to));
-            case ConvertOp::Trunc: return set(b.CreateTrunc(*v, to));
-            }
-            return make_error(ErrorCode::Unsupported, "convert");
-        }
-        case NodeKind::Select: {
-            auto c = in(n, 0), t = in(n, 1), f = in(n, 2);
-            if (!c) return std::unexpected(c.error());
-            if (!t) return std::unexpected(t.error());
-            if (!f) return std::unexpected(f.error());
-            unsigned bits = (*t)->getType()->getIntegerBitWidth();
-            return set(b.CreateSelect(as_bool(*c), *t, fit(*f, bits)));
-        }
-        case NodeKind::ExtractElement: {
-            auto v = in(n, 0);
-            if (!v) return std::unexpected(v.error());
-            std::uint64_t shift_bits = std::uint64_t{n.lane()} * n.bits();
-            llvm::Value *x = *v;
-            if (shift_bits != 0) x = b.CreateLShr(x, shift_bits);
-            return set(fit(x, n.bits()));
-        }
-        case NodeKind::InsertElement: {
-            auto v = in(n, 0), e = in(n, 1);
-            if (!v) return std::unexpected(v.error());
-            if (!e) return std::unexpected(e.error());
-            unsigned width = (*v)->getType()->getIntegerBitWidth();
-            unsigned element = (*e)->getType()->getIntegerBitWidth();
-            std::uint64_t offset = std::uint64_t{n.lane()} * element;
-            llvm::APInt mask = llvm::APInt::getBitsSet(width, offset, offset + element);
-            llvm::Value *kept = b.CreateAnd(*v, llvm::ConstantInt::get(ctx(), ~mask));
-            llvm::Value *placed = b.CreateShl(fit(*e, width), offset);
-            return set(b.CreateOr(kept, placed));
-        }
+        case NodeKind::Convert: return set(convert(n));
+        case NodeKind::Select: return set(select(n));
+        case NodeKind::ExtractElement: return set(extract_element(n));
+        case NodeKind::InsertElement: return set(insert_element(n));
         case NodeKind::Load: {
             auto a = in(n, 0);
             if (!a) return std::unexpected(a.error());
             return set(load(address(*a), n.memory().data_bits()));
         }
-        case NodeKind::LoadCond: {
-            auto a = in(n, 0), c = in(n, 1);
-            if (!a) return std::unexpected(a.error());
-            if (!c) return std::unexpected(c.error());
-            unsigned bits = n.memory().data_bits();
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *then = llvm::BasicBlock::Create(ctx(), "load.then", fn);
-            auto *join = llvm::BasicBlock::Create(ctx(), "load.join", fn);
-            llvm::BasicBlock *from = b.GetInsertBlock();
-            b.CreateCondBr(as_bool(*c), then, join);
-            b.SetInsertPoint(then);
-            llvm::Value *loaded = load(address(*a), bits);
-            llvm::BasicBlock *then_end = b.GetInsertBlock();
-            b.CreateBr(join);
-            b.SetInsertPoint(join);
-            llvm::PHINode *phi = b.CreatePHI(ity(bits), 2);
-            phi->addIncoming(loaded, then_end);
-            phi->addIncoming(llvm::ConstantInt::get(ity(bits), 0), from);
-            return set(phi);
-        }
+        case NodeKind::LoadCond: return set(load_if(n));
         case NodeKind::Store:
-        case NodeKind::StoreCond: {
-            auto a = in(n, 0), v = in(n, 1);
-            if (!a) return std::unexpected(a.error());
-            if (!v) return std::unexpected(v.error());
-            unsigned bits = n.memory().data_bits();
-            if (n.kind() == NodeKind::Store) {
-                store(address(*a), *v, bits);
-                return {};
-            }
-            auto c = in(n, 2);
-            if (!c) return std::unexpected(c.error());
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *then = llvm::BasicBlock::Create(ctx(), "store.then", fn);
-            auto *join = llvm::BasicBlock::Create(ctx(), "store.join", fn);
-            b.CreateCondBr(as_bool(*c), then, join);
-            b.SetInsertPoint(then);
-            store(address(*a), *v, bits);
-            b.CreateBr(join);
-            b.SetInsertPoint(join);
-            return {};
-        }
-        case NodeKind::IndexedRegisterRead:
-        case NodeKind::IndexedRegisterWrite: {
-            auto idx = in(n, 0);
-            if (!idx) return std::unexpected(idx.error());
-            sem::Register base = n.reg();
-            arch::RegKey key = sem::key_of(base);
-            llvm::Value *index_value = fit(*idx, 32);
-            llvm::Value *result = nullptr;
-            llvm::Value *element = nullptr;
-            if (n.kind() == NodeKind::IndexedRegisterWrite) {
-                auto v = in(n, 1);
-                if (!v) return std::unexpected(v.error());
-                element = fit(*v, base.bits());
-            }
-            for (std::uint32_t i = 0; i < n.lane(); ++i) {
-                auto slice = file.resolve({key.bank, key.role, key.cid + i}, base.offset(), base.bits());
-                if (!slice) return std::unexpected(slice.error());
-                llvm::Value *hit = b.CreateICmpEQ(index_value, b.getInt32(i));
-                llvm::Value *current = layout.read(b, state, *slice);
-                if (element == nullptr) {
-                    result = result == nullptr ? current : b.CreateSelect(hit, current, result);
-                } else {
-                    layout.write(b, state, *slice, b.CreateSelect(hit, element, current),
-                                 arch::WritePolicy::Default);
-                }
-            }
-            if (result != nullptr) return set(result);
-            return {};
-        }
+        case NodeKind::StoreCond: return store_node(n);
         case NodeKind::FpBinOp:
-        case NodeKind::FpFma: {
-            std::vector<llvm::Value *> args;
-            for (std::size_t i = 0; i < n.inputs().size(); ++i) {
-                auto v = in(n, i);
-                if (!v) return std::unexpected(v.error());
-                args.push_back(*v);
-            }
-            auto info = fragment.fp(index);
-            // ABI 4.9 omits FpInfo for the dedicated FMA node. The default
-            // three-operand form carries its rounding mode in the node view.
-            if (n.kind() == NodeKind::FpFma && !info &&
-                (n.inputs().size() != 3 || n.op_name() != "fma.Dynamic" ||
-                 n.detail() != "round_source=None, control=None"))
-                return make_error(ErrorCode::Unsupported, "fma with explicit rounding or control");
-            auto r = fp_binary(n.fpop(), args, n.bits(), info);
-            if (!r) return std::unexpected(r.error());
-            define(n, *r);
-            if (info && info->status() && n.outputs().size() > 1)
-                define(*info->status(), llvm::ConstantInt::get(ity(fragment.bits_of(*info->status())), 0));
-            return {};
-        }
+        case NodeKind::FpFma: return fp_node(n, index);
         case NodeKind::FpFmaStatus:
         case NodeKind::FpUnary:
         case NodeKind::FpCompare:
         case NodeKind::FpBinOpStatus:
-        case NodeKind::Intrinsic: {
-            if (auto info = fragment.fp(index)) {
-                auto r = fp_intrinsic(n, *info);
-                if (!r) return std::unexpected(r.error());
-                define(n, *r);
-                // Raised-exception status is not modeled yet: report none.
-                if (info->status())
-                    define(*info->status(),
-                           llvm::ConstantInt::get(ity(std::max<unsigned>(1, fragment.bits_of(*info->status()))), 0));
-                return {};
-            }
-            if (n.kind() == NodeKind::Intrinsic) return opaque_call(n, index);
-            return make_error(ErrorCode::Unsupported, "typed floating-point operation without supported detail");
-        }
-        case NodeKind::AtomicRmw: {
-            auto a = in(n, 0), v = in(n, 1);
-            if (!a) return std::unexpected(a.error());
-            if (!v) return std::unexpected(v.error());
-            unsigned bits = n.memory().data_bits();
-            llvm::Value *addr = address(*a);
-            llvm::Value *old = load(addr, bits);
-            llvm::Value *updated = atomic_op(n.atomic(), old, fit(*v, bits));
-            if (updated == nullptr) return make_error(ErrorCode::Unsupported, "atomic op");
-            store(addr, updated, bits);
-            return set(old);
-        }
-        case NodeKind::AtomicCmpxchg: {
-            auto a = in(n, 0), expected = in(n, 1), desired = in(n, 2);
-            if (!a) return std::unexpected(a.error());
-            if (!expected) return std::unexpected(expected.error());
-            if (!desired) return std::unexpected(desired.error());
-            unsigned bits = n.memory().data_bits();
-            llvm::Value *addr = address(*a);
-            llvm::Value *old = load(addr, bits);
-            llvm::Value *ok = b.CreateICmpEQ(old, fit(*expected, bits));
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *then = llvm::BasicBlock::Create(ctx(), "cas.store", fn);
-            auto *join = llvm::BasicBlock::Create(ctx(), "cas.join", fn);
-            b.CreateCondBr(ok, then, join);
-            b.SetInsertPoint(then);
-            store(addr, *desired, bits);
-            b.CreateBr(join);
-            b.SetInsertPoint(join);
-            auto outs = n.outputs();
-            if (outs.size() > 0) define(outs[0], old);
-            if (outs.size() > 1) define(outs[1], ok);
-            return {};
-        }
-        case NodeKind::LoadExclusive: {
-            auto a = in(n, 0);
-            if (!a) return std::unexpected(a.error());
-            unsigned bits = n.memory().data_bits();
-            llvm::Value *addr = address(*a);
-            b.CreateCall(runtime::monitor_arm(module), {mem, addr, b.getInt64((bits + 7) / 8)});
-            return set(load(addr, bits));
-        }
-        case NodeKind::StoreExclusive: {
-            auto a = in(n, 0), v = in(n, 1);
-            if (!a) return std::unexpected(a.error());
-            if (!v) return std::unexpected(v.error());
-            unsigned bits = n.memory().data_bits();
-            llvm::Value *addr = address(*a);
-            llvm::Value *held = b.CreateCall(runtime::monitor_check(module),
-                                             {mem, addr, b.getInt64((bits + 7) / 8)});
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *then = llvm::BasicBlock::Create(ctx(), "stx.store", fn);
-            auto *join = llvm::BasicBlock::Create(ctx(), "stx.join", fn);
-            b.CreateCondBr(held, then, join);
-            b.SetInsertPoint(then);
-            store(addr, *v, bits);
-            b.CreateBr(join);
-            b.SetInsertPoint(join);
-            // Status: 0 on success, 1 on failure (AArch64 STXR convention).
-            return set(b.CreateZExt(b.CreateNot(held), ity(32)));
-        }
+        case NodeKind::Intrinsic: return typed_intrinsic(n, index);
+        case NodeKind::AtomicRmw: return set(atomic_rmw(n));
+        case NodeKind::AtomicCmpxchg: return atomic_cmpxchg(n);
+        case NodeKind::LoadExclusive: return set(load_exclusive(n));
+        case NodeKind::StoreExclusive: return set(store_exclusive(n));
         case NodeKind::ClearReservation:
             // The runtime consumes the reservation on every check, including a miss.
             b.CreateCall(runtime::monitor_check(module), {mem, b.getInt64(0), b.getInt64(0)});
             return {};
         case NodeKind::Fence:
         case NodeKind::Commit: return {};
-        case NodeKind::Fault: {
+        case NodeKind::Fault:
             b.CreateBr(fault_block(n.op_name()));
             continue_in_new_block("after.fault");
             return {};
-        }
-        case NodeKind::TrapIf: {
-            auto c = in(n, 0);
-            if (!c) return std::unexpected(c.error());
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *cont = llvm::BasicBlock::Create(ctx(), "no.trap", fn);
-            b.CreateCondBr(as_bool(*c), fault_block(n.op_name()), cont);
-            b.SetInsertPoint(cont);
-            return {};
-        }
-        case NodeKind::Require: {
-            // A modeled-domain assumption: execution continues only while its
-            // one-bit input holds, otherwise it leaves through the fault path.
-            auto c = in(n, 0);
-            if (!c) return std::unexpected(c.error());
-            llvm::Function *fn = b.GetInsertBlock()->getParent();
-            auto *cont = llvm::BasicBlock::Create(ctx(), "required", fn);
-            b.CreateCondBr(as_bool(*c), cont, fault_block("requirement"));
-            b.SetInsertPoint(cont);
-            return {};
-        }
+        case NodeKind::TrapIf: return fault_if(n, n.op_name(), /*fault_when=*/true, "no.trap");
+        // A modeled-domain assumption: execution continues only while its
+        // one-bit input holds, otherwise it leaves through the fault path.
+        case NodeKind::Require: return fault_if(n, "requirement", /*fault_when=*/false, "required");
         // A write-permission probe moves no data. Guest stores here carry no
         // modeled write faults either, so the probe adds no behavior.
         case NodeKind::ProbeWrite: return {};
@@ -1045,14 +1144,21 @@ Result<void> FragmentTranslator::emit(Builder &builder, llvm::Value *state, llvm
     values_.assign(fragment.value_bits().size(), nullptr);
     // Every instruction emitted for this fragment carries !taroo.pc.
     llvm::LLVMContext &ctx = module_->getContext();
-    unsigned pc_kind = ctx.getMDKindID(kPcMetadata);
-    (void)pc_kind;
+    const std::uint64_t address = fragment.address().value_or(0);
     builder.getInserter().pc = llvm::MDNode::get(
-        ctx, llvm::ConstantAsMetadata::get(
-                 llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), fragment.address().value_or(0))));
-    Impl impl{*module_, *layout_, layout_->registers(), builder,    state,
-              mem,      fragment, values_,              fragment.address().value_or(0),
-              exit_hook_, leave_hook_, fault_hook_};
+        ctx, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), address)));
+    Impl impl{.module = *module_,
+              .layout = *layout_,
+              .file = layout_->registers(),
+              .b = builder,
+              .state = state,
+              .mem = mem,
+              .fragment = fragment,
+              .values = values_,
+              .pc = address,
+              .exit_hook = exit_hook_,
+              .leave_hook = leave_hook_,
+              .fault_hook = fault_hook_};
     std::size_t index = 0;
     for (Node node : fragment.nodes()) {
         if (auto done = impl.node(node, index++); !done)
@@ -1110,9 +1216,7 @@ Result<llvm::Function *> build_instruction_function(llvm::Module &module,
     if (auto ok = check_translatable(fragment); !ok) return std::unexpected(ok.error());
 
     llvm::LLVMContext &ctx = module.getContext();
-    llvm::Type *ptr = llvm::PointerType::getUnqual(ctx);
-    auto *type = llvm::FunctionType::get(ptr, {ptr, ptr}, false);
-    auto *fn = llvm::Function::Create(type, llvm::Function::ExternalLinkage,
+    auto *fn = llvm::Function::Create(lifted_function_type(ctx), llvm::Function::ExternalLinkage,
                                       llvm::StringRef(name.data(), name.size()), module);
     llvm::Value *state = fn->getArg(0);
     llvm::Value *mem = fn->getArg(1);

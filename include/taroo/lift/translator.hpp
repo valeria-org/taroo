@@ -1,10 +1,18 @@
 #pragma once
 
-// Fragment → LLVM IR. One archsem fragment (one instruction's RTL) becomes
-// straight-line IR over the State struct and the runtime memory interface
-// (taroo/lift/runtime.hpp). Faults branch to a block that calls
-// __taroo_fault and returns the memory token, so the enclosing function must
-// return `ptr`.
+// Fragment → LLVM IR: the core of the lifter.
+//
+// One archsem fragment (one instruction's RTL, a small dataflow graph of
+// nodes over numbered values) becomes straight-line IR over the State struct
+// (taroo/lift/state.hpp) and the runtime memory interface
+// (taroo/lift/runtime.hpp). Faults branch to a block that stores the
+// faulting PC and calls __taroo_fault, then returns the memory token, so the
+// enclosing function must return `ptr` unless a hook (see FragmentTranslator)
+// ends fault paths differently.
+//
+// build_instruction_function wraps one fragment as a complete function
+// ("single-step" lifting); translate_function (taroo/lift/function.hpp)
+// lifts whole CFGs on top of FragmentTranslator.
 
 #include "taroo/core/error.hpp"
 #include "taroo/lift/state.hpp"
@@ -29,12 +37,22 @@ public:
     llvm::MDNode *pc = nullptr;
 };
 
+// The IRBuilder all lifting code uses: every instruction it creates carries
+// the guest address of the instruction being lifted.
 using Builder = llvm::IRBuilder<llvm::ConstantFolder, PcInserter>;
 
 // Metadata kind on every lifted instruction: !{i64 <guest address>} of the
 // instruction it came from (kept on most instructions through optimization).
 inline constexpr const char *kPcMetadata = "taroo.pc";
+// The guest address in an instruction's !taroo.pc, if it has one.
 std::optional<std::uint64_t> guest_pc(const llvm::Instruction &inst);
+
+// `ptr (ptr %state, ptr %mem)`: the type of every lifted function, single
+// instruction or whole function. It returns the memory token.
+llvm::FunctionType *lifted_function_type(llvm::LLVMContext &context);
+
+// `v != 0` as an i1 (`v` itself when it already is one).
+llvm::Value *as_bool(Builder &builder, llvm::Value *v);
 
 // Why a fragment cannot be translated faithfully (Unsupported), or empty.
 // Opaque intrinsics and opaque values are translated (to runtime calls /
@@ -49,17 +67,25 @@ bool needs_strict_fp(const sem::FragmentRef &fragment);
 // Marks `fn` strictfp and puts `builder` in constrained-FP mode.
 void make_strict_fp(llvm::Function &fn, Builder &builder);
 
+// Translates fragments one at a time into the function at a builder's
+// insertion point. The archsem values of the last fragment stay available
+// (value() / values()) so a caller can lower block terminators that name
+// them.
 class FragmentTranslator {
 public:
     FragmentTranslator(llvm::Module &module, const StateLayout &layout);
 
-    // Emits `fragment`'s effects at the builder's insertion point. `pc` is
-    // stored to the program counter on a fault.
+    // Emits `fragment`'s effects at the builder's insertion point, reading
+    // and writing registers through `state` and guest memory through `mem`.
+    // On a fault the fragment's address (0 if it has none) is stored to the
+    // program counter. The builder may end up in a different basic block
+    // (conditional writes, loads and faults split blocks).
     Result<void> emit(Builder &builder, llvm::Value *state, llvm::Value *mem,
                       const sem::FragmentRef &fragment);
 
     // The IR value of an archsem value id of the last emitted fragment.
     llvm::Value *value(sem::ValueId id) const;
+    // All of them, indexed by value id (null where a value has no IR value).
     const std::vector<llvm::Value *> &values() const noexcept { return values_; }
 
     // Called on paths that leave the enclosing function (faults), after the

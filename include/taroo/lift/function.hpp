@@ -7,8 +7,15 @@
 // The registers the function touches are copied from %state into a local
 // State on entry ("state promotion"); fragments run on the local copy, which
 // SROA/mem2reg turn into SSA. The local copy is written back to %state
-// wherever control leaves the function (returns, calls, tail jumps, faults)
-// and reloaded after calls.
+// wherever control leaves the function (returns, calls, tail jumps, faults,
+// block-budget exhaustion) and reloaded after calls. Loading the stack
+// pointer from %state assumes it lies at least 64 KiB away from 0 and from
+// 2^64 (a !range annotation that lets null checks of stack addresses fold).
+//
+// Registers that only an opaque intrinsic's descriptor names (no node of the
+// function reads or writes them) are not part of the local copy: a runtime
+// that applies such register effects through __taroo_opaque's state pointer
+// sees them only in single-instruction lifts.
 
 #include "taroo/core/error.hpp"
 #include "taroo/lift/state.hpp"
@@ -28,6 +35,9 @@ class Module;
 
 namespace taroo::lift {
 
+// Knobs and analysis results that steer translate_function. Pointer members
+// and the objects std::function members refer to must outlive the call;
+// the callbacks are only called during it, from the calling thread.
 struct FunctionOptions {
     // Calling-convention assumption (Win64 / SysV / AAPCS64): status flags
     // are dead at calls and returns, so they are not written back there and
@@ -44,6 +54,12 @@ struct FunctionOptions {
     // Analysis: each indirect jump calls __taroo_jump_site(site, target)
     // before leaving, so the target expression survives optimization.
     bool mark_indirect_jumps = false;
+    // How an indirect jump is lowered, for the jump instruction at a site.
+    // The resolutions below are tried in this order, each one falling
+    // through to the next for targets it does not cover:
+    //   jump_targets, import_tail_calls, tail_call_targets,
+    //   then dispatch_indirect_jumps, else leaving with the PC at the target.
+    //
     // Resolved indirect-jump targets (jump tables), keyed by the address of
     // the jump instruction: those targets become in-function edges.
     const std::map<std::uint64_t, std::vector<std::uint64_t>> *jump_targets = nullptr;

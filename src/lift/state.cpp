@@ -1,3 +1,5 @@
+// The guest State struct and its slice semantics (see taroo/lift/state.hpp).
+
 #include "taroo/lift/state.hpp"
 
 #include <llvm/ADT/APInt.h>

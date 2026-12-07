@@ -1,3 +1,6 @@
+// Declarations of the __taroo_* runtime ABI (see taroo/lift/runtime.hpp)
+// with the LLVM attributes that describe what each call may touch.
+
 #include "taroo/lift/runtime.hpp"
 
 #include <llvm/IR/DerivedTypes.h>
@@ -18,14 +21,23 @@ bool has_scalar_access(unsigned bits) noexcept {
 
 namespace {
 
-enum class Effects { GuestRead, GuestWrite, Any };
+// What a runtime function may do, as far as the IR can see.
+enum class Effects {
+    GuestRead,  // reads guest memory only; always returns
+    GuestWrite, // reads and writes guest memory only; always returns
+    Any,        // anything (faults, stops, calls into lifted code)
+};
+
+// Whether a function also reads or writes the buffer its third (`ptr`)
+// argument points to (the byte-buffer __taroo_read / __taroo_write).
+enum class ArgBuffer { No, Yes };
 
 // Guest memory lives behind the opaque `mem` token, never in IR-visible
 // memory: telling LLVM so (inaccessiblemem) lets it keep the promoted State
 // in registers across guest loads and stores.
 llvm::FunctionCallee declare(llvm::Module &module, std::string_view name, llvm::Type *result,
                              std::initializer_list<llvm::Type *> params,
-                             Effects effects = Effects::Any) {
+                             Effects effects = Effects::Any, ArgBuffer buffer = ArgBuffer::No) {
     auto *type = llvm::FunctionType::get(result, llvm::ArrayRef(params.begin(), params.size()),
                                          false);
     llvm::FunctionCallee callee =
@@ -37,8 +49,7 @@ llvm::FunctionCallee declare(llvm::Module &module, std::string_view name, llvm::
             llvm::ModRefInfo mode = effects == Effects::GuestRead ? llvm::ModRefInfo::Ref
                                                                   : llvm::ModRefInfo::ModRef;
             llvm::MemoryEffects memory = llvm::MemoryEffects::inaccessibleMemOnly(mode);
-            // The byte-buffer variants also touch their argument buffer.
-            if (params.size() == 4 && params.begin()[2]->isPointerTy()) memory |= llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef);
+            if (buffer == ArgBuffer::Yes) memory |= llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef);
             fn->setMemoryEffects(memory);
         }
     }
@@ -64,12 +75,12 @@ llvm::FunctionCallee write(llvm::Module &m, unsigned bits) {
 
 llvm::FunctionCallee read_bytes(llvm::Module &m) {
     return declare(m, kReadBytes, void_type(m), {ptr(m), i64(m), ptr(m), i64(m)},
-                   Effects::GuestRead);
+                   Effects::GuestRead, ArgBuffer::Yes);
 }
 
 llvm::FunctionCallee write_bytes(llvm::Module &m) {
     return declare(m, kWriteBytes, void_type(m), {ptr(m), i64(m), ptr(m), i64(m)},
-                   Effects::GuestWrite);
+                   Effects::GuestWrite, ArgBuffer::Yes);
 }
 
 llvm::FunctionCallee fault(llvm::Module &m) {
@@ -131,7 +142,8 @@ llvm::FunctionCallee return_site(llvm::Module &m) {
     // before the return cannot be sunk past it into a shared tail block (the
     // scanner reads the register file at the marker). nomerge keeps one
     // marker per return (merged, it would see several returns' state).
-    llvm::FunctionCallee callee = declare(m, kReturnSite, void_type(m), {ptr(m), i64(m), i64(m)}, Effects::GuestWrite);
+    llvm::FunctionCallee callee =
+        declare(m, kReturnSite, void_type(m), {ptr(m), i64(m), i64(m)}, Effects::GuestWrite);
     if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
         fn->addFnAttr(llvm::Attribute::NoMerge);
         // Writes inaccessible memory (a side effect, so it is never dead) and
