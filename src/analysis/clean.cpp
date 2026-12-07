@@ -82,11 +82,6 @@ constexpr std::size_t kMaxStringScan = 512;
 // Stack frames are kept 16-byte aligned (x86-64 and AArch64 ABIs).
 constexpr std::uint64_t kStackAlign = 16;
 std::uint64_t align_stack(std::uint64_t bytes) { return (bytes + kStackAlign - 1) & ~(kStackAlign - 1); }
-// Guest stack reserved below a native entry's frame when the state-passing
-// callees it reaches recurse. The depth is unknown statically, so this is a
-// budget: native entries nest (each has its own alloca), so it stays small
-// next to the default 1 MiB Windows thread stack.
-constexpr std::uint64_t kRecursionStackBytes = 16 * 1024;
 
 std::vector<std::uint32_t> named(const arch::RegisterFile &file, std::initializer_list<std::string_view> names) {
     std::vector<std::uint32_t> out;
@@ -817,33 +812,12 @@ private:
     }
 
     // Stack bytes below `entry`'s own frame used by the state-passing
-    // callees it reaches (transitively): per callee its return address,
-    // home space (Win64), frame and its own callees' need. Recursion through
-    // state-passing calls has no static bound; it gets kRecursionStackBytes.
+    // callees it reaches; see analysis::state_callee_stack.
     std::uint64_t state_callee_stack(std::uint64_t entry) {
-        constexpr std::uint64_t kUnbounded = ~0ull;
-        std::function<std::uint64_t(std::uint64_t)> need = [&](std::uint64_t e) -> std::uint64_t {
-            if (auto known = callee_stack_.find(e); known != callee_stack_.end()) return known->second;
-            auto facts = facts_.functions.find(e);
-            if (facts == facts_.functions.end()) return 0;
-            callee_stack_[e] = kUnbounded; // in progress: reaching it again is recursion
-            std::uint64_t deepest = 0;
-            for (std::uint64_t callee : facts->second.callees) {
-                if (!stays_state_passing(callee)) continue;
-                auto callee_facts = facts_.functions.find(callee);
-                std::uint64_t inner = callee_facts == facts_.functions.end() ? kUnbounded : need(callee);
-                if (inner == kUnbounded) {
-                    deepest = kUnbounded;
-                    break;
-                }
-                const std::uint64_t home = cc_ == CallingConv::Win64 ? kWin64HomeSpace : 0;
-                deepest = std::max(deepest, return_address_bytes() + home + frame_of(callee_facts->second) + inner);
-            }
-            callee_stack_[e] = deepest;
-            return deepest;
-        };
-        const std::uint64_t bytes = need(entry);
-        return bytes == kUnbounded ? kRecursionStackBytes : bytes;
+        const std::uint64_t home = cc_ == CallingConv::Win64 ? kWin64HomeSpace : 0;
+        return analysis::state_callee_stack(
+            facts_, entry, [this](std::uint64_t callee) { return stays_state_passing(callee); },
+            return_address_bytes() + home, callee_stack_);
     }
 
     // The native entry `native` of `entry`:
@@ -1395,11 +1369,43 @@ private:
     std::map<const llvm::Function *, std::uint64_t> body_entry_;
     std::map<std::uint64_t, bool> conforming_;
     std::map<std::uint64_t, Signature> native_sigs_; // the native entry's parameters
-    std::map<std::uint64_t, std::uint64_t> callee_stack_; // memo of state_callee_stack's walk
+    std::map<std::uint64_t, CalleeStack> callee_stack_; // memo of state_callee_stack's walk
     std::vector<llvm::CallInst *> calls_;
 };
 
 } // namespace
+
+std::uint64_t state_callee_stack(const ProgramFacts &facts, std::uint64_t entry,
+                                 const std::function<bool(std::uint64_t)> &stays_state_passing,
+                                 std::uint64_t per_call_bytes, std::map<std::uint64_t, CalleeStack> &memo) {
+    // A function reached again while its walk is in progress is recursion:
+    // its in-progress entry says so, and the caller still counts the one
+    // activation it makes (call bytes and frame). Recursion does not replace
+    // the bounded need of the other callees; the budget is added to it.
+    std::function<CalleeStack(std::uint64_t)> need = [&](std::uint64_t e) -> CalleeStack {
+        if (auto known = memo.find(e); known != memo.end()) return known->second;
+        auto f = facts.functions.find(e);
+        if (f == facts.functions.end()) return {};
+        memo[e] = CalleeStack{0, true}; // in progress
+        CalleeStack out;
+        for (std::uint64_t callee : f->second.callees) {
+            if (!stays_state_passing(callee)) continue;
+            auto callee_facts = facts.functions.find(callee);
+            if (callee_facts == facts.functions.end()) {
+                out.recursive = true; // no facts: no static bound
+                continue;
+            }
+            const CalleeStack inner = need(callee);
+            const auto frame = static_cast<std::uint64_t>(std::max<std::int64_t>(callee_facts->second.frame_bytes, 0));
+            out.bounded = std::max(out.bounded, per_call_bytes + frame + inner.bounded);
+            out.recursive = out.recursive || inner.recursive;
+        }
+        memo[e] = out;
+        return out;
+    };
+    const CalleeStack total = need(entry);
+    return total.bounded + (total.recursive ? kRecursionStackBytes : 0);
+}
 
 Result<CleanProgram> lift_clean(llvm::LLVMContext &context, const discover::Program &program,
                                 const ProgramFacts &facts, const CleanOptions &options) {

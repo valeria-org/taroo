@@ -75,7 +75,7 @@ flowchart BT
 | `taroo::expr` | `include/taroo/expr/bitwright.hpp` | `src/expr/bitwright.cpp` | `PRIVATE` `taroo::bitwright` |
 | `taroo::lift` | `include/taroo/lift/{module,state,runtime,translator,function,optimize}.hpp` | `src/lift/{module,state,runtime,translator,function,optimize}.cpp` | `PUBLIC` `taroo::llvm` |
 | `taroo::discover` | `include/taroo/discover/{program,jump_tables,exceptions}.hpp` | `src/discover/{program,jump_tables,exceptions}.cpp` | `PRIVATE` `taroo::lift`, `taroo::llvm` |
-| `taroo::analysis` | `include/taroo/analysis/{program_module,facts,stack_pointer,stack_promotion,signature,clean,mba,export}.hpp` | `src/analysis/{program_module,facts,stack_pointer,stack_promotion,signature,clean,mba,carry_loop,export}.cpp` | `PRIVATE` `taroo::lift`, `taroo::sem`, `taroo::llvm`, `taroo::bitwright` |
+| `taroo::analysis` | `include/taroo/analysis/{program_module,facts,stack_pointer,stack_promotion,signature,clean,mba,carry_loop,export}.hpp` | `src/analysis/{program_module,facts,stack_pointer,stack_promotion,signature,clean,mba,carry_loop,export}.cpp` | `PRIVATE` `taroo::lift`, `taroo::sem`, `taroo::llvm`, `taroo::bitwright` |
 | `taroo::devirt` | `include/taroo/devirt/{region,lift,eval,paged_byte_map,expression,explore,guest_cfg,block_semantics,summary}.hpp` | `src/devirt/{region,lift,eval,expression,normalize,prove_constants,explore,guest_cfg,block_semantics,summary,export}.cpp` | `PRIVATE` `taroo::analysis`, `taroo::llvm`, `taroo::bitwright`, `taroo::z3` |
 | `taroo::testing` | `include/taroo/testing/{jit_runtime,difftest,clean_difftest}.hpp` | `src/testing/{jit_runtime,difftest,clean_difftest}.cpp` | `PUBLIC` `taroo::llvm` (`orcjit`) |
 

@@ -32,6 +32,7 @@
 #include "taroo/discover/program.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -70,6 +71,30 @@ struct CleanProgram {
     // Native function name per lifted function.
     std::map<std::uint64_t, std::string> names;
 };
+
+// Guest stack reserved below a native entry's frame when the state-passing
+// callees it reaches recurse. The depth is unknown statically, so this is a
+// budget on top of one activation of each function on the deepest path:
+// native entries nest (each has its own alloca), so it stays small next to
+// the default 1 MiB Windows thread stack.
+inline constexpr std::uint64_t kRecursionStackBytes = 16 * 1024;
+
+// What the state-passing callees reachable from one function need below its
+// frame: the deepest path counting one activation of each function on it,
+// and whether a path leads back into a function already on it.
+struct CalleeStack {
+    std::uint64_t bounded = 0;
+    bool recursive = false;
+};
+
+// Stack bytes below `entry`'s own frame used by the state-passing callees it
+// reaches (transitively): per callee `per_call_bytes` (return address, home
+// space), its frame and its own callees' need. Recursion adds
+// kRecursionStackBytes to that bounded need. `memo` caches the walk across
+// entries of one program. Used by lift_clean to size each native stack.
+std::uint64_t state_callee_stack(const ProgramFacts &facts, std::uint64_t entry,
+                                 const std::function<bool(std::uint64_t)> &stays_state_passing,
+                                 std::uint64_t per_call_bytes, std::map<std::uint64_t, CalleeStack> &memo);
 
 // Lifts `program` into `context` with the options the cleaner needs and
 // rewrites it into native-signature functions. `facts` must come from
