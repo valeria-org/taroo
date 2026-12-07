@@ -41,9 +41,11 @@ struct ConstantProver {
             auto v=ctx.bv_const(("input_"+std::to_string(e.raw())).c_str(),e.width());
             symbols.push_back(v);
             const std::uint64_t seeds[]{0,~0ull,0x13579bdf2468ace0ull,0xdeadbeefcafef00dull};
+            // Seeds are 64-bit patterns cut or zero-extended to the symbol's
+            // width; APInt(width, seed) would assert for narrow widths.
             for(unsigned i=0;i<4;++i) {
-                auto seed=llvm::APInt(e.width(),seeds[i]);
-                if(i==1) seed.setAllBits();
+                const auto seed=i==1 ? llvm::APInt::getAllOnes(e.width())
+                                     : llvm::APInt(64,seeds[i]).zextOrTrunc(e.width());
                 samples[i].push_back(numeral(seed));
             }
             return {v,e};
