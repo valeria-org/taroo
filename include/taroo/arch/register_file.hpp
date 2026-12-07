@@ -23,12 +23,13 @@
 
 namespace taroo::arch {
 
-// Values match ARCHSEM_REGISTER_ROLE_*.
+// Values match ARCHSEM_REGISTER_ROLE_* (static_asserts in sem/registers.cpp).
 enum class RegRole : std::uint8_t {
     Physical = 0,
     Flag = 1,
     System = 2,
     ProgramCounter = 3,
+    Other = 255,
 };
 
 // archsem's register identity without the slice offset.
@@ -40,13 +41,15 @@ struct RegKey {
     friend auto operator<=>(const RegKey &, const RegKey &) = default;
 };
 
+// taroo's coarse category of a register, used to lay out the state struct,
+// pick registers for differential testing and group CLI output.
 enum class RegClass : std::uint8_t {
     Gpr,
     Flag,
     ProgramCounter,
     Vector,
     Mask,       // AVX-512 k0..k7
-    X87,        // st0..st7
+    X87,        // st0..st7, and the MMX registers mm0..mm7 that alias them
     X87Control, // fpcw, fpsw, fptw, top
     Tile,       // AMX tmm0..tmm7
     Segment,
@@ -68,6 +71,9 @@ enum class AliasRule : std::uint8_t {
     ZeroExtendSlices, // any in-range slice; narrower writes zero-extend
 };
 
+// One entry of a register table: a *parent* register (rax, zmm0, v0). Not
+// to be confused with sem::Register, which is archsem's descriptor of one
+// register *access* (possibly a slice such as eax or ah) inside a fragment.
 struct Register {
     std::string name;
     RegKey key;
@@ -76,9 +82,12 @@ struct Register {
     AliasRule alias = AliasRule::Exact;
 };
 
-// ARCHSEM_WRITE_POLICY_* (DEFAULT=1, MERGE=2, ZERO_UPPER=3).
+// The policy archsem attaches to a WRITE_REG; values match
+// ARCHSEM_WRITE_POLICY_* (DEFAULT=1, MERGE=2, ZERO_UPPER=3). Default means
+// "what the architecture does", which the register's AliasRule decides.
 enum class WritePolicy : std::uint8_t { Default = 1, Merge = 2, ZeroUpper = 3 };
 
+// What a write actually does to its parent register (see write_kind()).
 enum class WriteKind : std::uint8_t {
     Replace,    // the slice is the whole register
     Merge,      // bits outside the slice keep their value
@@ -94,18 +103,23 @@ struct Slice {
     friend bool operator==(const Slice &, const Slice &) = default;
 };
 
+// The immutable register table of one architecture. Consumers obtain it with
+// get(); the builder members at the end are only for the table definitions in
+// src/arch/x86_64.cpp and src/arch/aarch64.cpp.
 class RegisterFile {
 public:
+    // Built on first use and shared for the life of the process.
     static const RegisterFile &get(Arch arch);
 
     Arch arch() const noexcept { return arch_; }
-    std::uint8_t bank() const noexcept { return bank_; }
 
     // Parent registers, in State-struct field order.
     std::span<const Register> registers() const noexcept { return registers_; }
     const Register &at(std::uint32_t index) const { return registers_.at(index); }
 
+    // Index of the parent register with archsem identity `key`.
     std::optional<std::uint32_t> index_of(RegKey key) const noexcept;
+    // Index of the parent register named `name` (linear search).
     std::optional<std::uint32_t> find(std::string_view name) const noexcept;
 
     // Maps an archsem register access onto its parent. Fails for unknown
@@ -117,23 +131,30 @@ public:
         return zero_register_ && *zero_register_ == key;
     }
 
+    // What writing `slice` with `policy` does to the rest of its parent: an
+    // explicit Merge/ZeroUpper policy wins; Default follows the AliasRule
+    // (e.g. an x86 32-bit GPR write zero-extends, a 16-bit one merges).
     WriteKind write_kind(const Slice &slice, WritePolicy policy) const;
 
+    // Indices of well-known registers, found by finalize().
     std::uint32_t stack_pointer() const noexcept { return stack_pointer_; }
     std::uint32_t program_counter() const noexcept { return program_counter_; }
     std::optional<std::uint32_t> link_register() const noexcept { return link_register_; }
     std::span<const std::uint32_t> flags() const noexcept { return flags_; }
 
-    // Builder interface for the per-architecture tables.
+    // Builder interface for the per-architecture tables: add() every parent
+    // register in state-struct order, then finalize() once.
     RegisterFile(Arch arch, std::uint8_t bank) : arch_(arch), bank_(bank) {}
+    // Appends a parent register and returns its index.
     std::uint32_t add(std::string name, RegRole role, std::uint32_t cid, std::uint16_t bits,
                       RegClass cls, AliasRule alias);
     void set_zero_register(RegKey key) { zero_register_ = key; }
+    // Builds the key index and locates the PC, SP, LR and flags.
     void finalize();
 
 private:
     Arch arch_;
-    std::uint8_t bank_;
+    std::uint8_t bank_; // archsem bank byte stamped on every added key
     std::vector<Register> registers_;
     std::vector<std::pair<RegKey, std::uint32_t>> by_key_; // sorted
     std::vector<std::uint32_t> flags_;
@@ -143,6 +164,7 @@ private:
     std::optional<std::uint32_t> link_register_;
 };
 
+// Short lower-case name of a register class ("gpr", "x87-control", ...).
 std::string_view to_string(RegClass cls) noexcept;
 
 } // namespace taroo::arch

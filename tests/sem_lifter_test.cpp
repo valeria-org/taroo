@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
 
 using namespace taroo;
 
@@ -98,4 +101,34 @@ TEST(SemLifter, ArchsemExceptionsWorkWithoutRtti) {
         EXPECT_NE(error.status(), archsem::Status::Ok);
     }
     EXPECT_TRUE(caught);
+}
+
+// With executable_only, a read must fail unless *every* byte is executable,
+// not just the first and last. Here `mov eax, 7` (b8 07 00 00 00) starts in an
+// executable segment, crosses a read-only one, and ends in another executable
+// segment, so archsem's 15-byte decode window has executable endpoints.
+TEST(SemLifter, ExecutableOnlyRejectsSpansCrossingDataSegments) {
+    auto bytes = std::make_shared<std::vector<std::uint8_t>>(
+        std::initializer_list<std::uint8_t>{0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3});
+    std::span<const std::uint8_t> data(*bytes);
+    image::ImageBuilder builder(image::Format::Raw, Arch::X86_64, "straddle");
+    builder.keep_alive(bytes);
+    builder.set_entry(0x1000);
+    const auto code = image::Perm::Read | image::Perm::Execute;
+    builder.add_segment({"text", 0x1000, 1, code, data.first(1)});
+    builder.add_segment({"rodata", 0x1001, 3, image::Perm::Read, data.subspan(1, 3)});
+    builder.add_segment({"text2", 0x1004, 16, code, data.subspan(4)});
+    image::BinaryImage image = std::move(builder).build();
+
+    auto lifter = sem::Lifter::create(Arch::X86_64);
+    ASSERT_TRUE(lifter);
+
+    sem::DiscoverOptions any_bytes;
+    any_bytes.executable_only = false;
+    auto anywhere = lifter->discover(image, 0x1000, any_bytes);
+    ASSERT_TRUE(anywhere) << anywhere.error().message;
+    EXPECT_TRUE(anywhere->complete());
+
+    auto code_only = lifter->discover(image, 0x1000);
+    EXPECT_TRUE(!code_only || !code_only->complete());
 }

@@ -1,3 +1,8 @@
+// taroo::expr facade over bitwright: runs bitwright's simplifier and LLVM IR
+// translation validator and turns its exceptions into taroo::Result. Compiled
+// to stubs returning ErrorCode::Unsupported when TAROO_HAS_BITWRIGHT is 0
+// (see cmake/TarooBitwright.cmake).
+
 #include "taroo/expr/bitwright.hpp"
 
 #if TAROO_HAS_BITWRIGHT
@@ -15,6 +20,7 @@ ErrorCode to_error_code(bw_status status) {
     return status == BW_ERR_PANIC ? ErrorCode::Internal : ErrorCode::InvalidArgument;
 }
 
+// Runs `body`, converting a thrown bitwright::Error into an error Result.
 template <class F>
 auto guarded(F &&body) -> Result<decltype(body())> {
     try {

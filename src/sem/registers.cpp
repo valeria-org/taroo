@@ -1,8 +1,24 @@
+// Maps archsem register accesses onto taroo's register tables and checks
+// that every access a lifted fragment makes is covered (see registers.hpp).
+
 #include "taroo/sem/registers.hpp"
 
 #include <format>
 
 namespace taroo::sem {
+
+// arch::RegRole and arch::WritePolicy are cast directly from archsem's
+// values (here and in lift/translator.cpp), so they must stay in step.
+static_assert(static_cast<unsigned>(arch::RegRole::Physical) == ARCHSEM_REGISTER_ROLE_PHYSICAL);
+static_assert(static_cast<unsigned>(arch::RegRole::Flag) == ARCHSEM_REGISTER_ROLE_FLAG);
+static_assert(static_cast<unsigned>(arch::RegRole::System) == ARCHSEM_REGISTER_ROLE_SYSTEM);
+static_assert(static_cast<unsigned>(arch::RegRole::ProgramCounter) ==
+              ARCHSEM_REGISTER_ROLE_PROGRAM_COUNTER);
+static_assert(static_cast<unsigned>(arch::RegRole::Other) == ARCHSEM_REGISTER_ROLE_OTHER);
+static_assert(static_cast<unsigned>(arch::WritePolicy::Default) == ARCHSEM_WRITE_POLICY_DEFAULT);
+static_assert(static_cast<unsigned>(arch::WritePolicy::Merge) == ARCHSEM_WRITE_POLICY_MERGE);
+static_assert(static_cast<unsigned>(arch::WritePolicy::ZeroUpper) ==
+              ARCHSEM_WRITE_POLICY_ZERO_UPPER);
 
 arch::RegKey key_of(const Register &reg) noexcept {
     return {reg.bank(), static_cast<arch::RegRole>(reg.role()), reg.cid()};
@@ -32,7 +48,8 @@ std::vector<RegisterIssue> check_registers(const arch::RegisterFile &file,
         }
         case NodeKind::IndexedRegisterRead:
         case NodeKind::IndexedRegisterWrite: {
-            // reg = bank base, lane = element count.
+            // reg = the bank's first element, lane = element count; every
+            // element must resolve at the same slice.
             Register reg = node.reg();
             arch::RegKey key = key_of(reg);
             for (std::uint32_t i = 0; i < node.lane(); ++i) {

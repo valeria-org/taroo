@@ -1,13 +1,17 @@
+// Architecture-independent half of the register tables: lookup by archsem
+// identity or name, resolution of an access to a slice of its parent
+// register, and the write semantics of a slice. The tables themselves are
+// built in x86_64.cpp and aarch64.cpp.
+
 #include "taroo/arch/register_file.hpp"
 
+#include "tables.hpp"
+
 #include <algorithm>
+#include <cassert>
 #include <format>
 
 namespace taroo::arch {
-
-// Defined in x86_64.cpp / aarch64.cpp.
-RegisterFile make_x86_64_register_file();
-RegisterFile make_aarch64_register_file();
 
 const RegisterFile &RegisterFile::get(Arch arch) {
     static const RegisterFile x86_64 = make_x86_64_register_file();
@@ -35,6 +39,9 @@ void RegisterFile::finalize() {
         if (arch_ == Arch::AArch64 && reg.name == "x30") link_register_ = i;
     }
     std::ranges::sort(by_key_, {}, &std::pair<RegKey, std::uint32_t>::first);
+    assert(std::ranges::adjacent_find(by_key_, {}, &std::pair<RegKey, std::uint32_t>::first) ==
+               by_key_.end() &&
+           "two registers share an archsem key");
 }
 
 std::optional<std::uint32_t> RegisterFile::index_of(RegKey key) const noexcept {
@@ -74,6 +81,8 @@ WriteKind RegisterFile::write_kind(const Slice &slice, WritePolicy policy) const
     if (policy == WritePolicy::ZeroUpper) return WriteKind::ZeroExtend;
     switch (reg.alias) {
     case AliasRule::GprNested:
+        // x86 EAX / AArch64 Wn writes clear the upper half of a 64-bit
+        // register; AL/AH/AX (and every other slice) merge.
         return slice.offset == 0 && reg.bits == 64 && slice.bits == 32 ? WriteKind::ZeroExtend
                                                                        : WriteKind::Merge;
     case AliasRule::VectorZext:
