@@ -1,3 +1,11 @@
+// Arithmetic deobfuscation on LLVM IR, run by lift_clean after memory
+// lowering and by taroo-irclean. Lowering turns an integer SSA DAG into a
+// bitwright expression whose leaves stand for the values it cannot model;
+// bitwright's deobfuscate engine simplifies it; Materializer emits the
+// smaller result back as instructions. simplify_predicates instead searches
+// for a tiny equivalent of each single-input comparison and replaces it only
+// once bitwright has proved the two equal.
+
 #include "taroo/analysis/mba.hpp"
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -14,8 +22,8 @@
 #include <bitwright.hpp>
 #endif
 
-#include <cstdio>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <set>
 #include <unordered_map>
@@ -50,7 +58,8 @@ public:
         return result;
     }
 
-    llvm::Value *leaf(std::uint64_t key) const { return leaves_[key]; }
+    // The LLVM value leaf `key` stands for (null for a key it never made).
+    llvm::Value *leaf(std::uint64_t key) const { return key < leaves_.size() ? leaves_[key] : nullptr; }
 
 private:
     bw::Expr symbol(llvm::Value *value, std::uint16_t width) {
@@ -446,6 +455,145 @@ Result<std::size_t> simplify_mba(llvm::Module &module, const MbaOptions &options
     return total;
 }
 
+namespace {
+
+// Limits of the predicate search, which runs on every icmp and must stay cheap.
+// Predicates smaller than this are already simple; larger ones cost too much.
+constexpr std::size_t kMinPredicateNodes = 5;
+constexpr std::size_t kMaxPredicateNodes = 32;
+// At most this many variables (the symbol and its extracts).
+constexpr std::size_t kMaxPredicateVariables = 3;
+// Candidate constants above this are not tried.
+constexpr std::uint64_t kMaxCandidateConstant = 65536;
+// (variable, constant, comparison) candidates tried per predicate.
+constexpr unsigned kMaxCandidateAttempts = 256;
+// bitwright::equivalent's search budget per candidate.
+constexpr std::uint64_t kProofBudget = 20000;
+// Pseudo-random test points (on top of those near the constants), from an
+// LCG (Knuth's MMIX constants) seeded with the golden-ratio constant.
+constexpr unsigned kRandomTestPoints = 24;
+
+// The inputs of a predicate: its symbols, its variables (the symbols and
+// extracts of them) and the constants worth trying against them.
+struct PredicateInputs {
+    std::set<std::uint64_t> symbols;
+    std::vector<bw::Expr> variables;
+    std::set<std::uint64_t> constants{0, 1};
+};
+
+PredicateInputs collect_inputs(const bw::Expr &expression) {
+    PredicateInputs in;
+    std::set<std::uint64_t> seen;
+    std::vector<bw::Expr> pending{expression};
+    while (!pending.empty()) {
+        auto node = pending.back();
+        pending.pop_back();
+        if (!seen.insert(node.raw()).second) continue;
+        if (node.kind() == bw::Kind::Symbol) {
+            in.symbols.insert(node.raw());
+            in.variables.push_back(node);
+        } else if (node.kind() == bw::Kind::Extract && node.children()[0].kind() == bw::Kind::Symbol)
+            in.variables.push_back(node);
+        else if (node.kind() == bw::Kind::Const && node.width() <= 64) {
+            std::uint64_t value = node.value()->limb(0);
+            std::uint64_t mask = node.width() == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << node.width()) - 1;
+            // Boundaries may be negated or biased by the sign bit.
+            // Pattern matching proposes constants; only proof can
+            // authorize replacement of the original predicate.
+            for (auto candidate : {value, (std::uint64_t{0} - value) & mask,
+                 value & (mask >> 1), (std::uint64_t{0} - value) & (mask >> 1)})
+                for (auto neighbor : {candidate, (candidate + 1) & mask, (candidate - 1) & mask})
+                    if (neighbor <= kMaxCandidateConstant) in.constants.insert(neighbor);
+        }
+        for (auto child : node.children()) pending.push_back(child);
+    }
+    return in;
+}
+
+// The predicate's value at fixed points of its one symbol: refutes most
+// candidates by evaluation before any proof. A proof is still required for
+// every replacement.
+struct TestPoints {
+    bw::Expr symbol;
+    std::vector<bw::Value> points;
+    std::vector<std::uint64_t> expected;
+
+    bool refutes(bw::Context &cx, const bw::Expr &candidate) const {
+        for (std::size_t i = 0; i < points.size(); ++i)
+            if (cx.eval(candidate, {{symbol, points[i]}}).limb(0) != expected[i]) return true;
+        return false;
+    }
+};
+
+TestPoints build_test_points(bw::Context &cx, const bw::Expr &expression, const PredicateInputs &in) {
+    TestPoints out;
+    for (auto variable : in.variables)
+        if (variable.kind() == bw::Kind::Symbol) out.symbol = variable;
+    if (!out.symbol) return out;
+    const unsigned width = out.symbol.width();
+    const std::uint64_t mask = width >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+    std::set<std::uint64_t> tests;
+    for (auto c : in.constants)
+        for (auto d : {c, c + 1, c - 1, c + 2, c - 2, ~c, mask - c}) tests.insert(d & mask);
+    std::uint64_t x = 0x9e3779b97f4a7c15ull;
+    for (unsigned i = 0; i < kRandomTestPoints; ++i, x = x * 6364136223846793005ull + 1442695040888963407ull)
+        tests.insert((x >> (i % 7)) & mask);
+    tests.insert(mask);
+    tests.insert(mask >> 1);
+    tests.insert((mask >> 1) + 1);
+    for (auto t : tests) {
+        if (width > 64) break;
+        bw::Value value(static_cast<std::uint16_t>(width), t);
+        auto result = cx.eval(expression, {{out.symbol, value}});
+        out.points.push_back(value);
+        out.expected.push_back(result.limb(0));
+    }
+    return out;
+}
+
+// Replaces `root` (lowered to `expression`) with the first candidate
+// `anchor <op> constant` that is smaller and proved equivalent. Returns
+// whether it did; at most kMaxCandidateAttempts candidates are tried.
+bool try_replace(bw::Context &cx, const Lowering &lowering, llvm::ICmpInst *root, const bw::Expr &expression,
+                 const PredicateInputs &in, std::vector<PredicateProof> &proofs) {
+    std::vector<bw::Expr> variables = in.variables;
+    std::sort(variables.begin(), variables.end(), [](auto a, auto b) { return a.width() < b.width(); });
+    std::vector<bw::Expr> anchors;
+    for (auto variable : variables) {
+        anchors.push_back(variable);
+        // Loop exits frequently compare the incremented counter;
+        // keep wrapping arithmetic inside the proved candidate.
+        auto one = cx.constant(variable.width(), 1);
+        anchors.push_back(variable.bin(bw::BinOp::Add, one));
+        anchors.push_back(variable.bin(bw::BinOp::Sub, one));
+    }
+    const TestPoints tests = build_test_points(cx, expression, in);
+    unsigned attempts = 0;
+    for (auto variable : anchors) {
+        for (auto constant : in.constants) {
+            if (variable.width() < 64 && constant >= (1ull << variable.width())) continue;
+            for (auto op : {bw::CmpOp::Eq, bw::CmpOp::Ne, bw::CmpOp::Ult, bw::CmpOp::Uge,
+                            bw::CmpOp::Ule, bw::CmpOp::Ugt, bw::CmpOp::Slt, bw::CmpOp::Sge}) {
+                if (++attempts > kMaxCandidateAttempts) return false;
+                auto candidate = variable.cmp(op, cx.constant(variable.width(), constant));
+                if (candidate.dag_size() >= expression.dag_size()) continue;
+                if (!tests.points.empty() && tests.refutes(cx, candidate)) continue;
+                auto proof = bw::equivalent(expression, candidate, kProofBudget);
+                if (!proof || !*proof) continue;
+                llvm::IRBuilder<> builder(root);
+                auto *value = Materializer(builder, lowering).emit(candidate);
+                if (!value) continue;
+                proofs.push_back({root->getFunction()->getName().str(), expression.str(), candidate.str()});
+                root->replaceAllUsesWith(value);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 Result<std::vector<PredicateProof>> simplify_predicates(llvm::Module &module) {
     std::vector<PredicateProof> proofs;
     try {
@@ -459,94 +607,12 @@ Result<std::vector<PredicateProof>> simplify_predicates(llvm::Module &module) {
             for (auto *root : roots) {
                 if (root->use_empty()) continue;
                 auto expression = lowering.lower(root);
-                if (!expression || expression.dag_size() < 5 || expression.dag_size() > 32) continue;
-                std::set<std::uint64_t> seen, symbols, constants{0, 1};
-                std::vector<bw::Expr> pending{expression}, variables;
-                while (!pending.empty()) {
-                    auto node = pending.back(); pending.pop_back();
-                    if (!seen.insert(node.raw()).second) continue;
-                    if (node.kind() == bw::Kind::Symbol) {
-                        symbols.insert(node.raw()); variables.push_back(node);
-                    } else if (node.kind() == bw::Kind::Extract && node.children()[0].kind() == bw::Kind::Symbol)
-                        variables.push_back(node);
-                    else if (node.kind() == bw::Kind::Const && node.width() <= 64) {
-                        std::uint64_t value = node.value()->limb(0);
-                        std::uint64_t mask = node.width() == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << node.width()) - 1;
-                        // Boundaries may be negated or biased by the sign bit.
-                        // Pattern matching proposes constants; only proof can
-                        // authorize replacement of the original predicate.
-                        for (auto candidate : {value, (std::uint64_t{0} - value) & mask,
-                             value & (mask >> 1), (std::uint64_t{0} - value) & (mask >> 1)})
-                            for (auto neighbor : {candidate, (candidate + 1) & mask, (candidate - 1) & mask})
-                                if (neighbor <= 65536) constants.insert(neighbor);
-                    }
-                    for (auto child : node.children()) pending.push_back(child);
-                }
-                if (symbols.size() != 1 || variables.size() > 3) continue;
-                std::sort(variables.begin(), variables.end(), [](auto a, auto b) { return a.width() < b.width(); });
-                std::vector<bw::Expr> anchors;
-                for (auto variable : variables) {
-                    anchors.push_back(variable);
-                    // Loop exits frequently compare the incremented counter;
-                    // keep wrapping arithmetic inside the proved candidate.
-                    auto one = cx.constant(variable.width(), 1);
-                    anchors.push_back(variable.bin(bw::BinOp::Add, one));
-                    anchors.push_back(variable.bin(bw::BinOp::Sub, one));
-                }
-                // Refute most candidates by evaluation before any proof: the
-                // original predicate's value at fixed test points of its one
-                // symbol. A proof is still required for every replacement.
-                bw::Expr symbol;
-                for (auto variable : variables) if (variable.kind() == bw::Kind::Symbol) symbol = variable;
-                std::vector<bw::Value> points;
-                std::vector<std::uint64_t> expected;
-                if (symbol) {
-                    const unsigned width = symbol.width();
-                    const std::uint64_t mask = width >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
-                    std::set<std::uint64_t> tests;
-                    for (auto c : constants)
-                        for (auto d : {c, c + 1, c - 1, c + 2, c - 2, ~c, mask - c}) tests.insert(d & mask);
-                    for (std::uint64_t x = 0x9e3779b97f4a7c15ull, i = 0; i < 24; ++i, x = x * 6364136223846793005ull + 1442695040888963407ull)
-                        tests.insert((x >> (i % 7)) & mask);
-                    tests.insert(mask); tests.insert(mask >> 1); tests.insert((mask >> 1) + 1);
-                    for (auto t : tests) {
-                        if (width > 64) break;
-                        bw::Value value(static_cast<std::uint16_t>(width), t);
-                        auto result = cx.eval(expression, {{symbol, value}});
-                        points.push_back(value);
-                        expected.push_back(result.limb(0));
-                    }
-                }
-                auto refuted = [&](bw::Expr candidate) {
-                    for (std::size_t i = 0; i < points.size(); ++i)
-                        if (cx.eval(candidate, {{symbol, points[i]}}).limb(0) != expected[i]) return true;
-                    return false;
-                };
-                unsigned attempts = 0;
-                bool replaced = false;
-                for (auto variable : anchors) {
-                    for (auto constant : constants) {
-                        if (variable.width() < 64 && constant >= (1ull << variable.width())) continue;
-                        for (auto op : {bw::CmpOp::Eq, bw::CmpOp::Ne, bw::CmpOp::Ult, bw::CmpOp::Uge,
-                                        bw::CmpOp::Ule, bw::CmpOp::Ugt, bw::CmpOp::Slt, bw::CmpOp::Sge}) {
-                            if (++attempts > 256) break;
-                            auto candidate = variable.cmp(op, cx.constant(variable.width(), constant));
-                            if (candidate.dag_size() >= expression.dag_size()) continue;
-                            if (!points.empty() && refuted(candidate)) continue;
-                            auto proof = bw::equivalent(expression, candidate, 20000);
-                            if (!proof || !*proof) continue;
-                            llvm::IRBuilder<> builder(root);
-                            auto *value = Materializer(builder, lowering).emit(candidate);
-                            if (!value) continue;
-                            proofs.push_back({function.getName().str(), expression.str(), candidate.str()});
-                            root->replaceAllUsesWith(value);
-                            replaced = true;
-                            break;
-                        }
-                        if (replaced || attempts > 256) break;
-                    }
-                    if (replaced || attempts > 256) break;
-                }
+                if (!expression || expression.dag_size() < kMinPredicateNodes ||
+                    expression.dag_size() > kMaxPredicateNodes)
+                    continue;
+                const PredicateInputs in = collect_inputs(expression);
+                if (in.symbols.size() != 1 || in.variables.size() > kMaxPredicateVariables) continue;
+                (void)try_replace(cx, lowering, root, expression, in, proofs);
             }
         }
     } catch (const bw::Error &) {
