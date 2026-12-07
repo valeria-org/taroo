@@ -12,13 +12,18 @@
 //     Indirect calls go through @taroo.icall, a switch over the functions'
 //     guest entries (unknown targets are called as native code).
 //   - Each native function has its own stack: an alloca holding its frame,
-//     the return-address slot, home space and stack arguments.
-//   - The image's segments become globals initialised from the file (with
-//     relocated pointer slots holding their relocated guest values).
+//     the frames of the state-passing functions it calls, the
+//     return-address slot, home space and stack arguments.
+//   - The image becomes one packed global, @image, holding every segment at
+//     its offset from the lowest one, initialised from the file. Relocated
+//     pointer slots hold their relocated value; when the image sits away
+//     from address 0, those pointing at data hold its host address and
+//     those pointing at a native function hold that function's address.
+//     Images spanning more than 2 GiB are rejected.
 //   - Guest memory accesses become loads and stores: off the stack alloca,
-//     off a segment global for constant addresses, off a pointer parameter,
-//     or else through @taroo.guest (image addresses to their globals, other
-//     values used as host addresses).
+//     off @image for constant addresses, off a pointer parameter, or else
+//     through @taroo.guest (image addresses into @image, other values used
+//     as host addresses).
 //   - Register values stay guest addresses; the stack and pointer parameters
 //     are host pointers.
 
@@ -27,8 +32,10 @@
 #include "taroo/discover/program.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -39,9 +46,10 @@ class Module;
 namespace taroo::analysis {
 
 struct CleanOptions {
-    bool optimize = true;    // -O2 at the end (the State only disappears then)
-    bool deobfuscate = true; // fold MBA with bitwright between the two opt runs
-    // Extra stack below the deepest frame access the analysis saw.
+    bool optimize = true;    // -O2 and read-only load folding at the end
+    bool deobfuscate = true; // fold MBA with bitwright after memory lowering
+    // Extra stack below the deepest frame access the analysis saw (for the
+    // function and the state-passing functions it calls).
     std::uint64_t stack_slack = 512;
     // Testing: an indirect call to an address that is no lifted function
     // calls `i64 __taroo_foreign_call(i64 target)` (the host defines it)
@@ -53,11 +61,12 @@ struct CleanOptions {
     bool report_stops = false;
 };
 
+// The result of lift_clean.
 struct CleanProgram {
-    std::unique_ptr<llvm::Module> module;
+    std::unique_ptr<llvm::Module> module; // owned by the context given to lift_clean
     std::vector<std::uint64_t> native;     // defined natively (conforming)
     std::vector<std::uint64_t> state_kept; // native entry over the state-passing body
-    std::vector<std::pair<std::uint64_t, std::string>> failed;
+    std::vector<std::pair<std::uint64_t, std::string>> failed; // not lifted: entry, reason
     // Native function name per lifted function.
     std::map<std::uint64_t, std::string> names;
 };

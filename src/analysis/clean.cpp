@@ -1,9 +1,30 @@
+// Clean-IR generation (lift_clean), the last stage of the static pipeline:
+//
+//   Program -> lift_program -> analyze (ProgramFacts) -> lift_clean -> CleanProgram
+//
+// It takes a fresh state-passing lift of the program and, guided by the
+// facts (recovered signatures, ABI conformance, frame sizes), removes the
+// guest machine from it: the State struct, the memory token and the
+// __taroo_read/write runtime calls. Cleaner::run() is the phase driver; the
+// phases, in order, are:
+//
+//   1. index the state-passing bodies and collect their calls;
+//   2. declare a native function per signature and define it as a wrapper
+//      that sets up a State and a private stack alloca around the body;
+//   3. rewrite calls between bodies, to imports and through pointers into
+//      native calls (@taroo.icall for indirect ones);
+//   4. inline the ABI-conforming bodies (O1) so the State becomes SSA;
+//   5. build the single @image global and map guest data addresses to it;
+//   6. lower the guest memory accesses to loads and stores by provenance,
+//      and the remaining runtime calls to traps or constants;
+//   7. simplify MBA, fold read-only image loads, optimize, name the data.
+
 #include "taroo/analysis/clean.hpp"
 
+#include "taroo/analysis/mba.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
 #include "taroo/lift/function.hpp"
-#include "taroo/analysis/mba.hpp"
 #include "taroo/lift/optimize.hpp"
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/state.hpp"
@@ -22,6 +43,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -35,9 +57,31 @@ namespace {
 
 namespace rt = lift::runtime;
 
+// x86-64 `call` pushes an 8-byte return address; AArch64 keeps it in x30.
+constexpr std::uint64_t kX86ReturnAddressBytes = 8;
 // The Win64 home space: 32 bytes above the return address that every caller
 // reserves for the callee's four register arguments.
 constexpr std::uint64_t kWin64HomeSpace = 0x20;
+// A Win64 callee's first stack argument: above the return address and the
+// home space.
+constexpr std::uint64_t kWin64FirstStackArg = kX86ReturnAddressBytes + kWin64HomeSpace;
+// Win64 TEB: gs:[0x30] holds the TEB's own linear address. LLVM's x86
+// backend maps address space 256 to the GS segment.
+constexpr std::uint64_t kTebSelfOffset = 0x30;
+constexpr unsigned kGsAddressSpace = 256;
+// Images whose lowest segment lies below this are told apart from small
+// integers too poorly to map their addresses (an ELF shared object at 0).
+constexpr std::uint64_t kMinHostDomainBase = 0x100000;
+// @image holds every segment at its offset from the lowest one; past this
+// span a global (and 32-bit RIP-relative offsets into it) is not practical.
+constexpr std::uint64_t kMaxImageSpan = 1ull << 31;
+// Recursion limit of the provenance walks over address arithmetic.
+constexpr int kMaxProvenanceDepth = 16;
+// Bytes scanned for a NUL-terminated string when naming data.
+constexpr std::size_t kMaxStringScan = 512;
+// Stack frames are kept 16-byte aligned (x86-64 and AArch64 ABIs).
+constexpr std::uint64_t kStackAlign = 16;
+std::uint64_t align_stack(std::uint64_t bytes) { return (bytes + kStackAlign - 1) & ~(kStackAlign - 1); }
 // Guest stack reserved below a native entry's frame when the state-passing
 // callees it reaches recurse. The depth is unknown statically, so this is a
 // budget: native entries nest (each has its own alloca), so it stays small
@@ -89,26 +133,81 @@ public:
         // image sits away from zero (not an ELF shared object at base 0).
         std::uint64_t low = ~0ull;
         for (const image::Segment &segment : image_.segments()) low = std::min(low, segment.address);
-        host_domain_ = low != ~0ull && low >= 0x100000;
+        host_domain_ = low != ~0ull && low >= kMinHostDomainBase;
     }
 
+    // The phase driver (see the file comment). The order matters:
+    //   - calls are collected before the bodies are renamed and rewritten;
+    //   - natives_ exists before make_icall, make_image_global (relocated slots
+    //     pointing at a native hold its address) and convert_data_constants;
+    //   - the State is promoted (O1) before memory is lowered, so stack
+    //     addresses are visible as the stack alloca plus a constant;
+    //   - @taroo.guest is created after O1 (which would drop it unused) and
+    //     before convert_data_constants, which must skip it.
     Result<CleanProgram> run() {
         CleanProgram out;
-        // State-passing bodies: state.sub_<entry>; natives take the names.
+        // 1. The state-passing bodies and their calls.
+        index_bodies();
+        collect_calls();
+        for (const auto &[entry, body] : bodies_) body->setName("state." + lift::function_name(entry));
+        make_placeholders();
+        // 2. Native entries, then 3. native calls.
+        declare_natives();
+        make_icall();
+        for (const auto &[entry, native] : natives_) define_native(entry, native);
+        rewrite_calls();
+        mark_bodies(out);
+        // 4. Inline the conforming bodies and promote the State, so stack
+        // addresses show as the stack alloca plus a constant...
+        lift::optimize(module_, lift::OptLevel::O1);
+        // 5. ...then turn guest memory accesses into loads and stores (the
+        // optimizer dropped the helpers nothing used).
+        to_ptr_ = module_.getFunction("taroo.ptr");
+        make_image_global();
+        // Without @image every image address would be dereferenced as a raw
+        // host pointer (and @taroo.guest would be a plain inttoptr).
+        if (image_global_.global == nullptr &&
+            std::ranges::any_of(image_.segments(), [](const image::Segment &s) { return s.size != 0; }))
+            return make_error(ErrorCode::Unsupported,
+                              "clean: image segments span more than 2 GiB; cannot build @image");
+        make_guest_helper();
+        if (host_domain_) convert_data_constants();
+        // 6. Memory accesses and the remaining runtime calls.
+        lower_memory();
+        lower_leftovers();
+        // 7. Fold the MBA the guest carried (LLVM's InstCombine does not),
+        // then optimize around the rewrites.
+        if (options_.deobfuscate) (void)simplify_mba(module_);
+        if (options_.optimize) optimize_to_fixpoint();
+        name_data();
+
+        std::string errors;
+        llvm::raw_string_ostream stream(errors);
+        if (llvm::verifyModule(module_, &stream))
+            return make_error(ErrorCode::Internal, "clean module does not verify: " + errors.substr(0, 400));
+        return out;
+    }
+
+private:
+    // ── phases of run() ──
+    // State-passing bodies: sub_<entry> definitions (renamed state.sub_<entry>
+    // by run(), so the native entries can take the names).
+    void index_bodies() {
         for (llvm::Function &fn : module_) {
             std::uint64_t entry = 0;
-            if (fn.isDeclaration() || !fn.getName().starts_with("sub_") || fn.getName().drop_front(4).getAsInteger(16, entry))
+            if (fn.isDeclaration() || !fn.getName().starts_with("sub_") ||
+                fn.getName().drop_front(4).getAsInteger(16, entry))
                 continue;
             bodies_[entry] = &fn;
             body_entry_[&fn] = entry;
         }
-        collect_calls();
-        for (const auto &[entry, body] : bodies_) body->setName("state." + lift::function_name(entry));
-        make_placeholders();
-        // Native entries for every function with a signature.
+    }
+
+    // A native entry for every lifted function with a signature; conforming_
+    // records which may be called natively (and inlined into their entry).
+    void declare_natives() {
         for (const auto &[entry, f] : facts_.functions) {
-            llvm::Function *body = bodies_.contains(entry) ? bodies_.at(entry) : nullptr;
-            if (body == nullptr || !f.signature) continue;
+            if (!bodies_.contains(entry) || !f.signature) continue;
             Signature sig = *f.signature;
             // A variadic function takes more than its fixed parameters: on
             // Win64 its native entry takes the machine's view (every register
@@ -130,9 +229,12 @@ public:
             natives_[entry] = declare_native(entry, f);
             conforming_[entry] = f.abi_conforming && expanded;
         }
-        make_icall();
-        for (const auto &[entry, native] : natives_) define_native(entry, native);
-        rewrite_calls();
+    }
+
+    // Bodies behind a native entry become internal: a conforming one is
+    // inlined into its entry (its State then promoted to SSA); the others
+    // stay out of line, keeping their State.
+    void mark_bodies(CleanProgram &out) {
         for (const auto &[entry, native] : natives_) {
             llvm::Function *body = bodies_.at(entry);
             body->setLinkage(llvm::Function::InternalLinkage);
@@ -145,55 +247,28 @@ public:
             }
             out.names[entry] = native->getName().str();
         }
-        // Inline the conforming bodies and promote the State, so stack
-        // addresses show as the stack alloca plus a constant...
-        lift::optimize(module_, lift::OptLevel::O1);
-        // ...then turn guest memory accesses into loads and stores (the
-        // optimizer dropped the helpers nothing used).
-        to_ptr_ = module_.getFunction("taroo.ptr");
-        make_segments();
-        // Without @image every image address would be dereferenced as a raw
-        // host pointer (and @taroo.guest would be a plain inttoptr).
-        if (image_global_.global == nullptr &&
-            std::ranges::any_of(image_.segments(), [](const image::Segment &s) { return s.size != 0; }))
-            return make_error(ErrorCode::Unsupported,
-                              "clean: image segments span more than 2 GiB; cannot build @image");
-        make_guest_helper();
-        if (host_domain_) convert_data_constants();
-        lower_memory();
-        lower_leftovers();
-        // Fold the MBA the guest carried (LLVM's InstCombine does not), then
-        // let O2 clean up around the rewrites.
-        if (options_.deobfuscate) (void)simplify_mba(module_);
-
-        if (options_.optimize) {
-            lift::optimize(module_, lift::OptLevel::O2);
-            // Folding a read-only load can expose another constant address
-            // (a table read through a table), and rebasing inttoptr into GEPs
-            // off @image lets LLVM see through the arithmetic: repeat until a
-            // round finds nothing to fold or stops shrinking the module.
-            constexpr int kMaxFoldRounds = 8;
-            std::size_t size = module_.getInstructionCount();
-            for (int round = 0; round < kMaxFoldRounds; ++round) {
-                const bool rebased = rebase_int_pointers();
-                const bool folded = fold_readonly_loads();
-                if (!rebased && !folded) break;
-                lift::optimize(module_, lift::OptLevel::O2);
-                const std::size_t new_size = module_.getInstructionCount();
-                if (!folded && new_size >= size) break; // only rebasing, and it gained nothing
-                size = new_size;
-            }
-        }
-        name_data();
-
-        std::string errors;
-        llvm::raw_string_ostream stream(errors);
-        if (llvm::verifyModule(module_, &stream))
-            return make_error(ErrorCode::Internal, "clean module does not verify: " + errors.substr(0, 400));
-        return out;
     }
 
-private:
+    // O2, then rounds of fold-and-reoptimize. Folding a read-only load can
+    // expose another constant address (a table read through a table), and
+    // rebasing inttoptr into GEPs off @image lets LLVM see through the
+    // arithmetic. A round stops the loop when it finds nothing to fold or
+    // rebase, or when it only rebased and the module did not shrink.
+    void optimize_to_fixpoint() {
+        constexpr int kMaxFoldRounds = 8;
+        lift::optimize(module_, lift::OptLevel::O2);
+        std::size_t size = module_.getInstructionCount();
+        for (int round = 0; round < kMaxFoldRounds; ++round) {
+            const bool rebased = rebase_int_pointers();
+            const bool folded = fold_readonly_loads();
+            if (!rebased && !folded) break;
+            lift::optimize(module_, lift::OptLevel::O2);
+            const std::size_t new_size = module_.getInstructionCount();
+            if (!folded && new_size >= size) break; // only rebasing, and it gained nothing
+            size = new_size;
+        }
+    }
+
     // ── naming the data the code refers to ──
     // Each image address the code takes (`gep @image, C`) becomes a named
     // alias into @image — the same address, so pointer identity and
@@ -230,7 +305,7 @@ private:
 
     // A NUL-terminated string at `address`: ASCII (`wide` false) or UTF-16.
     std::optional<std::string> string_at(std::uint64_t address, bool wide) const {
-        std::vector<std::uint8_t> bytes = image_bytes(address, 512);
+        std::vector<std::uint8_t> bytes = image_bytes(address, kMaxStringScan);
         std::string text;
         std::size_t step = wide ? 2 : 1;
         for (std::size_t i = 0; i + step <= bytes.size(); i += step) {
@@ -315,9 +390,10 @@ private:
     // keeps the inttoptr (it cannot assume the provenance); in the clean IR
     // every such integer derives from the function's own stack (or the image).
     static std::optional<std::pair<llvm::Value *, std::int64_t>> int_pointer(llvm::Value *v, int depth = 0) {
-        if (depth > 16) return std::nullopt;
+        if (depth > kMaxProvenanceDepth) return std::nullopt;
         if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(v)) return std::pair{cast->getOperand(0), std::int64_t{0}};
-        if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(v); expr && expr->getOpcode() == llvm::Instruction::PtrToInt)
+        if (auto *expr = llvm::dyn_cast<llvm::ConstantExpr>(v);
+            expr && expr->getOpcode() == llvm::Instruction::PtrToInt)
             return std::pair{expr->getOperand(0), std::int64_t{0}};
         auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(v);
         if (binary == nullptr) return std::nullopt;
@@ -333,6 +409,9 @@ private:
         }
     }
 
+    // Replaces each `inttoptr` whose integer is a stack alloca's or @image's
+    // address plus a constant (see int_pointer) with a GEP off that object.
+    // Returns whether any was replaced.
     bool rebase_int_pointers() {
         bool changed = false;
         for (llvm::Function &fn : module_)
@@ -448,12 +527,14 @@ private:
         return b.CreateZExt(v, i64());
     }
 
+    // The guest address of stack parameter `p` for entry stack pointer `sp`.
+    static llvm::Value *stack_slot(llvm::IRBuilderBase &b, llvm::Value *sp, const Param &p) {
+        return b.CreateAdd(sp, b.getInt64(static_cast<std::uint64_t>(*p.stack_offset)));
+    }
+
     // `p` from a State (at a call: the callee's entry stack pointer is `sp`).
     llvm::Value *load_param(llvm::IRBuilderBase &b, llvm::Value *state, const Param &p, llvm::Value *sp) {
-        if (p.stack_offset) {
-            llvm::Value *raw = guest_read(b, 64, b.CreateAdd(sp, b.getInt64(static_cast<std::uint64_t>(*p.stack_offset))));
-            return from_raw(b, p, raw);
-        }
+        if (p.stack_offset) return from_raw(b, p, guest_read(b, 64, stack_slot(b, sp, p)));
         llvm::Type *type = type_of(p);
         llvm::Value *field = layout_.pointer(b, state, p.reg);
         if (type->isFloatingPointTy() || type->isVectorTy()) return b.CreateLoad(type, field);
@@ -462,7 +543,7 @@ private:
     // `value` of `p` into a State (a native entry's parameters).
     void store_param(llvm::IRBuilderBase &b, llvm::Value *state, const Param &p, llvm::Value *value, llvm::Value *sp) {
         if (p.stack_offset) {
-            guest_write(b, b.CreateAdd(sp, b.getInt64(static_cast<std::uint64_t>(*p.stack_offset))), to_raw(b, value));
+            guest_write(b, stack_slot(b, sp, p), to_raw(b, value));
             return;
         }
         llvm::Value *field = layout_.pointer(b, state, p.reg);
@@ -474,10 +555,11 @@ private:
     }
 
     // ── the image ──
-    // One global holding every segment at its offset from the lowest one,
-    // so addresses computed across sections (the image base plus an RVA)
-    // stay inside it.
-    void make_segments() {
+    // @image: one packed global holding every segment at its offset from the
+    // lowest one, so addresses computed across sections (the image base plus
+    // an RVA) stay inside it. Leaves image_global_ empty when the segments
+    // span more than kMaxImageSpan.
+    void make_image_global() {
         if (image_.segments().empty()) return;
         std::uint64_t low = ~0ull, high = 0;
         for (const image::Segment &segment : image_.segments()) {
@@ -485,7 +567,7 @@ private:
             low = std::min(low, segment.address);
             high = std::max(high, segment.address + segment.size);
         }
-        if (low >= high || high - low > (1ull << 31)) return;
+        if (low >= high || high - low > kMaxImageSpan) return;
         std::vector<std::uint8_t> bytes(high - low, 0);
         for (const image::Segment &segment : image_.segments())
             std::copy_n(segment.data.data(), std::min<std::size_t>(segment.data.size(), segment.size),
@@ -563,7 +645,8 @@ private:
         std::set<const llvm::Use *> keep;
         std::function<void(llvm::Value *, int)> protect = [&](llvm::Value *v, int depth) {
             auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
-            if (inst == nullptr || depth > 16 || llvm::isa<llvm::CallInst>(inst) || llvm::isa<llvm::LoadInst>(inst))
+            if (inst == nullptr || depth > kMaxProvenanceDepth || llvm::isa<llvm::CallInst>(inst) ||
+                llvm::isa<llvm::LoadInst>(inst))
                 return;
             for (llvm::Use &use : inst->operands()) {
                 if (llvm::isa<llvm::ConstantInt>(use.get()))
@@ -602,9 +685,10 @@ private:
                         }
                         // `x - &global` reaches here folded to `x + -address`.
                         const bool negated = inst.getOpcode() == llvm::Instruction::Add &&
-                                             segment_of(value) == nullptr && segment_of(0 - value) != nullptr;
+                                             image_containing(value) == nullptr &&
+                                             image_containing(0 - value) != nullptr;
                         if (negated) value = 0 - value;
-                        if (segment_of(value) == nullptr || image_.is_executable(value)) continue;
+                        if (image_containing(value) == nullptr || image_.is_executable(value)) continue;
                         llvm::Constant *address = image_address(value - image_global_.address);
                         use.set(negated ? llvm::ConstantExpr::getNeg(address) : address);
                     }
@@ -612,12 +696,15 @@ private:
         }
     }
 
-    struct SegmentGlobal {
-        std::uint64_t address = 0;
+    // @image and the guest range it mirrors: guest address `address + k`
+    // is byte k of `global`.
+    struct ImageGlobal {
+        std::uint64_t address = 0; // lowest segment's guest address
         std::uint64_t size = 0;
-        llvm::GlobalVariable *global = nullptr;
+        llvm::GlobalVariable *global = nullptr; // null when there is no @image
     };
-    const SegmentGlobal *segment_of(std::uint64_t address) const {
+    // &image_global_ when `address` is a guest address inside @image.
+    const ImageGlobal *image_containing(std::uint64_t address) const {
         if (image_global_.global != nullptr && address >= image_global_.address &&
             address - image_global_.address < image_global_.size)
             return &image_global_;
@@ -635,8 +722,8 @@ private:
         to_ptr_->setWillReturn();
     }
 
-    // `ptr @taroo.guest(i64 address)`: an image address's place in its
-    // segment global; any other value is a host address.
+    // `ptr @taroo.guest(i64 address)`: an image address's place in @image;
+    // any other value is a host address.
     void make_guest_helper() {
         guest_ = llvm::Function::Create(llvm::FunctionType::get(ptr_type(), {i64()}, false),
                                         llvm::Function::InternalLinkage, "taroo.guest", module_);
@@ -648,7 +735,7 @@ private:
         guest_->setDoesNotAccessMemory();
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx_, "entry", guest_));
         llvm::Value *address = guest_->getArg(0);
-        if (const SegmentGlobal &image = image_global_; image.global != nullptr) {
+        if (const ImageGlobal &image = image_global_; image.global != nullptr) {
             llvm::Value *offset = b.CreateSub(address, b.getInt64(image.address));
             auto *hit = llvm::BasicBlock::Create(ctx_, "image", guest_);
             auto *other = llvm::BasicBlock::Create(ctx_, "host", guest_);
@@ -683,7 +770,8 @@ private:
             p.bits = 64;
             registers.push_back(p);
         }
-        std::int64_t next = 0x28;
+        // Stack slots are 8 bytes each.
+        std::int64_t next = static_cast<std::int64_t>(kWin64FirstStackArg);
         for (const Param &p : stack) next = std::max(next, *p.stack_offset + 8);
         for (; next <= sig.variadic_stack_top; next += 8) {
             Param p;
@@ -699,14 +787,16 @@ private:
     // Stack bytes a native entry reserves above its entry stack pointer:
     // the return address (x86-64), home space (Win64), stack parameters.
     std::uint64_t above_entry(const Signature &sig) const {
-        std::uint64_t top = x86_ ? 8 : 0;
-        if (cc_ == CallingConv::Win64) top = 0x28;
+        std::uint64_t top = return_address_bytes();
+        if (cc_ == CallingConv::Win64) top = kWin64FirstStackArg;
         for (const Param &p : sig.params)
             if (p.stack_offset) top = std::max<std::uint64_t>(top, static_cast<std::uint64_t>(*p.stack_offset) + 8);
         return top;
     }
 
-    std::uint64_t return_address_bytes() const { return x86_ ? 8 : 0; }
+    // Bytes a call pushes for the return address (0 when it goes in a register).
+    std::uint64_t return_address_bytes() const { return x86_ ? kX86ReturnAddressBytes : 0; }
+    // A function's frame below its entry stack pointer (FunctionFacts::frame_bytes, never negative).
     static std::uint64_t frame_of(const FunctionFacts &f) {
         return static_cast<std::uint64_t>(std::max<std::int64_t>(f.frame_bytes, 0));
     }
@@ -756,6 +846,14 @@ private:
         return bytes == kUnbounded ? kRecursionStackBytes : bytes;
     }
 
+    // The native entry `native` of `entry`:
+    //
+    //   %state = alloca State (zeroed)        ; registers of this activation
+    //   %stack = alloca [below + above x i8]  ; its guest stack
+    //   SP     = %stack + below (- return address on x86-64)
+    //   store the parameters into their registers / stack slots
+    //   call @state.sub_<entry>(%state, null)
+    //   ret the result register
     void define_native(std::uint64_t entry, llvm::Function *native) {
         const FunctionFacts &f = facts_.functions.at(entry);
         const Signature &sig = native_sigs_.at(entry);
@@ -765,22 +863,24 @@ private:
         b.CreateMemSet(state, b.getInt8(0), layout_.size(), llvm::MaybeAlign(16));
         // Code run natively reaches thread-local data through the host thread's
         // segment base. A Win64 image's gs base is the TEB, whose self pointer
-        // is gs:[0x30] (LLVM's x86 address space 256 is GS).
+        // is gs:[0x30].
         if (x86_ && cc_ == CallingConv::Win64) {
-            llvm::Value *self = llvm::ConstantExpr::getIntToPtr(b.getInt64(0x30), llvm::PointerType::get(ctx_, 256));
+            llvm::Value *self = llvm::ConstantExpr::getIntToPtr(b.getInt64(kTebSelfOffset),
+                                                                llvm::PointerType::get(ctx_, kGsAddressSpace));
             b.CreateStore(b.CreateLoad(i64(), self, "teb"), layout_.pointer(b, state, *file_.find("gs_base")));
         }
         // The frame, what the state-passing callees it reaches use below it,
         // then the slack; at least the return-address slot, so the entry
         // stack pointer never lies below the alloca.
         const std::uint64_t used = frame_of(f) + state_callee_stack(entry);
-        std::uint64_t below = used + std::max<std::uint64_t>(options_.stack_slack, return_address_bytes());
-        below = (below + 15) & ~15ull;
-        std::uint64_t size = below + ((above_entry(sig) + 15) & ~15ull);
+        const std::uint64_t below =
+            align_stack(used + std::max<std::uint64_t>(options_.stack_slack, return_address_bytes()));
+        const std::uint64_t size = below + align_stack(above_entry(sig));
         llvm::Value *stack = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), size), nullptr, "stack");
-        llvm::cast<llvm::AllocaInst>(stack)->setAlignment(llvm::Align(16));
+        llvm::cast<llvm::AllocaInst>(stack)->setAlignment(llvm::Align(kStackAlign));
         // x86-64 entry SP is 8 below a 16-byte boundary (the return address).
-        llvm::Value *entry_sp = b.CreatePtrToInt(b.CreateConstGEP1_64(b.getInt8Ty(), stack, below - (x86_ ? 8 : 0)), i64());
+        llvm::Value *entry_sp = b.CreatePtrToInt(
+            b.CreateConstGEP1_64(b.getInt8Ty(), stack, below - return_address_bytes()), i64());
         b.CreateStore(entry_sp, layout_.pointer(b, state, file_.stack_pointer()));
         if (x86_) guest_write(b, entry_sp, b.getInt64(0)); // return-address slot
         for (std::size_t i = 0; i < sig.params.size(); ++i)
@@ -818,7 +918,15 @@ private:
             else where.reg = fret_;
             store_param(b, state, where, result, sp);
         }
-        if (x86_) b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), layout_.pointer(b, state, file_.stack_pointer()));
+        pop_return_address(b, state, sp);
+    }
+
+    // SP = `sp` (the callee's entry SP) plus the return address its `ret`
+    // pops (x86-64; AArch64 returns through x30 and leaves SP alone).
+    void pop_return_address(llvm::IRBuilderBase &b, llvm::Value *state, llvm::Value *sp) {
+        if (!x86_) return;
+        b.CreateStore(b.CreateAdd(sp, b.getInt64(kX86ReturnAddressBytes)),
+                      layout_.pointer(b, state, file_.stack_pointer()));
     }
 
     void rewrite_call(llvm::CallInst *call, const Signature &sig, llvm::FunctionCallee target) {
@@ -969,9 +1077,7 @@ private:
             llvm::IRBuilder<> cb(block);
             std::vector<llvm::Value *> args;
             for (const Param &p : sig.params) {
-                llvm::Value *raw = p.stack_offset
-                                       ? guest_read(cb, 64, cb.CreateAdd(sp, cb.getInt64(static_cast<std::uint64_t>(*p.stack_offset))))
-                                       : reg_value(p.reg);
+                llvm::Value *raw = p.stack_offset ? guest_read(cb, 64, stack_slot(cb, sp, p)) : reg_value(p.reg);
                 args.push_back(from_raw(cb, p, raw));
             }
             llvm::Value *value = cb.CreateCall(native, args);
@@ -999,19 +1105,24 @@ private:
             value = ob.CreateCall(hook, {target});
         } else if (x86_ && cc_ == CallingConv::Win64) {
             // Without the callee's prototype, set what any Win64 callee may
-            // read: rcx/rdx/r8/r9, xmm0-3 and the stack arguments.
-            auto *regs = ob.CreateAlloca(llvm::ArrayType::get(i64(), 9), nullptr, "foreign.regs");
-            for (std::size_t i = 0; i < 8; ++i)
+            // read: rcx/rdx/r8/r9, xmm0-3 and the stack arguments. The
+            // icall's arguments after (target, sp) are exactly those eight
+            // registers in the thunk's order (int_args_, then fp_args_).
+            assert(int_args_.size() + fp_args_.size() == kForeignArgRegs);
+            auto *regs = ob.CreateAlloca(llvm::ArrayType::get(i64(), kForeignArgRegs + 1), nullptr, "foreign.regs");
+            for (std::size_t i = 0; i < kForeignArgRegs; ++i)
                 ob.CreateStore(icall_->getArg(static_cast<unsigned>(2 + i)),
                                ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, i));
-            llvm::Value *stack_args = ob.CreateIntToPtr(ob.CreateAdd(sp, ob.getInt64(0x28)), ptr_type());
+            llvm::Value *stack_args =
+                ob.CreateIntToPtr(ob.CreateAdd(sp, ob.getInt64(kWin64FirstStackArg)), ptr_type());
             value = ob.CreateCall(foreign_call(), {ob.CreateIntToPtr(target, ptr_type()), regs, stack_args});
-            fvalue = ob.CreateLoad(i64(), ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, 8));
+            fvalue = ob.CreateLoad(i64(), ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, kForeignArgRegs));
         } else {
             std::vector<llvm::Type *> native_params(int_args_.size(), i64());
             auto *native_type = llvm::FunctionType::get(i64(), native_params, false);
             std::vector<llvm::Value *> args;
-            for (std::size_t i = 0; i < int_args_.size(); ++i) args.push_back(icall_->getArg(static_cast<unsigned>(2 + i)));
+            for (std::size_t i = 0; i < int_args_.size(); ++i)
+                args.push_back(icall_->getArg(static_cast<unsigned>(2 + i)));
             value = ob.CreateCall(native_type, ob.CreateIntToPtr(target, ptr_type()), args);
         }
         llvm::Value *out = ob.CreateInsertValue(llvm::PoisonValue::get(result), value, {0});
@@ -1021,7 +1132,10 @@ private:
     // `i64 @taroo.call_foreign(ptr target, ptr regs, ptr stack_args)`: calls
     // `target` with rcx, rdx, r8, r9, xmm0-3 from regs[0..7] and the first
     // kForeignStackArgs stack arguments copied from stack_args; returns rax
-    // and stores xmm0 to regs[8]. Win64 only.
+    // and stores xmm0 to regs[8]. Win64 only. The thunk is module-level
+    // inline assembly (with SEH unwind info) because LLVM IR cannot express
+    // "call with these exact registers set" for an unknown prototype.
+    static constexpr unsigned kForeignArgRegs = 8; // rcx, rdx, r8, r9, xmm0-3
     static constexpr unsigned kForeignStackArgs = 12;
     llvm::FunctionCallee foreign_call() {
         constexpr std::string_view name = "taroo.call_foreign";
@@ -1071,7 +1185,8 @@ private:
 .att_syntax)",
                                                       name, (32 + 8 * kForeignStackArgs + 15) & ~15u,
                                                       kForeignStackArgs));
-        return module_.getOrInsertFunction(name, llvm::FunctionType::get(i64(), {ptr_type(), ptr_type(), ptr_type()}, false));
+        return module_.getOrInsertFunction(
+            name, llvm::FunctionType::get(i64(), {ptr_type(), ptr_type(), ptr_type()}, false));
     }
 
     // A guest register's value in the State right before `call`.
@@ -1089,7 +1204,7 @@ private:
         llvm::Value *mem = call->getArgOperand(1);
         if (x86_) {
             llvm::Value *field = layout_.pointer(b, state, file_.stack_pointer());
-            b.CreateStore(b.CreateAdd(b.CreateLoad(i64(), field), b.getInt64(8)), field);
+            b.CreateStore(b.CreateAdd(b.CreateLoad(i64(), field), b.getInt64(kX86ReturnAddressBytes)), field);
         }
         if (!call->getType()->isVoidTy()) call->replaceAllUsesWith(mem);
         call->eraseFromParent();
@@ -1114,27 +1229,34 @@ private:
             b.CreateStore(llvm::PoisonValue::get(layout_.field_type(reg)), layout_.pointer(b, state, reg));
         b.CreateStore(b.CreateExtractValue(result, {0}), layout_.pointer(b, state, ret_));
         b.CreateStore(b.CreateExtractValue(result, {1}), layout_.pointer(b, state, fret_));
-        if (x86_) b.CreateStore(b.CreateAdd(sp, b.getInt64(8)), layout_.pointer(b, state, file_.stack_pointer()));
+        pop_return_address(b, state, sp);
         if (!call->getType()->isVoidTy()) call->replaceAllUsesWith(mem);
         call->eraseFromParent();
     }
 
     // ── memory ──
+    // `add`, or an `or` of operands with no common bits (an add LLVM
+    // rewrote): adds its operands.
+    static bool is_additive(const llvm::BinaryOperator *binary) {
+        return binary->getOpcode() == llvm::Instruction::Add ||
+               (binary->getOpcode() == llvm::Instruction::Or &&
+                llvm::cast<llvm::PossiblyDisjointInst>(binary)->isDisjoint());
+    }
+
     // `address` as a base pointer plus an i64 offset: the stack alloca or a
-    // pointer parameter (through ptrtoint), a segment global (a constant
-    // image address); else the @taroo.guest mapping.
+    // pointer parameter (through ptrtoint), @image (a constant image
+    // address); else the @taroo.guest mapping. is_placeable answers whether
+    // the walk finds a base without emitting anything.
     std::pair<llvm::Value *, llvm::Value *> place(llvm::IRBuilderBase &b, llvm::Value *address, int depth = 0) {
-        if (depth < 16) {
+        if (depth < kMaxProvenanceDepth) {
             if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address); c && c->getBitWidth() <= 64)
-                if (const SegmentGlobal *s = segment_of(c->getZExtValue()))
+                if (const ImageGlobal *s = image_containing(c->getZExtValue()))
                     return {s->global, b.getInt64(c->getZExtValue() - s->address)};
             if (auto *cast = llvm::dyn_cast<llvm::PtrToIntOperator>(address))
                 return {cast->getPointerOperand(), b.getInt64(0)};
             if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(address)) {
                 llvm::Value *lhs = binary->getOperand(0), *rhs = binary->getOperand(1);
-                bool add = binary->getOpcode() == llvm::Instruction::Add ||
-                           (binary->getOpcode() == llvm::Instruction::Or &&
-                            llvm::cast<llvm::PossiblyDisjointInst>(binary)->isDisjoint());
+                const bool add = is_additive(binary);
                 if (add || binary->getOpcode() == llvm::Instruction::Sub) {
                     if (is_placeable(lhs, depth + 1)) {
                         auto [base, offset] = place(b, lhs, depth + 1);
@@ -1152,14 +1274,12 @@ private:
         return {b.CreateCall(guest_, {address}), b.getInt64(0)};
     }
     bool is_placeable(llvm::Value *address, int depth) const {
-        if (depth >= 16) return false;
+        if (depth >= kMaxProvenanceDepth) return false;
         if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address); c && c->getBitWidth() <= 64)
-            return segment_of(c->getZExtValue()) != nullptr;
+            return image_containing(c->getZExtValue()) != nullptr;
         if (llvm::isa<llvm::PtrToIntOperator>(address)) return true;
         if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(address)) {
-            bool add = binary->getOpcode() == llvm::Instruction::Add ||
-                       (binary->getOpcode() == llvm::Instruction::Or &&
-                        llvm::cast<llvm::PossiblyDisjointInst>(binary)->isDisjoint());
+            const bool add = is_additive(binary);
             if (add || binary->getOpcode() == llvm::Instruction::Sub)
                 return is_placeable(binary->getOperand(0), depth + 1) ||
                        (add && is_placeable(binary->getOperand(1), depth + 1));
@@ -1171,16 +1291,27 @@ private:
         return b.CreateGEP(b.getInt8Ty(), base, offset);
     }
 
-    void lower_memory() {
-        std::vector<llvm::CallInst *> accesses;
+    // Every direct call in the module whose callee's name starts with one of
+    // `prefixes`, in module order.
+    std::vector<llvm::CallInst *> calls_named(std::initializer_list<std::string_view> prefixes) {
+        std::vector<llvm::CallInst *> out;
         for (llvm::Function &fn : module_)
             for (llvm::BasicBlock &block : fn)
                 for (llvm::Instruction &inst : block)
                     if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                        if (llvm::Function *callee = call->getCalledFunction();
-                            callee && callee->getName().starts_with("__taroo_") &&
-                            (callee->getName().starts_with("__taroo_read") || callee->getName().starts_with("__taroo_write")))
-                            accesses.push_back(call);
+                        if (llvm::Function *callee = call->getCalledFunction())
+                            if (std::ranges::any_of(prefixes, [&](std::string_view prefix) {
+                                    return callee->getName().starts_with(prefix);
+                                }))
+                                out.push_back(call);
+        return out;
+    }
+
+    // The guest memory accesses (__taroo_read_*/write_*, read/write_bytes)
+    // become loads, stores and memcpys at host(address); the taroo.ptr
+    // placeholders become the host pointer of their guest value.
+    void lower_memory() {
+        std::vector<llvm::CallInst *> accesses = calls_named({"__taroo_read", "__taroo_write"});
         if (to_ptr_ != nullptr) {
             std::vector<llvm::CallInst *> conversions;
             for (llvm::User *user : to_ptr_->users())
@@ -1218,14 +1349,7 @@ private:
     // The runtime calls left: faults trap, environment reads take their
     // fallback, nothing unwinds, the block budget never runs out.
     void lower_leftovers() {
-        std::vector<llvm::CallInst *> calls;
-        for (llvm::Function &fn : module_)
-            for (llvm::BasicBlock &block : fn)
-                for (llvm::Instruction &inst : block)
-                    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                        if (llvm::Function *callee = call->getCalledFunction(); callee && callee->getName().starts_with("__taroo_"))
-                            calls.push_back(call);
-        for (llvm::CallInst *call : calls) {
+        for (llvm::CallInst *call : calls_named({"__taroo_"})) {
             std::string_view name(call->getCalledFunction()->getName());
             llvm::IRBuilder<> b(call);
             if (name == rt::kFault || name == rt::kStop) {
@@ -1260,7 +1384,7 @@ private:
     bool x86_;
     std::vector<std::uint32_t> int_args_, fp_args_, volatile_;
     std::uint32_t ret_ = 0, fret_ = 0;
-    SegmentGlobal image_global_;
+    ImageGlobal image_global_;
     std::size_t folded_loads_ = 0;
     bool host_domain_ = false;
     llvm::Function *guest_ = nullptr;
