@@ -1,6 +1,9 @@
 #pragma once
 
-// A minimal fork-join loop over indexes for independent work items.
+// A minimal fork-join loop over indexes for independent work items, used to
+// spread per-function work (lifting, analysis) over the available cores.
+// Header-only: workers are std::jthreads that pull indexes from a shared
+// atomic counter, so uneven items balance themselves.
 
 #include <algorithm>
 #include <atomic>

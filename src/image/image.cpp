@@ -1,3 +1,7 @@
+// BinaryImage queries (address lookups and reads over the sorted tables) and
+// ImageBuilder, which the format loaders use to assemble an image and which
+// normalizes it in build().
+
 #include "taroo/image/image.hpp"
 
 #include <algorithm>
@@ -25,7 +29,8 @@ std::string perm_string(Perm perms) {
 }
 
 std::string seed_sources_string(std::uint32_t sources) {
-    static constexpr std::array<std::pair<SeedSource, std::string_view>, 10> names{{
+    using Name = std::pair<SeedSource, std::string_view>;
+    static constexpr auto names = std::to_array<Name>({
         {SeedSource::Entry, "entry"},
         {SeedSource::Export, "export"},
         {SeedSource::Symbol, "symbol"},
@@ -36,7 +41,7 @@ std::string seed_sources_string(std::uint32_t sources) {
         {SeedSource::FunctionStarts, "fstarts"},
         {SeedSource::ControlFlowGuard, "cfg"},
         {SeedSource::User, "user"},
-    }};
+    });
     std::string out;
     for (auto [bit, name] : names) {
         if ((sources & static_cast<std::uint32_t>(bit)) == 0) continue;
@@ -60,13 +65,6 @@ const Segment *BinaryImage::segment_at(std::uint64_t address) const noexcept {
     if (it == segments_.begin()) return nullptr;
     --it;
     return it->contains(address) ? &*it : nullptr;
-}
-
-const Section *BinaryImage::section_at(std::uint64_t address) const noexcept {
-    for (const Section &section : sections_)
-        if (address >= section.address && address - section.address < section.size)
-            return &section;
-    return nullptr;
 }
 
 bool BinaryImage::is_executable(std::uint64_t address) const noexcept {
@@ -195,16 +193,15 @@ const BinaryImage &ImageBuilder::partial() {
     return image_;
 }
 
-void ImageBuilder::index() {
-    BinaryImage &img = image_;
+void ImageBuilder::normalize_segments() {
     // Stable, so segments at the same address keep their insertion order.
-    std::ranges::stable_sort(img.segments_, {}, &Segment::address);
+    std::ranges::stable_sort(image_.segments_, {}, &Segment::address);
 
     // Overlaps only come from malformed files. The earlier segment wins: a
     // later one loses the overlapping front part, or all of it when it lies
     // entirely inside the earlier one.
     std::vector<Segment> segments;
-    for (Segment &segment : img.segments_) {
+    for (Segment &segment : image_.segments_) {
         if (!segments.empty() && segment.address < segments.back().end()) {
             const std::uint64_t previous_end = segments.back().end();
             if (segment.end() <= previous_end) continue;
@@ -216,18 +213,16 @@ void ImageBuilder::index() {
         }
         segments.push_back(std::move(segment));
     }
-    img.segments_ = std::move(segments);
+    image_.segments_ = std::move(segments);
+}
 
-    std::ranges::sort(img.sections_, {}, &Section::address);
-    std::ranges::stable_sort(img.symbols_, {}, &Symbol::address);
-
-    // Seeds: only mapped executable addresses; merge duplicates.
-    std::erase_if(img.seeds_, [&](const FunctionSeed &s) { return !img.is_executable(s.address); });
-    std::ranges::sort(img.seeds_, {}, &FunctionSeed::address);
-    std::ranges::sort(img.unwind_handlers_, {}, &UnwindHandler::begin);
-    std::ranges::sort(img.chunks_, {}, &FunctionChunk::begin);
+void ImageBuilder::normalize_seeds() {
+    // Only mapped executable addresses can start functions; one seed per
+    // address, carrying every source and the first known size.
+    std::erase_if(image_.seeds_, [&](const FunctionSeed &s) { return !image_.is_executable(s.address); });
+    std::ranges::sort(image_.seeds_, {}, &FunctionSeed::address);
     std::vector<FunctionSeed> merged;
-    for (const FunctionSeed &seed : img.seeds_) {
+    for (const FunctionSeed &seed : image_.seeds_) {
         if (!merged.empty() && merged.back().address == seed.address) {
             merged.back().sources |= seed.sources;
             if (!merged.back().size) merged.back().size = seed.size;
@@ -235,15 +230,22 @@ void ImageBuilder::index() {
         }
         merged.push_back(seed);
     }
-    img.seeds_ = std::move(merged);
+    image_.seeds_ = std::move(merged);
+}
 
-    std::ranges::sort(img.pointers_);
-    auto [pfirst, plast] = std::ranges::unique(img.pointers_, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
-    img.pointers_.erase(pfirst, plast);
-    std::ranges::sort(img.pointer_slots_);
-    auto [first, last] = std::ranges::unique(img.pointer_slots_);
-    img.pointer_slots_.erase(first, last);
+void ImageBuilder::normalize_relocations() {
+    // One (slot, value) per slot: the smallest value wins if a malformed file
+    // relocates a slot twice.
+    std::ranges::sort(image_.pointers_);
+    auto [pfirst, plast] = std::ranges::unique(image_.pointers_, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
+    image_.pointers_.erase(pfirst, plast);
+    std::ranges::sort(image_.pointer_slots_);
+    auto [first, last] = std::ranges::unique(image_.pointer_slots_);
+    image_.pointer_slots_.erase(first, last);
+}
 
+void ImageBuilder::build_import_indexes() {
+    BinaryImage &img = image_;
     img.imports_by_slot_.clear();
     img.imports_by_stub_.clear();
     for (std::uint32_t i = 0; i < img.imports_.size(); ++i) {
@@ -257,7 +259,14 @@ void ImageBuilder::index() {
 }
 
 BinaryImage ImageBuilder::build() && {
-    index();
+    normalize_segments(); // first: seed filtering reads the final segments
+    std::ranges::sort(image_.sections_, {}, &Section::address);
+    std::ranges::stable_sort(image_.symbols_, {}, &Symbol::address);
+    normalize_seeds();
+    std::ranges::sort(image_.unwind_handlers_, {}, &UnwindHandler::begin);
+    std::ranges::sort(image_.chunks_, {}, &FunctionChunk::begin);
+    normalize_relocations();
+    build_import_indexes();
     return std::move(image_);
 }
 

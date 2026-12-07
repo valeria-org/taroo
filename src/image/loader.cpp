@@ -1,3 +1,8 @@
+// The loader front end: reads the file, lets LLVM identify the container
+// (picking a slice of a universal Mach-O), and dispatches to the PE, ELF or
+// Mach-O loader. Also holds the helpers the format loaders share: symbol
+// tables, .eh_frame seeds, import stubs and architecture mapping.
+
 #include "loader_internal.hpp"
 
 #include <llvm/DebugInfo/DWARF/DWARFContext.h>
@@ -41,7 +46,7 @@ void add_object_symbols(const llvm::object::ObjectFile &obj, ImageBuilder &build
         case SymbolRef::ST_Debug: continue;
         default: break;
         }
-        if (auto *elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(&obj))
+        if (llvm::isa<llvm::object::ELFObjectFileBase>(obj))
             symbol.size = llvm::object::ELFSymbolRef(sym).getSize();
         if (symbol.kind == SymbolKind::Function)
             builder.add_seed(symbol.address, SeedSource::Symbol,
@@ -72,6 +77,27 @@ void add_unwind_seeds(const llvm::object::ObjectFile &obj, ImageBuilder &builder
                                         .data = *lsda});
         }
     }
+}
+
+std::optional<Arch> arch_from_triple(llvm::Triple::ArchType arch) {
+    switch (arch) {
+    case llvm::Triple::x86_64: return Arch::X86_64;
+    case llvm::Triple::aarch64: return Arch::AArch64;
+    default: return std::nullopt;
+    }
+}
+
+bool attach_stub(std::vector<Import> &imports, const ImportsByName &by_name, const std::string &name,
+                 std::uint64_t stub) {
+    auto [first, last] = by_name.equal_range(name);
+    for (auto it = first; it != last; ++it) {
+        Import &import = imports[it->second];
+        if (!import.stub) {
+            import.stub = stub;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace detail
@@ -107,10 +133,7 @@ Result<BinaryImage> load_buffer(std::shared_ptr<const void> storage,
         for (const auto &slice : fat->objects()) {
             auto object = slice.getAsObjectFile();
             if (!detail::ok(object)) continue;
-            auto arch = (*object)->getArch();
-            std::optional<Arch> mapped;
-            if (arch == llvm::Triple::x86_64) mapped = Arch::X86_64;
-            if (arch == llvm::Triple::aarch64) mapped = Arch::AArch64;
+            std::optional<Arch> mapped = detail::arch_from_triple((*object)->getArch());
             seen += std::string(seen.empty() ? "" : ", ") + slice.getArchFlagName();
             if (!mapped || (options.arch && *options.arch != *mapped)) continue;
             return detail::load_macho(**object, in);

@@ -1,3 +1,6 @@
+// Names for the supported architectures and parsing of the spellings users
+// type (see taroo/core/arch.hpp).
+
 #include "taroo/core/arch.hpp"
 
 #include <algorithm>
