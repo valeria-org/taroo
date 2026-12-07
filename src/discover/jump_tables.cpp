@@ -588,17 +588,26 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
         // input the target is a constant expression or an opaque memory-indexed
         // table (handled by the extent scan / constant fallback below).
         if (slice.leaf != nullptr) {
-            for (const Bounded &candidate : bounded_candidates(slice.leaf)) consider(candidate.value, false);
-            std::vector<llvm::Value *> work{target};
+            // The values the target is computed from, in walk order.
+            std::vector<llvm::Instruction *> operands;
             std::set<llvm::Value *> visited;
+            std::vector<llvm::Value *> work{target};
             while (!work.empty()) {
                 llvm::Value *v = work.back();
                 work.pop_back();
                 auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
                 if (inst == nullptr || !visited.insert(inst).second || inst == slice.leaf) continue;
-                if (inst != target) consider(inst, true);
+                if (inst != target) operands.push_back(inst);
                 for (llvm::Value *op : inst->operands()) work.push_back(op);
             }
+            // A value derived from the leaf counts only if the target is
+            // computed from it: an unrelated `x & 3` elsewhere in the function
+            // would otherwise enumerate just four leaf values and resolve the
+            // switch to a subset of its cases.
+            for (const Bounded &candidate : bounded_candidates(slice.leaf))
+                if (candidate.value == slice.leaf || visited.contains(candidate.value))
+                    consider(candidate.value, false);
+            for (llvm::Instruction *inst : operands) consider(inst, true);
         }
         std::ranges::stable_sort(candidates, [](const Candidate &a, const Candidate &b) {
             return (a.range.getUpper() - a.range.getLower()).ult(b.range.getUpper() - b.range.getLower());
@@ -608,7 +617,11 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
             Evaluator evaluator(data_layout, image, slice.leaf);
             std::set<std::uint64_t> targets;
             bool all_valid = true;
-            unsigned leaf_bits = slice.leaf ? slice.leaf->getType()->getIntegerBitWidth() : 0;
+            // Unpinned candidates (the only users of leaf_bits) exist only for
+            // an integer leaf: bounded_candidates follows trunc / and / zext.
+            unsigned leaf_bits = slice.leaf != nullptr && slice.leaf->getType()->isIntegerTy()
+                                     ? slice.leaf->getType()->getIntegerBitWidth()
+                                     : 0;
             // Only values its known bits allow (`and x, 4` is 0 or 4).
             llvm::KnownBits known = llvm::computeKnownBits(candidate.value, data_layout);
             std::uint64_t feasible = 0;
@@ -722,7 +735,7 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
                 llvm::Value *addr = table_read->getArgOperand(1);
                 // The table base: the address at index 0 (the leaf and any
                 // opaque input read as 0 / their file bytes).
-                llvm::Constant *zero = slice.leaf ? llvm::ConstantInt::get(slice.leaf->getType(), 0) : nullptr;
+                llvm::Constant *zero = slice.leaf ? llvm::Constant::getNullValue(slice.leaf->getType()) : nullptr;
                 evaluator.eval(target, zero);
                 auto *base = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluator.eval(addr, zero));
                 std::uint64_t stride = width / 8;
