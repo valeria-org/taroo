@@ -538,11 +538,13 @@ void infer_noreturn(const image::BinaryImage &image, std::map<std::uint64_t, Fun
                 case archsem::TerminatorKind::Stop:
                 case archsem::TerminatorKind::Unreachable: break;
                 default:
-                    // Jumps, branches and switches. Block targets (resolved
-                    // jump-table cases among them) are walked; a tail jump to
-                    // a noreturn function or import ends the path; any other
-                    // target, an indirect one included, is conservatively
-                    // treated as leaving the function.
+                    // Jumps, branches and switches. Block targets are walked;
+                    // a tail jump to a noreturn function or import ends the
+                    // path; any other target, an indirect one included, is
+                    // conservatively treated as leaving the function. That
+                    // covers a resolved jump table's indirect edge too: its
+                    // cases are block entries, not terminator targets, so
+                    // they are not walked from this jump.
                     for (const archsem::CfgTarget &t : targets) {
                         if (t.block())
                             work.push_back(*t.block());

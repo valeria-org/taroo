@@ -8,10 +8,11 @@
 //   2. Candidates: values on the way from the leaf to the target whose
 //      unsigned range is small, from the value itself (masks, extensions)
 //      and the dominating branch conditions (the switch's range check).
-//   3. Enumeration: for each value of the smallest candidate's range that
-//      the guards let through, the target is evaluated concretely
-//      (Evaluator), reading table entries from the image. If every result
-//      is executable code, the site is resolved.
+//   3. Enumeration: candidates are tried smallest range first. For each
+//      value of the candidate's range that the guards let through, the
+//      target is evaluated concretely (Evaluator), reading table entries
+//      from the image; the first candidate whose every result is executable
+//      code resolves the site.
 //   4. Classification: a table whose every entry is a relocated 64-bit
 //      pointer is a table of functions (tail calls), otherwise a jump table
 //      of this function's blocks.
