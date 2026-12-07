@@ -1,3 +1,12 @@
+// Heuristic handler summaries over a concrete walk.
+//
+// An older, lighter layer than guest_cfg.cpp: given the evaluated steps of a
+// walk, infer which registers act as the VM's bytecode pointer (vip) and
+// virtual stack pointer (vsp) from the addresses each step touched, then
+// classify each handler by its stack shape (push, pop, unary, binary). No
+// protector code is inspected; only the evaluator's reads, writes and
+// register files.
+
 #include "taroo/devirt/summary.hpp"
 
 #include <algorithm>
@@ -11,6 +20,11 @@ namespace {
 // through it. A handler reaches a few slots either side of the pointer it
 // works with, not across the address space.
 constexpr std::int64_t kNear = 256;
+
+// Bytecode-stream bytes a handler reads for its own decoding (the opcode and
+// its dispatch bookkeeping) whether or not it has an operand. Only reads past
+// this count as an immediate operand. An empirical threshold.
+constexpr unsigned kOpcodeBytes = 2;
 
 bool near(std::uint64_t base, std::uint64_t address) {
     const std::int64_t delta = static_cast<std::int64_t>(address - base);
@@ -100,6 +114,9 @@ std::set<std::uint64_t> guest_memory(const std::vector<WalkStep> &steps) {
 std::vector<HandlerSummary> summarize_walk(const arch::RegisterFile &file,
                                            const std::vector<WalkStep> &steps,
                                            const image::BinaryImage *image) {
+    // Two passes over the walk. The first, filtered, only votes on which
+    // register is the stack pointer; the second summarizes every step again
+    // with that register fixed and no filter.
     // Where the guest's values went, when any did; otherwise fall back to
     // what the VM carried between handlers.
     std::set<std::uint64_t> filter = guest_memory(steps);
@@ -155,8 +172,6 @@ std::string_view to_string(GuestOp op) noexcept {
     case GuestOp::Pop: return "pop";
     case GuestOp::Unary: return "unary";
     case GuestOp::Binary: return "binary";
-    case GuestOp::Load: return "load";
-    case GuestOp::Store: return "store";
     case GuestOp::Other: return "other";
     }
     return "?";
@@ -167,7 +182,7 @@ GuestOp classify(const HandlerSummary &summary) {
     if (reads == 0 && writes == 0) return GuestOp::Decode;
     // An operand the handler read out of the bytecode stream: more than the
     // opcode itself, which every handler takes.
-    const bool immediate = summary.operand_bytes > 2;
+    const bool immediate = summary.operand_bytes > kOpcodeBytes;
     if (summary.vsp_delta < 0 && writes >= 1 && reads == 0)
         return immediate ? GuestOp::PushImm : GuestOp::Push;
     if (summary.vsp_delta > 0 && reads >= 1 && writes == 0) return GuestOp::Pop;
@@ -181,7 +196,7 @@ GuestOp classify(const HandlerSummary &summary) {
 std::string program_line(const HandlerSummary &summary) {
     std::string out = summary.vip_at ? std::format("{:#x}", *summary.vip_at) : std::string("?");
     out += std::format("  {:<9}", to_string(classify(summary)));
-    if (summary.operand_bytes > 2) out += std::format(" {}B read", summary.operand_bytes);
+    if (summary.operand_bytes > kOpcodeBytes) out += std::format(" {}B read", summary.operand_bytes);
     for (const SlotAccess &write : summary.writes)
         if (write.guest_data) {
             out += "  ; the guest's";

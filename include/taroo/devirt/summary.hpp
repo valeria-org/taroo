@@ -36,6 +36,7 @@ struct SlotAccess {
     std::string source;      // where that data came from, when it is
 };
 
+// The roles and stack traffic one evaluated handler step showed.
 struct HandlerSummary {
     std::uint64_t handler = 0;
     // The registers the step used as the bytecode pointer and the virtual
@@ -56,9 +57,9 @@ struct HandlerSummary {
     EvalStop stop = EvalStop::Budget;
     std::optional<std::uint64_t> next;
 
-    // Reads deeper slots than it writes: it consumed the stack.
+    // The virtual stack pointer moved up (the stack grows down): the handler
+    // consumed more slots than it left.
     bool pops() const noexcept { return vsp_delta > 0; }
-    bool pushes() const noexcept { return vsp_delta < 0; }
     // One line, for a walk's trace.
     std::string line(const arch::RegisterFile &file) const;
 };
@@ -85,13 +86,12 @@ enum class GuestOp : std::uint8_t {
     Pop,     // consumed a slot and left nothing
     Unary,   // consumed one and left one
     Binary,  // consumed two and left one
-    Load,    // read guest memory through a slot
-    Store,   // wrote guest memory through a slot
     Other,
 };
 
 std::string_view to_string(GuestOp op) noexcept;
 
+// The stack shape of one summarized handler (see GuestOp).
 GuestOp classify(const HandlerSummary &summary);
 
 // `<bytecode address>  <op>`, the line of a recovered stack-machine program.
