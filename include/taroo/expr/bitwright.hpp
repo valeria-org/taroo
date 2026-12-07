@@ -13,9 +13,12 @@
 
 namespace taroo::expr {
 
+// True when taroo was built with bitwright (TAROO_HAS_BITWRIGHT).
 bool bitwright_available() noexcept;
+// The linked bitwright library's version string, or "disabled".
 std::string bitwright_version();
 
+// Which bitwright engine simplify() runs.
 enum class SimplifyPreset {
     Standard,
     Deobfuscate, // adds MBA / equality-saturation passes
@@ -26,12 +29,15 @@ enum class SimplifyPreset {
 Result<std::string> simplify(std::string_view text, std::uint16_t width,
                              SimplifyPreset preset = SimplifyPreset::Standard);
 
+// The outcome of validate_llvm(), counted per function.
 struct ValidationReport {
-    std::string text;
-    std::uint32_t valid = 0;
-    std::uint32_t invalid = 0;
-    std::uint32_t undecided = 0;
+    std::string text;            // bitwright's human-readable report
+    std::uint32_t valid = 0;     // refinement proved
+    std::uint32_t invalid = 0;   // counterexample found
+    std::uint32_t undecided = 0; // neither proved nor refuted
 
+    // Every function validated, and there was at least one: an empty module
+    // is not "all valid".
     bool all_valid() const { return invalid == 0 && undecided == 0 && valid > 0; }
 };
 
