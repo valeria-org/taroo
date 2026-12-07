@@ -120,6 +120,16 @@ std::optional<std::uint64_t> parse_hex(std::string_view text) {
     return value;
 }
 
+// A whole token in decimal; nullopt for an empty token, trailing characters
+// ("1e6", "8x"), a sign, or a value out of range for T.
+template <class T>
+std::optional<T> parse_decimal(std::string_view text) {
+    T value{};
+    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+    return value;
+}
+
 bool append_bytes(std::string_view token, std::vector<std::uint8_t> &out) {
     if (token.size() % 2 != 0) return false;
     for (std::size_t i = 0; i < token.size(); i += 2) {
@@ -1536,9 +1546,9 @@ int cmd_simplify(std::span<char *const> args) {
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
         if (arg == "--width" && i + 1 < args.size()) {
-            std::string_view value = args[++i];
-            auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), width);
-            if (ec != std::errc{} || width == 0) return usage();
+            auto parsed = parse_decimal<std::uint16_t>(args[++i]);
+            if (!parsed || *parsed == 0) return usage();
+            width = *parsed;
         } else if (arg == "--deobfuscate") {
             preset = taroo::expr::SimplifyPreset::Deobfuscate;
         } else {
@@ -1589,6 +1599,9 @@ void random_x86(std::mt19937_64 &rng, std::array<std::uint8_t, 15> &out) {
     if (t[0] == 1 && (t[1] == 0xd9)) out[0] = static_cast<std::uint8_t>(0xd8 + rng() % 8);
 }
 
+// Bytes regcheck sweeps from a seed whose symbol carries no size.
+constexpr std::uint64_t kSeedSweepBytes = 256;
+
 int cmd_regcheck(std::span<char *const> raw_args) {
     if (raw_args.empty()) return usage();
     auto arch = taroo::parse_arch(raw_args[0]);
@@ -1600,8 +1613,9 @@ int cmd_regcheck(std::span<char *const> raw_args) {
         std::string_view arg = raw_args[i];
         auto next_u64 = [&](std::uint64_t &out) {
             if (i + 1 >= raw_args.size()) return false;
-            std::string_view v = raw_args[++i];
-            return std::from_chars(v.data(), v.data() + v.size(), out).ec == std::errc{};
+            auto parsed = parse_decimal<std::uint64_t>(raw_args[++i]);
+            if (parsed) out = *parsed;
+            return parsed.has_value();
         };
         if (arg == "--random") {
             if (!next_u64(random)) return usage();
@@ -1650,16 +1664,21 @@ int cmd_regcheck(std::span<char *const> raw_args) {
         }
         for (const auto &seed_entry : image->seeds()) {
             std::uint64_t address = seed_entry.address;
-            std::uint64_t end = address + seed_entry.size.value_or(256);
-            while (address < end) {
+            // Bytes left to sweep, counted rather than compared against an
+            // end address: a seed near 2^64 (or a huge symbol size) would
+            // make that end wrap. 0 - address is the room left below 2^64.
+            std::uint64_t remaining = seed_entry.size.value_or(kSeedSweepBytes);
+            if (address != 0) remaining = std::min<std::uint64_t>(remaining, 0 - address);
+            while (remaining > 0) {
                 std::array<std::uint8_t, 16> bytes{};
-                std::size_t len = std::min<std::uint64_t>(bytes.size(), end - address);
+                std::size_t len = static_cast<std::size_t>(std::min<std::uint64_t>(bytes.size(), remaining));
                 if (!image->read(address, {bytes.data(), len})) break;
                 ++attempted;
                 auto fragment = lifter->lift_instruction({bytes.data(), len}, address);
-                if (!fragment || fragment->length() == 0) break;
+                if (!fragment || fragment->length() == 0 || fragment->length() > remaining) break;
                 sweep.add(*fragment);
                 address += fragment->length();
+                remaining -= fragment->length();
             }
         }
     }
@@ -1775,8 +1794,12 @@ int cmd_optstats(std::span<char *const> raw_args) {
     auto image = load_or_report(*args);
     if (!image) return 1;
     std::size_t limit = 500;
-    for (std::string_view flag : args->flags)
-        if (flag.starts_with("--limit=")) limit = std::stoul(std::string(flag.substr(8)));
+    for (std::string_view flag : args->flags) {
+        if (!flag.starts_with("--limit=")) continue;
+        auto parsed = parse_decimal<std::size_t>(flag.substr(8));
+        if (!parsed) return usage();
+        limit = *parsed;
+    }
 
     auto lifter = taroo::sem::Lifter::create(image->arch());
     if (!lifter) return 1;
@@ -1934,6 +1957,15 @@ bool write_file(const std::string &path, std::string_view contents) {
         return false;
     }
     out << contents;
+    // Surface write errors here: raw_fd_ostream's destructor treats an
+    // unchecked error as fatal. flush(), not close(): "-" is stdout, which
+    // the stream does not own.
+    out.flush();
+    if (out.has_error()) {
+        std::println(stderr, "error: {}: {}", path, out.error().message());
+        out.clear_error();
+        return false;
+    }
     return true;
 }
 
@@ -1992,11 +2024,13 @@ int cmd_lift_clean(std::span<char *const> raw_args) {
         return 1;
     }
     auto facts = taroo::analysis::analyze(*program, *analysis->module);
-    llvm::LLVMContext context;
     taroo::analysis::CleanOptions clean_options;
     clean_options.optimize = !has_flag(*args, "--no-opt");
     clean_options.deobfuscate = !has_flag(*args, "--no-deobfuscate");
-    auto clean = taroo::analysis::lift_clean(context, *program, *analysis, facts, clean_options, options);
+    // lift_clean rewrites the analysis module in place: it must build in the
+    // context that owns that module.
+    auto clean =
+        taroo::analysis::lift_clean(analysis_context, *program, *analysis, facts, clean_options, options);
     if (!clean) {
         std::println(stderr, "error: {}", clean.error().message);
         return 1;
@@ -2050,6 +2084,12 @@ int cmd_lift_program(std::span<char *const> raw_args) {
             return 1;
         }
         llvm::WriteBitcodeToFile(*lifted->module, out);
+        out.flush();
+        if (out.has_error()) {
+            std::println(stderr, "error: {}: {}", output, out.error().message());
+            out.clear_error();
+            return 1;
+        }
     } else {
         std::string text;
         llvm::raw_string_ostream stream(text);
@@ -2160,13 +2200,30 @@ int cmd_fndifftest(std::span<char *const> raw_args) {
     options.abi_flags_dead = has_flag(*args, "--abi");
     std::size_t limit = 200;
     for (std::string_view flag : args->flags) {
-        if (flag.starts_with("--limit=")) limit = std::stoul(std::string(flag.substr(8)));
-        if (flag.starts_with("--states=")) options.states = std::stoul(std::string(flag.substr(9)));
+        if (flag.starts_with("--limit=")) {
+            auto parsed = parse_decimal<std::size_t>(flag.substr(8));
+            if (!parsed) return usage();
+            limit = *parsed;
+        }
+        if (flag.starts_with("--states=")) {
+            auto parsed = parse_decimal<std::size_t>(flag.substr(9));
+            if (!parsed) return usage();
+            options.states = *parsed;
+        }
     }
     std::vector<std::uint64_t> entries;
     if (!args->rest.empty()) {
-        for (std::string_view name : args->rest)
-            if (auto address = resolve_address(*image, name)) entries.push_back(*address);
+        // Every name must resolve (a typo must not pass as an empty run), and
+        // each function is tested once: two candidates of one entry would
+        // share a JIT symbol in one module.
+        for (std::string_view name : args->rest) {
+            auto address = resolve_address(*image, name);
+            if (!address) {
+                std::println(stderr, "error: no such address or symbol: {}", name);
+                return 1;
+            }
+            if (std::ranges::find(entries, *address) == entries.end()) entries.push_back(*address);
+        }
     } else {
         for (const auto &seed : image->seeds())
             if (entries.size() < limit) entries.push_back(seed.address);
@@ -2192,8 +2249,9 @@ int cmd_difftest(std::span<char *const> raw_args) {
         std::string_view arg = raw_args[i];
         auto next_u64 = [&](std::uint64_t &out) {
             if (i + 1 >= raw_args.size()) return false;
-            std::string_view v = raw_args[++i];
-            return std::from_chars(v.data(), v.data() + v.size(), out).ec == std::errc{};
+            auto parsed = parse_decimal<std::uint64_t>(raw_args[++i]);
+            if (parsed) out = *parsed;
+            return parsed.has_value();
         };
         std::uint64_t value = 0;
         if (arg == "--random") {

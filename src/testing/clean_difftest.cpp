@@ -198,6 +198,9 @@ Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint
     if (thread == nullptr) return Outcome::Faulted;
     if (WaitForSingleObject(thread, timeout_ms == 0 ? INFINITE : timeout_ms) != 0) {
         TerminateThread(thread, 1);
+        // TerminateThread is asynchronous: wait until the thread is gone
+        // before `call` and the buffers it may still write go out of scope.
+        WaitForSingleObject(thread, INFINITE);
         CloseHandle(thread);
         return Outcome::TimedOut;
     }
@@ -335,14 +338,13 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     (void)initialized;
     const image::BinaryImage &image = program.image();
 
-    // Acquire program module
-    auto lift_context = std::make_unique<llvm::LLVMContext>();
-    auto mod = analysis::lift_program(*lift_context, program);
-    if (!mod) return std::unexpected(mod.error());
-
-    // The clean module, and its functions that qualify.
+    // The clean module, and its functions that qualify. lift_clean rewrites
+    // `mod` in place, so it must live in the context the cleaner builds in
+    // (and that the JIT is later handed with it).
     CleanDiffReport report;
     auto clean_context = std::make_unique<llvm::LLVMContext>();
+    auto mod = analysis::lift_program(*clean_context, program);
+    if (!mod) return std::unexpected(mod.error());
     analysis::CleanOptions clean_options;
     clean_options.trap_foreign_calls = true;
     clean_options.report_stops = true;
@@ -494,7 +496,10 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // the host has it free). Zeroed in the first half of the runs; in
             // the second, its first 4 KiB hold pointers to a child buffer,
             // kLinkDepth levels deep (pointer fields to follow, not nulls).
-            std::uint64_t args[16] = {}, state_args[16] = {};
+            // One i64 slot per parameter (the trampolines load exactly that
+            // many), and at least the three the failure messages print.
+            const std::size_t slots = std::max<std::size_t>(sig.params.size(), 3);
+            std::vector<std::uint64_t> args(slots), state_args(slots);
             ScratchBuffers buffers;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> host_to_guest; // buffer base pairs
             std::vector<std::pair<std::uint64_t, std::uint64_t>> guest_qwords;  // preset guest memory
@@ -506,7 +511,7 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 return std::pair{host, guest};
             };
             const bool linked = run >= options.runs / 2;
-            for (std::size_t i = 0; i < sig.params.size() && i < 16; ++i) {
+            for (std::size_t i = 0; i < sig.params.size(); ++i) {
                 const analysis::Param &p = sig.params[i];
                 if (p.pointer) {
                     auto [host, guest] = buffer();
@@ -537,7 +542,7 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // is safe. The state side (JitMemory) stops on its block budget.
             g_foreign_target.store(0);
             g_clean_stop.store(0);
-            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args, &clean_out, 2000);
+            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args.data(), &clean_out, 2000);
             const std::uint64_t foreign = g_foreign_target.load();
             const std::uint64_t clean_stop_site = g_clean_stop.load();
             auto preset = [&](JitMemory &m) {
@@ -553,7 +558,7 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // boundary, so aligned frame accesses (MOVAPS spills) cannot #GP.
             const std::uint64_t entry_sp = image.arch() == Arch::X86_64 ? 0x7fff0000 - 8 : 0x7fff0000;
             Outcome state_run =
-                call_guarded(state_symbol->toPtr<Trampoline>(), &memory, entry_sp, state_args, &state_out, 0);
+                call_guarded(state_symbol->toPtr<Trampoline>(), &memory, entry_sp, state_args.data(), &state_out, 0);
             if (clean_run == Outcome::TimedOut || state_run == Outcome::TimedOut) {
                 // Abandoned threads may still write: stop testing this function.
                 ++report.skipped["timed out"];
@@ -595,9 +600,14 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 preset(again);
                 again.ticks_left = 20000;
                 std::uint64_t moved = 0;
-                if (call_guarded(state_symbol->toPtr<Trampoline>(), &again, 0x6fff0000, state_args, &moved, 0) ==
+                // Same ABI alignment as the first run, so only the stack's
+                // address changes; a re-run that did not finish cleanly says
+                // nothing about stack dependence.
+                const std::uint64_t alt_sp = image.arch() == Arch::X86_64 ? 0x6fff0000 - 8 : 0x6fff0000;
+                if (call_guarded(state_symbol->toPtr<Trampoline>(), &again, alt_sp, state_args.data(), &moved, 0) ==
                         Outcome::Returned &&
-                    !again.budget_out && (moved & mask) != (state_out & mask)) {
+                    !again.budget_out && !again.faulted && !again.stopped && !again.opaque && !again.unresolved &&
+                    (moved & mask) != (state_out & mask)) {
                     ++report.skipped["result depends on the stack address"];
                     continue;
                 }

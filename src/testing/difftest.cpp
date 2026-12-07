@@ -381,7 +381,6 @@ private:
         }
 
         fn(buffer.data(), &memory);
-        ++report.compared;
 
         if (memory.opaque) {
             ++report.skipped["opaque call at run time"];
@@ -391,6 +390,8 @@ private:
             ++report.skipped["taroo block budget"];
             return;
         }
+        // Judged from here on: every path ends in passed, failed or divergent.
+        ++report.compared;
         if (machine_fault != memory.faulted) {
             fail(report, c,
                  std::format("fault mismatch: machine {} ({}), taroo {} ({})", machine_fault,
