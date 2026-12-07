@@ -1,3 +1,8 @@
+// The host side of taroo's runtime ABI for JIT-compiled lifted code (see
+// jit_runtime.hpp): the __taroo_* callbacks over a JitMemory, the
+// deterministic cpuid/xgetbv model both difftest sides share, and the C
+// runtime and compiler-rt routines the JIT must be handed explicitly.
+
 #include "taroo/testing/jit_runtime.hpp"
 
 #include "taroo/lift/runtime.hpp"
@@ -29,6 +34,8 @@ void JitMemory::attach(const image::BinaryImage &backing) {
 }
 
 namespace {
+
+// ─── runtime callbacks (the __taroo_* symbols) ──────────────────────────────
 
 JitMemory &memory(void *mem) { return *static_cast<JitMemory *>(mem); }
 
@@ -124,6 +131,8 @@ std::uint64_t rt_unwind(void *, std::uint64_t) { return 0; }
 std::uint64_t rt_environment(void *, std::uint32_t, std::uint32_t, std::uint64_t fallback) {
     return fallback;
 }
+
+// ─── compiler-rt and libc replacements ──────────────────────────────────────
 
 // compiler-rt's 128-bit division, which the JIT links against for i128
 // udiv/urem (x86 DIV/IDIV r64). Long division on halves: `/` on __int128

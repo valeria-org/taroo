@@ -3,7 +3,13 @@
 // Differential testing of the instruction translator: each lifted
 // instruction is JIT-compiled from taroo's LLVM IR and run from a random
 // state, and the result is compared with archsem's reference machine
-// executing the same fragment from the same state.
+// executing the same fragment from the same state. Function mode does the
+// same for whole functions of a binary, with the image as memory.
+//
+// Registers (sticky FP exception bits masked out), the PC and every byte
+// either side wrote must agree. Instructions the two sides cannot compare
+// (opaque intrinsics without a model, other address spaces, ...) are counted
+// under DiffReport::skipped with the reason.
 
 #include "taroo/core/arch.hpp"
 #include "taroo/core/error.hpp"
@@ -11,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -21,12 +28,15 @@ class BinaryImage;
 
 namespace taroo::testing {
 
+// Knobs for run_difftest and run_function_difftest.
 struct DiffOptions {
     Arch arch = Arch::X86_64;
     std::uint64_t seed = 1;
     bool optimize = true;       // lift with archsem's optimizer
-    std::size_t batch = 256;    // instructions per JIT module
-    std::size_t max_failures = 200; // examples kept, one per semantic row
+    std::size_t batch = 256;    // instructions per JIT module (function mode: batch / 16 functions)
+    // Examples kept in DiffReport::failures: one per semantic row, and every
+    // failing function in function mode.
+    std::size_t max_failures = 200;
     std::size_t states = 2;     // random initial states per instruction
     // Semantic rows where archsem's reference machine is known to diverge
     // from the architecture (and taroo follows the architecture). Mismatches
@@ -42,6 +52,7 @@ struct DiffOptions {
     bool resolve_jump_tables = true;   // translate resolved tables as switches
 };
 
+// One failing comparison, as format_report prints it.
 struct DiffFailure {
     std::string disassembly;
     std::string semantic_row;
@@ -49,10 +60,13 @@ struct DiffFailure {
     std::string message;
 };
 
+// Counts and examples from one difftest run. Every compared run ends in
+// exactly one of passed, failed or divergent; runs that could not be judged
+// are counted in `skipped` instead.
 struct DiffReport {
     std::size_t candidates = 0;
     std::size_t lifted = 0;
-    std::size_t compared = 0; // instruction x state runs compared
+    std::size_t compared = 0; // instruction x state runs judged
     std::size_t passed = 0;
     std::size_t failed = 0;
     std::size_t divergent = 0; // mismatches in known_divergent_rows
@@ -69,6 +83,15 @@ CandidateSource random_candidates(Arch arch, std::uint64_t seed, std::uint64_t c
 // Fixed encodings.
 CandidateSource fixed_candidates(std::vector<std::vector<std::uint8_t>> encodings);
 
+// The longest x86 instruction, in bytes.
+inline constexpr std::size_t kMaxX86InstructionBytes = 15;
+// One random x86 candidate as random_candidates makes it: random bytes, often
+// behind a prefix or escape template so SSE, AVX, AVX-512 and x87 encodings
+// show up. Also used by the CLI's register-coverage sweep.
+void random_x86_encoding(std::mt19937_64 &rng, std::span<std::uint8_t, kMaxX86InstructionBytes> out);
+
+// Lifts every candidate `source` yields at a fixed address and compares it
+// options.states times. Fails only if the lifter cannot be created.
 Result<DiffReport> run_difftest(const DiffOptions &options, const CandidateSource &source);
 
 // Function mode: discovers each entry in `image`, translates the function
