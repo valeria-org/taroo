@@ -197,9 +197,7 @@ Result<llvm::APInt> SemanticExpression::evaluate(const std::map<std::uint64_t, l
             const auto &value = found->second;
             if (!(value & input.known.Zero).isZero() || (value & input.known.One) != input.known.One)
                 return make_error(ErrorCode::InvalidArgument, "semantic input violates known-bit precondition");
-            environment.emplace_back(arena_->context.wrap(input.id), bw::Value::from_limbs(
-                static_cast<std::uint16_t>(input.width),
-                {value.getRawData(), value.getRawData() + value.getNumWords()}));
+            environment.emplace_back(arena_->context.wrap(input.id), SymbolicArena::value_of(value));
         }
         return SymbolicArena::integer(arena_->context.eval(arena_->context.wrap(id_), environment));
     } catch (const bw::Error &error) { return make_error(ErrorCode::Unsupported, error.what()); }
@@ -220,10 +218,14 @@ void SemanticExpression::write_json(llvm::json::OStream &json) const {
 #if TAROO_HAS_BITWRIGHT
     const auto expressions = nodes(arena_->context.wrap(id_));
     const auto inputs = inputs_of(expressions, *arena_);
+    // The analyses run before the JSON object opens, and the callbacks below
+    // only read immutable nodes, so a bitwright error never unwinds through
+    // llvm::json::OStream frames or leaves a half-written object.
+    const bool is_exact = exact();
     json.object([&] {
         json.attribute("schema", "taroo.bitvector.v1");
         json.attribute("root", id_);
-        json.attribute("exact", exact());
+        json.attribute("exact", is_exact);
         json.attributeArray("nodes", [&] {
             for (auto expr : expressions) json.object([&] {
                 const auto node = expr.node();
@@ -251,8 +253,11 @@ void SemanticExpression::write_json(llvm::json::OStream &json) const {
                 json.attribute("opaque", input.opaque);
                 if (input.address) json.attribute("address", std::format("{:#x}", *input.address));
                 if (input.call) json.attribute("call", *input.call);
-                json.attribute("known_zero", arena_->constant(input.known.Zero).value()->hex());
-                json.attribute("known_one", arena_->constant(input.known.One).value()->hex());
+                // Plain values, not arena constants: serialization must never
+                // allocate nodes (a full arena would throw through LLVM's
+                // JSON callbacks).
+                json.attribute("known_zero", SymbolicArena::value_of(input.known.Zero).hex());
+                json.attribute("known_one", SymbolicArena::value_of(input.known.One).hex());
             });
         });
     });

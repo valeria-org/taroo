@@ -354,6 +354,9 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     if (!data_word_values || data_word_values > finite_word_values)
         throw std::invalid_argument("data word value limit must be in 1..finite word value limit");
     if (allocations) *allocations = {};
+    // Past both incoming paths' time-stamp reads, so a later read on the
+    // joined path is new to both. This is not a loss of precision.
+    timestamp_reads_ = std::max(timestamp_reads_, other.timestamp_reads_);
     std::set<std::uint64_t> addresses;
     auto gather = [&](const ByteStore &store) {
         for (const auto &[at, unused] : store.written_) addresses.insert(at);
@@ -2503,10 +2506,14 @@ private:
     }
 
     // RDTSC/RDTSCP: the time-stamp counter (selector 0) or TSC_AUX (1), read
-    // where the guest reads it. Every dynamic read is a distinct input.
+    // where the guest reads it. Every dynamic read is a distinct input. The
+    // read's index along the path, not this evaluation's step count, names
+    // it: the step count restarts with every handler evaluation, so a handler
+    // run twice on one path would otherwise read the same value twice.
     void timestamp(const llvm::CallInst &call, std::uint64_t selector) {
         set(&call, std::nullopt);
-        auto [found, inserted] = arena().timestamp_values.try_emplace({selector, pc_of(call).value_or(0), out_.steps});
+        const auto sequence = memory_.timestamp_reads_++;
+        auto [found, inserted] = arena().timestamp_values.try_emplace({selector, pc_of(call).value_or(0), sequence});
         if (inserted) {
             llvm::KnownBits known(64);
             if (selector == 1) known.Zero = llvm::APInt::getHighBitsSet(64, 32);
@@ -2745,6 +2752,48 @@ private:
         return std::nullopt;
     }
 
+    // What a phi receives along the edge from `from`, in the domain its type
+    // is evaluated in: known bits (and an expression) for integers, an
+    // expression for floating point, otherwise a concrete value. Without an
+    // edge (`from` null) it receives nothing.
+    struct PhiIncoming {
+        llvm::KnownBits known;
+        Val value;
+#if TAROO_HAS_BITWRIGHT
+        bw::Expr expression;
+#endif
+    };
+
+    PhiIncoming phi_incoming(const llvm::PHINode &phi, const llvm::BasicBlock *from) {
+        PhiIncoming incoming;
+        if (!from) return incoming;
+        const llvm::Value *value = phi.getIncomingValueForBlock(from);
+        if (phi.getType()->isIntegerTy()) {
+#if TAROO_HAS_BITWRIGHT
+            incoming.expression = expression(value);
+#endif
+            incoming.known = bits(value);
+        }
+#if TAROO_HAS_BITWRIGHT
+        else if (fp_format(phi.getType())) incoming.expression = expression(value);
+#endif
+        else incoming.value = get(value);
+        return incoming;
+    }
+
+    void assign_phi(const llvm::PHINode &phi, const llvm::BasicBlock *from, const PhiIncoming &incoming) {
+        if (from && phi.getType()->isIntegerTy()) {
+            set_bits(&phi, incoming.known);
+#if TAROO_HAS_BITWRIGHT
+            expressions_[&phi] = incoming.expression;
+#endif
+        }
+#if TAROO_HAS_BITWRIGHT
+        else if (from && fp_format(phi.getType())) set_floating(phi, incoming.expression);
+#endif
+        else set(&phi, incoming.value);
+    }
+
     // One block, to its successor. nullptr ends the run.
     Result<const llvm::BasicBlock *> step(const llvm::BasicBlock &block,
                                           const llvm::BasicBlock *from) {
@@ -2756,6 +2805,17 @@ private:
             }, [&](const llvm::Value *v) { return local_base(v) != nullptr; },
                memory_, options_, out_, layout_.size());
         };
+        // A block's phis take their incoming values in parallel, as they
+        // were on leaving `from`. A phi reading another phi of this block (a
+        // loop header that swaps or rotates values) must not see that phi's
+        // new value, so capture those incoming values before assigning any.
+        using ParallelPhi = std::pair<const llvm::PHINode *, PhiIncoming>;
+        std::vector<ParallelPhi> parallel_phis;
+        if (from)
+            for (const llvm::PHINode &phi : block.phis())
+                if (const auto *source = llvm::dyn_cast<llvm::PHINode>(phi.getIncomingValueForBlock(from));
+                    source && source->getParent() == &block)
+                    parallel_phis.emplace_back(&phi, phi_incoming(phi, from));
         for (const llvm::Instruction &inst : block) {
             ++out_.steps;
             std::optional<EvalAllocationDiagnostic::InstructionRecord> allocation_instruction;
@@ -2778,19 +2838,8 @@ private:
             AllocationScope allocation(memory_, options_.allocation_profile,
                 EvalAllocationDiagnostic::Instruction, allocation_instruction);
             if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
-                if (from && phi->getType()->isIntegerTy()) {
-#if TAROO_HAS_BITWRIGHT
-                    auto e = expression(phi->getIncomingValueForBlock(from));
-#endif
-                    set_bits(phi, bits(phi->getIncomingValueForBlock(from)));
-#if TAROO_HAS_BITWRIGHT
-                    expressions_[phi] = e;
-#endif
-                }
-#if TAROO_HAS_BITWRIGHT
-                else if (from && fp_format(phi->getType())) set_floating(*phi, expression(phi->getIncomingValueForBlock(from)));
-#endif
-                else set(phi, from == nullptr ? std::nullopt : get(phi->getIncomingValueForBlock(from)));
+                const auto parallel = std::ranges::find(parallel_phis, phi, &ParallelPhi::first);
+                assign_phi(*phi, from, parallel != parallel_phis.end() ? parallel->second : phi_incoming(*phi, from));
                 trace(inst);
                 continue;
             }
@@ -3248,9 +3297,26 @@ private:
 #if TAROO_HAS_BITWRIGHT
             write_expression(destination, to, bytes, value);
 #endif
-            if (writing) {
-                out_.writes.push_back({at, bytes, source.read(from, bytes), "wide runtime transfer", out_.steps});
-            } else out_.reads.emplace_back(at, bytes);
+            if (in_state(at)) return {}; // register traffic, as on the scalar path
+            if (!writing) {
+                out_.reads.emplace_back(at, bytes);
+                return {};
+            }
+            // EvalWrite::value holds at most 8 bytes: log a fully concrete
+            // transfer as concrete 8-byte chunks, so known data is not taken
+            // for the guest's. Anything partly unknown stays one entry.
+            std::vector<EvalWrite> chunks;
+            for (unsigned offset = 0; offset < bytes; offset += 8) {
+                const unsigned chunk = std::min(8u, bytes - offset);
+                const auto value = source.read(from + offset, chunk);
+                if (!value) {
+                    chunks.clear();
+                    break;
+                }
+                chunks.push_back({at + offset, chunk, value, {}, out_.steps});
+            }
+            if (chunks.empty()) out_.writes.push_back({at, bytes, std::nullopt, "wide runtime transfer", out_.steps});
+            else out_.writes.insert(out_.writes.end(), chunks.begin(), chunks.end());
             return {};
         }
         // The runtime memory interface: the whole reason for a byte store.
@@ -3470,6 +3536,9 @@ private:
                              .select(arena().constant(llvm::APInt(width, table[i].second)), result);
         set_bits(&call, arena().known(result));
         expressions_[&call] = result;
+        // Like a joined indexed read: the selection is the value, but it does
+        // not identify the one table entry the guest actually read.
+        if (options_.capture_semantics && options_.capture_memory_effects) out_.memory_trace_complete = false;
         return true;
     }
 
@@ -3699,8 +3768,15 @@ private:
                 return {};
             }
             llvm::Type *type = store->getValueOperand()->getType();
-            const unsigned bytes =
-                type->isIntegerTy() ? (type->getIntegerBitWidth() + 7) / 8 : 8;
+            // The bytes the store overwrites: (N+7)/8 for iN, and the full
+            // width of a float, x86_fp80 (10) or vector (e.g. 16 for <2 x i64>),
+            // so no byte of a wide non-integer store keeps a stale value.
+            const llvm::TypeSize store_size = fn_.getDataLayout().getTypeStoreSize(type);
+            if (store_size.isScalable()) {
+                unsupported(inst, "scalable store");
+                return {};
+            }
+            const auto bytes = static_cast<unsigned>(store_size.getFixedValue());
             const bool local = local_base(store->getPointerOperand()) != nullptr;
             if (local && (!local_address(store->getPointerOperand(), bytes) ||
                           !type->isIntegerTy() || type->getIntegerBitWidth() > 512)) {

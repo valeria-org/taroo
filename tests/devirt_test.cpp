@@ -2849,3 +2849,42 @@ TEST(Devirt, EnumeratesThePathsOfAGuestBranch) {
         << one << " and " << other;
 }
 #endif
+
+// A store overwrites its type's full store size: the upper half of a vector
+// store must not keep the bytes an earlier integer store left there.
+TEST(Devirt, NonIntegerStoresForgetTheirWholeStoreSize) {
+    devirt::ByteStore memory;
+    auto result = evaluate_ir(R"(
+        define i64 @region(ptr %state, ptr %mem) {
+          store i128 18446744073709551616, ptr %state
+          store <2 x i64> <i64 1, i64 2>, ptr %state
+          %high = getelementptr i8, ptr %state, i64 8
+          %v = load i64, ptr %high
+          ret i64 %v
+        })", memory);
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_FALSE(result->next) << "stale upper bytes survived the vector store";
+}
+
+// A concrete wide transfer is logged as concrete 8-byte writes, not as the
+// guest's data.
+TEST(Devirt, ConcreteWideWritesAreLoggedWithTheirValues) {
+    devirt::ByteStore memory;
+    auto result = evaluate_ir(R"(
+        declare void @__taroo_write(ptr, i64, ptr, i64)
+        define i64 @region(ptr %state, ptr %mem) {
+          %buffer = alloca i128
+          store i128 36893488147419103233, ptr %buffer
+          call void @__taroo_write(ptr %mem, i64 8192, ptr %buffer, i64 16)
+          ret i64 100
+        })", memory);
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
+    ASSERT_EQ(result->writes.size(), 2u);
+    EXPECT_EQ(result->writes[0].address, 8192u);
+    EXPECT_EQ(result->writes[0].bytes, 8u);
+    EXPECT_EQ(result->writes[0].value, 1u);
+    EXPECT_TRUE(result->writes[0].symbolic.empty());
+    EXPECT_EQ(result->writes[1].address, 8200u);
+    EXPECT_EQ(result->writes[1].value, 2u);
+}

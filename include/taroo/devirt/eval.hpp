@@ -266,6 +266,12 @@ private:
     struct SourcePool;
     std::shared_ptr<SourcePool> sources_;
     const image::BinaryImage *image_ = nullptr;
+    // Time-stamp reads (rdtsc/rdtscp) this path has made so far, across every
+    // handler evaluated on it. Part of each read's identity, so a handler that
+    // runs again later on the path reads a fresh input, while a replay from
+    // the same snapshot meets the same one. Not a memory fact: it takes no
+    // part in any comparison or in the join's change detection.
+    std::uint64_t timestamp_reads_ = 0;
 };
 
 enum class EvalStop : std::uint8_t {

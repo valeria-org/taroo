@@ -846,3 +846,29 @@ TEST(DevirtMinMax, BoundaryNormalizationCarriesScalarAndWideStateWithoutGuestWri
         EXPECT_EQ(scalar_value->getZExtValue(),absolute);
     }
 }
+
+// Phis take their incoming values in parallel: a loop header that swaps two
+// values must not let the second phi read the first one's new value.
+TEST(DevirtBranchVisits, LoopHeaderPhisSwapInParallel) {
+    constexpr auto ir = R"(
+      define i64 @region(ptr %state, ptr %mem) {
+      entry:
+        br label %loop
+      loop:
+        %a = phi i64 [4096, %entry], [%b, %loop]
+        %b = phi i64 [8192, %entry], [%a, %loop]
+        %i = phi i64 [0, %entry], [%next, %loop]
+        %next = add i64 %i, 1
+        %again = icmp ult i64 %next, 3
+        br i1 %again, label %loop, label %done
+      done:
+        ret i64 %a
+      }
+    )";
+    devirt::ByteStore memory;
+    auto result = evaluate_minmax_ir(ir, memory, {});
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
+    // Three visits swap twice: a = 4096, 8192, 4096.
+    EXPECT_EQ(result->next, 4096u);
+}

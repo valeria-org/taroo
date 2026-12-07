@@ -50,8 +50,9 @@ struct SymbolicArena {
     // so replays of a path prefix agree on the values they read.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::array<bw::Expr, 4>> cpuid_values;
     std::uint64_t environment_reads = 0;
-    // Time-stamp reads by (selector, instruction, step): each dynamic read is
-    // its own input; replays of the same path prefix meet the same one.
+    // Time-stamp reads by (selector, instruction, the path's read sequence
+    // number, ByteStore::timestamp_reads_): each dynamic read is its own
+    // input; replays of the same path prefix meet the same one.
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, bw::Expr> timestamp_values;
     using FiniteValues = std::optional<std::vector<llvm::APInt>>;
     // Expressions and their declared input facts are immutable. Path facts
@@ -71,12 +72,15 @@ struct SymbolicArena {
     static constexpr std::size_t substitution_visit_limit = 16384;
     std::map<std::uint64_t, std::optional<std::vector<std::uint64_t>>> substitution_nodes;
 
+    // An APInt as a plain bitwright value. Allocates no arena node.
+    static bw::Value value_of(const llvm::APInt &value) {
+        return bw::Value::from_limbs(static_cast<std::uint16_t>(value.getBitWidth()),
+            {value.getRawData(), value.getRawData() + value.getNumWords()});
+    }
+
     bw::Expr fresh(const llvm::KnownBits &known) {
         auto e = context.fresh_symbol(static_cast<std::uint16_t>(known.getBitWidth()));
-        context.declare_known(e, {bw::Value::from_limbs(e.width(),
-            {known.Zero.getRawData(), known.Zero.getRawData() + known.Zero.getNumWords()}),
-            bw::Value::from_limbs(e.width(),
-            {known.One.getRawData(), known.One.getRawData() + known.One.getNumWords()})});
+        context.declare_known(e, {value_of(known.Zero), value_of(known.One)});
         return e;
     }
 
@@ -88,11 +92,7 @@ struct SymbolicArena {
         return result;
     }
 
-    bw::Expr constant(const llvm::APInt &value) {
-        const auto width = static_cast<std::uint16_t>(value.getBitWidth());
-        return context.constant(bw::Value::from_limbs(width,
-            {value.getRawData(), value.getRawData() + value.getNumWords()}));
-    }
+    bw::Expr constant(const llvm::APInt &value) { return context.constant(value_of(value)); }
 
     static bw::Budget simplification_budget(unsigned roots = 1) {
         bw::Budget budget;

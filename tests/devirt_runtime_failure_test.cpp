@@ -108,3 +108,28 @@ TEST(DevirtRuntimeFailure, ArchitecturalFaultRemainsFaultAndStopsExecution) {
     EXPECT_EQ(result->detail, "__taroo_fault");
     expect_stopped_effects(*result, memory);
 }
+
+// A handler that reads the time stamp counter and runs again later on the
+// same path (the second half of a timing check) reads a new input; a replay
+// from the same snapshot meets the input the first replay met.
+TEST(DevirtRuntimeFailure, RepeatedTimestampReadsOnOnePathAreDistinctInputs) {
+    if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
+    auto clock_of = [](devirt::ByteStore &memory) -> std::optional<std::string> {
+        auto result = run_runtime_call("declare i64 @__taroo_environment(ptr, i32, i32, i64)",
+            "%clock = call i64 @__taroo_environment(ptr %mem, i32 3, i32 0, i64 123)\n"
+            "call void @__taroo_write_64(ptr %mem, i64 8192, i64 %clock)", memory);
+        if (!result) return std::nullopt;
+        const auto clock = std::ranges::find_if(result->semantic_writes,
+            [](const auto &write) { return write.address == 8192; });
+        if (clock == result->semantic_writes.end()) return std::nullopt;
+        const auto inputs = clock->value.inputs();
+        if (inputs.size() != 1) return std::nullopt;
+        return inputs.front().call;
+    };
+    devirt::ByteStore memory;
+    EXPECT_EQ(clock_of(memory), std::optional<std::string>("tsc0.value"));
+    const auto snapshot = memory;
+    EXPECT_EQ(clock_of(memory), std::optional<std::string>("tsc1.value"));
+    auto replay = snapshot;
+    EXPECT_EQ(clock_of(replay), std::optional<std::string>("tsc1.value"));
+}
