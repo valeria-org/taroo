@@ -1,5 +1,8 @@
 #pragma once
 
+// The LLVM module lifted code goes into: the guest's target triple and the
+// fixed data layout StateLayout's offsets are computed under.
+
 #include "taroo/core/arch.hpp"
 
 #include <memory>

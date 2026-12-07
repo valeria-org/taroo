@@ -127,3 +127,32 @@ TEST(FunctionTranslator, DirectCallsReferenceCalleeFunctions) {
     EXPECT_TRUE(callee->isDeclaration());
     EXPECT_FALSE(callee->users().empty());
 }
+
+// A fault inside a block reaches __taroo_fault with the caller's State (the
+// promoted local state written back first), not a null pointer.
+TEST(FunctionTranslator, FaultsReceiveTheWrittenBackState) {
+    // 0x1000: div rbx (#DE on a zero divisor); jmp rax
+    image::BinaryImage img = image::load_raw({0x48, 0xf7, 0xf3, 0xff, 0xe0}, Arch::X86_64, 0x1000);
+    auto lifter = sem::Lifter::create(img.arch());
+    ASSERT_TRUE(lifter);
+    auto function = lifter->discover(img, 0x1000);
+    ASSERT_TRUE(function) << function.error().message;
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "t", img.arch());
+    lift::StateLayout layout(context, arch::RegisterFile::get(img.arch()));
+    auto fn = lift::translate_function(*module, layout, *function);
+    ASSERT_TRUE(fn) << fn.error().message;
+    std::string errors;
+    llvm::raw_string_ostream stream(errors);
+    ASSERT_FALSE(llvm::verifyModule(*module, &stream)) << errors;
+
+    std::size_t faults = 0;
+    for (const llvm::BasicBlock &block : **fn)
+        for (const llvm::Instruction &inst : block)
+            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+                if (call->getCalledFunction() && call->getCalledFunction()->getName() == "__taroo_fault") {
+                    ++faults;
+                    EXPECT_EQ(call->getArgOperand(0), (*fn)->getArg(0));
+                }
+    EXPECT_GE(faults, 1u);
+}

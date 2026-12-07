@@ -253,3 +253,55 @@ TEST(Translator, StaticRoundingSurvivesOptimization) {
     EXPECT_FALSE(strict);
     EXPECT_EQ(std::fegetround(), FE_TONEAREST);
 }
+
+// Round-to-odd (AArch64 FCVTXN) has no lowering: it is reported as
+// Unsupported instead of silently rounding to nearest-even.
+TEST(Translator, RoundToOddIsUnsupported) {
+    auto lifter = sem::Lifter::create(Arch::AArch64);
+    ASSERT_TRUE(lifter);
+    auto bytes = hex("2068617e"); // fcvtxn s0, d1
+    auto fragment = lifter->lift_instruction(bytes, 0x1000);
+    if (!fragment) GTEST_SKIP() << fragment.error().message;
+    auto ok = lift::check_translatable(*fragment);
+    ASSERT_FALSE(ok);
+    EXPECT_EQ(ok.error().code, ErrorCode::Unsupported);
+    EXPECT_NE(ok.error().message.find("round-to-odd"), std::string::npos) << ok.error().message;
+
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "t", Arch::AArch64);
+    lift::StateLayout layout(context, arch::RegisterFile::get(Arch::AArch64));
+    EXPECT_FALSE(lift::build_instruction_function(*module, layout, *fragment, "insn"));
+}
+
+// A fault hook replaces the whole fault path: no __taroo_fault call is
+// emitted and the hook sees the fault's name.
+TEST(Translator, FaultHookReplacesRuntimeFaultCall) {
+    auto lifter = sem::Lifter::create(Arch::X86_64);
+    ASSERT_TRUE(lifter);
+    auto bytes = hex("48f7f3"); // div rbx: #DE on a zero divisor or an overflow
+    auto fragment = lifter->lift_instruction(bytes, 0x1000);
+    ASSERT_TRUE(fragment);
+
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "t", Arch::X86_64);
+    lift::StateLayout layout(context, arch::RegisterFile::get(Arch::X86_64));
+    llvm::Type *ptr = llvm::PointerType::getUnqual(context);
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptr, {ptr, ptr}, false),
+                                      llvm::Function::ExternalLinkage, "f", *module);
+    llvm::Value *mem = fn->getArg(1);
+    lift::Builder b(llvm::BasicBlock::Create(context, "entry", fn));
+    lift::FragmentTranslator translator(*module, layout);
+    std::vector<std::string> faults;
+    translator.set_fault_hook([&](lift::Builder &fb, std::string_view name) {
+        faults.emplace_back(name);
+        fb.CreateRet(mem);
+    });
+    auto ok = translator.emit(b, fn->getArg(0), mem, *fragment);
+    ASSERT_TRUE(ok) << ok.error().message;
+    b.CreateRet(mem);
+    EXPECT_FALSE(faults.empty());
+    EXPECT_EQ(module->getFunction("__taroo_fault"), nullptr);
+    std::string errors;
+    llvm::raw_string_ostream stream(errors);
+    EXPECT_FALSE(llvm::verifyModule(*module, &stream)) << errors;
+}

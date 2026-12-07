@@ -1,3 +1,6 @@
+// LLVM's default optimization pipeline over lifted code, and IR counters
+// (see taroo/lift/optimize.hpp).
+
 #include "taroo/lift/optimize.hpp"
 
 #include <llvm/Analysis/CGSCCPassManager.h>

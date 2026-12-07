@@ -1,9 +1,10 @@
 #pragma once
 
-// The guest State struct: one integer field per parent register of an
-// arch::RegisterFile, in register-file order. Lifted functions take a
-// pointer to it; sub-register reads/writes go through read()/write(), which
-// apply archsem's slice and write-back rules.
+// The guest State struct `taroo.state.<arch>`: one integer field per parent
+// register of an arch::RegisterFile (RAX, not EAX), in register-file order.
+// Lifted functions take a pointer to it; sub-register reads/writes go
+// through read()/write(), which apply archsem's slice and write-back rules.
+// StateBuffer is the same struct as host bytes, for running lifted code.
 
 #include "taroo/arch/register_file.hpp"
 
@@ -27,6 +28,8 @@ namespace taroo::lift {
 // pointers, i128 aligned to 16).
 std::string_view guest_data_layout() noexcept;
 
+// Maps the parent registers of an arch::RegisterFile to the fields of one
+// LLVM struct, and emits sub-register (slice) reads and writes on it.
 class StateLayout {
 public:
     StateLayout(llvm::LLVMContext &context, const arch::RegisterFile &file);
@@ -41,6 +44,8 @@ public:
     // Bytes a field's value occupies (its store size); <= its slot.
     std::uint64_t store_size_of(std::uint32_t reg) const;
 
+    // The integer type of parent register `reg`'s field (i<bits>). Unlike
+    // offset_of, `reg` is not bounds-checked.
     llvm::Type *field_type(std::uint32_t reg) const;
 
     // Pointer to a parent register's field.
