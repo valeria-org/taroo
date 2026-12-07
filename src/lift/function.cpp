@@ -19,10 +19,11 @@ std::string function_name(std::uint64_t address) { return std::format("sub_{:x}"
 
 namespace {
 
-// Block function results that are not guest addresses.
-constexpr std::uint64_t kExitNext = ~0ull; // a fault inside the block left the function
-constexpr std::uint64_t kTrapNext = ~1ull; // a conditional trap fired
+// Function attribute on block functions that contain a fault path.
 constexpr const char *kMayExitAttribute = "taroo.may-exit";
+// What a block function returns when it leaves through a fault. Ignored by
+// the caller, which tests the fault slot instead (see block_function).
+constexpr std::uint64_t kFaultNext = 0;
 
 using archsem::TargetKind;
 using archsem::TerminatorKind;
@@ -94,7 +95,12 @@ public:
         {
             blocks_[block.id()] =
                 llvm::BasicBlock::Create(ctx_, std::format("bb_{:x}", block.start_address()), fn_);
-            by_address_[block.start_address()] = blocks_[block.id()];
+            // Blocks can share a start address: a REP instruction's guard
+            // and its body. Only the guard may be entered from an address
+            // (jump tables, exception handlers), and it is the first one:
+            // blocks() runs in BlockId order and archsem allocates the
+            // guard's id before the body's.
+            by_address_.try_emplace(block.start_address(), blocks_[block.id()]);
         }
         b.CreateBr(blocks_.at(function_.entry_block()));
 
@@ -333,13 +339,18 @@ private:
 
     struct BlockFunction {
         llvm::Function *fn = nullptr;
-        bool may_exit = false; // returns kExitNext on a mid-block fault
+        bool may_exit = false; // can leave through a fault
     };
 
-    // `i64 @blk.<start>.<end>.<shape>(ptr noalias %state, ptr %mem)`: the
-    // block's fragments on a working State, returning its next PC (see
-    // block.hpp). Shared by every function of the module that contains the
-    // same block with the same terminator.
+    // `i64 @blk.<start>.<end>.<shape>(ptr noalias %state, ptr %mem,
+    // ptr %fault)`: the block's fragments on a working State, returning the
+    // guest address control transfers to next. A fault (and a
+    // ConditionalTrap that fires) instead stores the fault's PC to the
+    // working State and its name to *%fault, and returns kFaultNext. The
+    // caller clears *%fault before the call and tests it afterwards, so no
+    // return value is reserved: any 64-bit value can be a guest address.
+    // Only may_exit block functions use %fault; others get null. The cache
+    // by name only dedups within one translate_function call.
     Result<BlockFunction> block_function(const sem::Block &block) {
         sem::Terminator term = block.terminator();
         std::vector<archsem::CfgTarget> targets;
@@ -364,25 +375,28 @@ private:
             return BlockFunction{existing, existing->hasFnAttribute(kMayExitAttribute)};
 
         llvm::Type *ptr = llvm::PointerType::getUnqual(ctx_);
-        auto *fn = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getInt64Ty(ctx_), {ptr, ptr}, false),
-                                          llvm::Function::InternalLinkage, name, module_);
+        auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(ctx_), {ptr, ptr, ptr}, false);
+        auto *fn = llvm::Function::Create(type, llvm::Function::InternalLinkage, name, module_);
         fn->addFnAttr(llvm::Attribute::AlwaysInline);
         fn->addParamAttr(0, llvm::Attribute::NoAlias);
         if (strict_fp_) fn->addFnAttr(llvm::Attribute::StrictFP);
         llvm::Value *state = fn->getArg(0);
         llvm::Value *mem = fn->getArg(1);
+        llvm::Value *fault = fn->getArg(2);
         Builder b(llvm::BasicBlock::Create(ctx_, "entry", fn));
         if (strict_fp_) make_strict_fp(*fn, b);
 
         bool may_exit = false;
-        FragmentTranslator translator(module_, layout_);
-        // A fault inside the block: the caller writes the State back.
-        translator.set_exit_hook([ptr](Builder &) -> llvm::Value * {
-            return llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr));
-        });
-        translator.set_leave_hook([&](Builder &fb) {
+        // Leaves through a fault named `name`, with its PC already in the
+        // working State; emit_block calls the runtime after the write-back.
+        auto exit_with_fault = [&](Builder &fb, llvm::StringRef name) {
             may_exit = true;
-            fb.CreateRet(fb.getInt64(kExitNext));
+            fb.CreateStore(fb.CreateGlobalString(name), fault);
+            fb.CreateRet(fb.getInt64(kFaultNext));
+        };
+        FragmentTranslator translator(module_, layout_);
+        translator.set_fault_hook([&](Builder &fb, std::string_view fault_name) {
+            exit_with_fault(fb, llvm::StringRef(fault_name.data(), fault_name.size()));
         });
         std::vector<std::vector<llvm::Value *>> values;
         std::optional<archsem::BlockValue> fallback;
@@ -467,7 +481,15 @@ private:
             if (!c) return fail(c.error());
             auto fallthrough = pc_of(targets[0]);
             if (!fallthrough) return fail(fallthrough.error());
-            next = b.CreateSelect(as_bool(b, *c), b.getInt64(kTrapNext), *fallthrough);
+            // The trap fires at the last instruction, like a fault there.
+            auto *trap = llvm::BasicBlock::Create(ctx_, "trap", fn);
+            auto *cont = llvm::BasicBlock::Create(ctx_, "no.trap", fn);
+            b.CreateCondBr(as_bool(b, *c), trap, cont);
+            Builder tb(trap);
+            tb.CreateStore(tb.getInt64(last_address), layout_.pointer(tb, state, file_.program_counter()));
+            exit_with_fault(tb, std::string(term.detail()));
+            b.SetInsertPoint(cont);
+            next = *fallthrough;
             break;
         }
         case TerminatorKind::Trap:
@@ -481,6 +503,23 @@ private:
         b.CreateRet(next);
         if (may_exit) fn->addFnAttr(kMayExitAttribute);
         return BlockFunction{fn, may_exit};
+    }
+
+    // The function's fault slot (see block_function), allocated on first use.
+    llvm::Value *fault_slot() {
+        if (fault_slot_ == nullptr) {
+            llvm::BasicBlock &entry = fn_->getEntryBlock();
+            llvm::IRBuilder<> eb(&entry, entry.begin());
+            fault_slot_ = eb.CreateAlloca(llvm::PointerType::getUnqual(ctx_), nullptr, "fault");
+        }
+        return fault_slot_;
+    }
+
+    // The program counter of the local State, as an i64.
+    llvm::Value *local_pc(Builder &b) {
+        std::uint32_t pc = file_.program_counter();
+        return b.CreateZExtOrTrunc(b.CreateLoad(layout_.field_type(pc), layout_.pointer(b, local_, pc)),
+                                   b.getInt64Ty());
     }
 
     // One guest block in the function: a call to its block function, then
@@ -501,16 +540,23 @@ private:
 
         auto blk = block_function(block);
         if (!blk) return std::unexpected(blk.error());
-        llvm::CallInst *call = b.CreateCall(blk->fn, {local_, mem_});
+        llvm::PointerType *ptr = llvm::PointerType::getUnqual(ctx_);
+        llvm::Value *no_fault = llvm::ConstantPointerNull::get(ptr);
+        llvm::Value *slot = blk->may_exit ? fault_slot() : no_fault;
+        if (blk->may_exit) b.CreateStore(no_fault, slot);
+        llvm::CallInst *call = b.CreateCall(blk->fn, {local_, mem_, slot});
         block_calls_.push_back(call);
         llvm::Value *next = call;
         if (blk->may_exit) {
-            // A fault inside the block: write the State back and leave.
+            // A fault inside the block: write the State back, then report the
+            // fault to the runtime with the real State, and leave.
+            llvm::Value *fault_name = b.CreateLoad(ptr, slot);
             auto *exit = llvm::BasicBlock::Create(ctx_, "fault.exit", fn_);
             auto *go = llvm::BasicBlock::Create(ctx_, "cont", fn_);
-            b.CreateCondBr(b.CreateICmpEQ(next, b.getInt64(kExitNext)), exit, go);
+            b.CreateCondBr(b.CreateIsNotNull(fault_name), exit, go);
             Builder eb(exit);
-            flush(eb, false);
+            llvm::Value *state = flush(eb, false);
+            eb.CreateCall(runtime::fault(module_), {state, mem_, local_pc(eb), fault_name});
             eb.CreateRet(mem_);
             b.SetInsertPoint(go);
         }
@@ -632,17 +678,10 @@ private:
             return {};
         }
         case TerminatorKind::ConditionalTrap: {
+            // The block function took the fault exit above if the trap fired.
             auto fallthrough = edge(targets[0], next);
             if (!fallthrough) return std::unexpected(fallthrough.error());
-            auto *trap = llvm::BasicBlock::Create(ctx_, "trap", fn_);
-            Builder tb(trap);
-            set_pc(tb, tb.getInt64(last_address));
-            llvm::Value *state = flush(tb, false);
-            tb.CreateCall(runtime::fault(module_),
-                          {state, mem_, tb.getInt64(last_address),
-                           tb.CreateGlobalString(std::string(term.detail()))});
-            tb.CreateRet(mem_);
-            b.CreateCondBr(b.CreateICmpEQ(next, b.getInt64(kTrapNext)), trap, *fallthrough);
+            b.CreateBr(*fallthrough);
             return {};
         }
         default: break;
@@ -662,6 +701,7 @@ private:
     llvm::Value *state_ = nullptr;
     llvm::Value *mem_ = nullptr;
     llvm::Value *local_ = nullptr;
+    llvm::Value *fault_slot_ = nullptr; // `ptr` slot block functions report faults in
     std::set<std::uint32_t> touched_;
     std::map<std::uint32_t, llvm::BasicBlock *> blocks_;
     std::map<std::uint64_t, llvm::BasicBlock *> by_address_;

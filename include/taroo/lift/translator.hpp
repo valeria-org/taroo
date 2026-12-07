@@ -71,6 +71,13 @@ public:
     // Ends such a path (after the runtime call). Default: `ret ptr %mem`.
     using LeaveHook = std::function<void(Builder &builder)>;
     void set_leave_hook(LeaveHook hook) { leave_hook_ = std::move(hook); }
+    // Replaces the whole fault path after the program counter is stored to
+    // the working state: no __taroo_fault call is emitted, and the hook must
+    // end the block itself. `name` is the fault's name (e.g. "#DE"). Takes
+    // precedence over the exit and leave hooks. Used by translate_function,
+    // which calls the runtime only after writing its promoted state back.
+    using FaultHook = std::function<void(Builder &builder, std::string_view name)>;
+    void set_fault_hook(FaultHook hook) { fault_hook_ = std::move(hook); }
 
 private:
     struct Impl;
@@ -79,6 +86,7 @@ private:
     std::vector<llvm::Value *> values_;
     ExitHook exit_hook_;
     LeaveHook leave_hook_;
+    FaultHook fault_hook_;
 };
 
 // `ptr @name(ptr %state, ptr %mem)`: runs the fragment and stores the next

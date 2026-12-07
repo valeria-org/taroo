@@ -9,7 +9,10 @@
 //   void __taroo_read(ptr mem, i64 addr, ptr out, i64 size)   any size, LE bytes
 //   void __taroo_write(ptr mem, i64 addr, ptr in, i64 size)
 //   void __taroo_fault(ptr state, ptr mem, i64 pc, ptr name)  then the lifted
-//                                                             function returns
+//        function returns. `state` is the caller's State, already holding
+//        every register update up to the fault and `pc` as program counter
+//        (also in whole-function lifts, which write their promoted state
+//        back first); `name` is a C string such as "#DE"
 //   void __taroo_stop(ptr state, ptr mem, i64 pc, ptr reason) likewise
 //   void __taroo_monitor_arm(ptr mem, i64 addr, i64 size)     load-exclusive
 //   i1   __taroo_monitor_check(ptr mem, i64 addr, i64 size)   store-exclusive:

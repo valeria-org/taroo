@@ -23,6 +23,15 @@ using archsem::UnOp;
 using sem::Node;
 using sem::NodeKind;
 
+namespace {
+
+// Round-to-odd (AArch64 FCVTXN and archsem's `.rto` operations) has no LLVM
+// rounding mode and no lowering here: the default mode would silently round
+// to nearest-even instead, so such operations are Unsupported.
+bool is_round_to_odd(const archsem::FpInfo &info) { return info.rounding() == archsem::Rounding::Odd; }
+
+} // namespace
+
 Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_function) {
     switch (fragment.control().kind()) {
     case archsem::ControlKind::Repeat:
@@ -71,6 +80,9 @@ Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_functi
         }
         (void)i;
     }
+    for (std::size_t i = 0; i < fragment.nodes().size(); ++i)
+        if (auto info = fragment.fp(i); info && is_round_to_odd(*info))
+            return make_error(ErrorCode::Unsupported, "round-to-odd floating point");
     return {};
 }
 
@@ -88,6 +100,7 @@ struct FragmentTranslator::Impl {
     std::uint64_t pc;
     const FragmentTranslator::ExitHook &exit_hook;
     const FragmentTranslator::LeaveHook &leave_hook;
+    const FragmentTranslator::FaultHook &fault_hook;
 
     llvm::LLVMContext &ctx() { return module.getContext(); }
     llvm::IntegerType *ity(unsigned bits) { return llvm::IntegerType::get(ctx(), bits); }
@@ -162,6 +175,10 @@ struct FragmentTranslator::Impl {
         fb.getInserter().pc = b.getInserter().pc;
         fb.CreateStore(fb.getInt64(pc),
                        layout.pointer(fb, state, file.program_counter()));
+        if (fault_hook) {
+            fault_hook(fb, name);
+            return block;
+        }
         llvm::Value *real = exit_hook ? exit_hook(fb) : state;
         fb.CreateCall(runtime::fault(module),
                       {real, mem, fb.getInt64(pc), fb.CreateGlobalString(name)});
@@ -253,6 +270,9 @@ struct FragmentTranslator::Impl {
 
     Result<llvm::Value *> fp_binary(FpOp op, std::span<llvm::Value *const> args, unsigned bits,
                                     const std::optional<archsem::FpInfo> &info) {
+        // Also checked by check_translatable; function lifting does not run it.
+        if (info && is_round_to_odd(*info))
+            return make_error(ErrorCode::Unsupported, "round-to-odd floating point");
         llvm::Type *ft = float_type(bits, info ? info->format() : archsem::FpFormat::None);
         if (ft == nullptr)
             return make_error(ErrorCode::Unsupported, std::format("fp width {}", bits));
@@ -285,6 +305,8 @@ struct FragmentTranslator::Impl {
     }
 
     Result<llvm::Value *> fp_intrinsic(const Node &node, const archsem::FpInfo &info) {
+        if (is_round_to_odd(info))
+            return make_error(ErrorCode::Unsupported, "round-to-odd floating point");
         std::vector<llvm::Value *> args;
         for (std::size_t i = 0; i < node.inputs().size(); ++i) {
             auto v = in(node, i);
@@ -401,16 +423,35 @@ struct FragmentTranslator::Impl {
     llvm::Function *opaque_wrapper(const Node &node, const std::optional<archsem::IntrinsicInfo> &info,
                                    const std::vector<llvm::Type *> &args,
                                    const std::vector<unsigned> &results) {
+        // The State is passed only when the descriptor lists register
+        // effects: an escaping State would keep SROA from promoting it.
+        const bool touches_state = takes_state(info);
+        // What the descriptor says the operation touches beyond its operands.
+        const bool touches_memory = !info || info->memory() != archsem::OpaqueMemory::None;
+        const bool is_volatile = !info || info->is_volatile();
+        const bool will_return = info && info->faults() == archsem::OpaqueFaults::None &&
+                                 info->control() == archsem::OpaqueControl::Fallthrough;
+
         std::string signature;
         for (llvm::Type *t : args) signature += std::format(".i{}", t->getIntegerBitWidth());
         signature += ".r";
         for (unsigned bits : results) signature += std::format(".i{}", bits);
-        std::string name = std::format("__taroo_op.{}{}", node.op_name(), signature);
+        // Instances of one intrinsic can carry different descriptors (e.g.
+        // segment-register reads only where a segment applies). Everything
+        // that shapes the wrapper is part of the name, so a cached wrapper is
+        // never called with the wrong arity or the wrong effects. Contract
+        // letters: s takes the State, n touches no guest memory, p is not
+        // volatile, w will return. The most conservative contract (no
+        // State, guest memory, volatile, may not return) adds no suffix.
+        std::string contract;
+        if (touches_state) contract += "s";
+        if (!touches_memory) contract += "n";
+        if (!is_volatile) contract += "p";
+        if (will_return) contract += "w";
+        std::string name = std::format("__taroo_op.{}{}{}{}", node.op_name(), signature,
+                                       contract.empty() ? "" : ".", contract);
         if (llvm::Function *existing = module.getFunction(name)) return existing;
 
-        // The State is passed only when the descriptor lists register
-        // effects: an escaping State would keep SROA from promoting it.
-        const bool touches_state = takes_state(info);
         const unsigned first = touches_state ? 2 : 1;
         llvm::Type *ptr = llvm::PointerType::getUnqual(ctx());
         std::vector<llvm::Type *> params{ptr};
@@ -425,15 +466,11 @@ struct FragmentTranslator::Impl {
                                           llvm::Function::InternalLinkage, name, module);
         fn->addFnAttr(llvm::Attribute::NoUnwind);
 
-        // What the descriptor says the operation touches beyond its operands.
-        bool touches_memory = !info || info->memory() != archsem::OpaqueMemory::None;
-        bool is_volatile = !info || info->is_volatile();
         llvm::MemoryEffects effects = llvm::MemoryEffects::none();
         if (touches_state) effects |= llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef);
         if (touches_memory || is_volatile)
             effects |= llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef);
-        if (info && info->faults() == archsem::OpaqueFaults::None && info->control() == archsem::OpaqueControl::Fallthrough)
-            fn->addFnAttr(llvm::Attribute::WillReturn);
+        if (will_return) fn->addFnAttr(llvm::Attribute::WillReturn);
         fn->setMemoryEffects(effects);
 
         // Body: operands and results through i64 limb arrays.
@@ -1015,7 +1052,7 @@ Result<void> FragmentTranslator::emit(Builder &builder, llvm::Value *state, llvm
                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), fragment.address().value_or(0))));
     Impl impl{*module_, *layout_, layout_->registers(), builder,    state,
               mem,      fragment, values_,              fragment.address().value_or(0),
-              exit_hook_, leave_hook_};
+              exit_hook_, leave_hook_, fault_hook_};
     std::size_t index = 0;
     for (Node node : fragment.nodes()) {
         if (auto done = impl.node(node, index++); !done)
@@ -1051,8 +1088,7 @@ bool needs_strict_fp(const sem::FragmentRef &fragment) {
             case archsem::Rounding::Zero:
             case archsem::Rounding::Up:
             case archsem::Rounding::Down:
-            case archsem::Rounding::NearestAway:
-            case archsem::Rounding::Odd: return true;
+            case archsem::Rounding::NearestAway: return true;
             default: break;
             }
     return false;
