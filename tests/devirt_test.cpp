@@ -2888,3 +2888,118 @@ TEST(Devirt, ConcreteWideWritesAreLoggedWithTheirValues) {
     EXPECT_EQ(result->writes[1].address, 8200u);
     EXPECT_EQ(result->writes[1].value, 2u);
 }
+
+namespace {
+
+// What a lifted region returns on its non-fault path, or nullptr.
+const llvm::Value *dispatch_return(const llvm::Function &fn) {
+    for (const llvm::BasicBlock &block : fn)
+        if (const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) {
+            const llvm::Value *value = ret->getReturnValue();
+            const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(value);
+            if (value != nullptr && !(constant && constant->getZExtValue() == devirt::kRegionFault)) return value;
+        }
+    return nullptr;
+}
+
+// Read-only data at 0x2000..0x2008 directly followed by writable data at
+// 0x2008..0x2010, and `mov rax, [rip + disp]; jmp rax` at 0x1000 reading the
+// 8 bytes at `target`.
+struct StraddlingReadFixture {
+    std::uint8_t code[9] = {0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xff, 0xe0};
+    std::uint8_t data[16] = {0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                             0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28};
+    std::optional<image::BinaryImage> img;
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module;
+
+    explicit StraddlingReadFixture(std::uint64_t target) {
+        const auto disp = static_cast<std::uint32_t>(target - 0x1007); // RIP after the MOV
+        for (unsigned i = 0; i < 4; ++i) code[3 + i] = static_cast<std::uint8_t>(disp >> (8 * i));
+        image::ImageBuilder builder(image::Format::PE, Arch::X86_64, "straddle");
+        builder.add_segment({"text", 0x1000, sizeof(code), image::Perm::Read | image::Perm::Execute, code});
+        builder.add_segment({"rdata", 0x2000, 8, image::Perm::Read, {data, 8}});
+        builder.add_segment({"data", 0x2008, 8, image::Perm::Read | image::Perm::Write, {data + 8, 8}});
+        img.emplace(std::move(builder).build());
+    }
+
+    std::uint64_t file_value(std::uint64_t target) const {
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < 8; ++i) value |= std::uint64_t{data[target - 0x2000 + i]} << (8 * i);
+        return value;
+    }
+
+    const llvm::Value *lift() {
+        auto lifter = sem::Lifter::create(img->arch());
+        if (!lifter) return nullptr;
+        auto region = devirt::recover_region(*lifter, *img, 0x1000);
+        if (!region) return nullptr;
+        module = lift::create_module(context, "straddle", img->arch());
+        lift::StateLayout layout(context, arch::RegisterFile::get(img->arch()));
+        devirt::RegionLiftOptions options;
+        options.deobfuscate = false;
+        auto fn = devirt::lift_region(*module, layout, *lifter, *img, *region, "region", options);
+        return fn ? dispatch_return(**fn) : nullptr;
+    }
+};
+
+} // namespace
+
+// Image folding needs every byte of a read to be read-only. A read wholly in
+// .rdata folds; one that runs on into adjacent writable data stays a runtime
+// read, since the protector may have changed the writable part.
+TEST(Devirt, ImageReadFoldingRequiresEveryByteReadOnly) {
+    StraddlingReadFixture inside(0x2000);
+    const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(inside.lift());
+    ASSERT_NE(constant, nullptr);
+    EXPECT_EQ(constant->getZExtValue(), inside.file_value(0x2000));
+
+    StraddlingReadFixture straddling(0x2004);
+    const llvm::Value *value = straddling.lift();
+    ASSERT_NE(value, nullptr);
+    EXPECT_FALSE(llvm::isa<llvm::ConstantInt>(value));
+}
+
+// A stack slot the region never wrote still holds its runtime value: the
+// stack window is seeded from memory rather than left uninitialized, so the
+// read does not fold to undef. The window's keep-alive marker is gone again.
+TEST(Devirt, StackWindowReadsUnwrittenSlotsFromMemory) {
+    // MOV RAX,[RSP+8]; JMP RAX.
+    auto image = image::load_raw({0x48, 0x8b, 0x44, 0x24, 0x08, 0xff, 0xe0}, Arch::X86_64, 0x1000);
+    auto lifter = sem::Lifter::create(image.arch());
+    ASSERT_TRUE(lifter);
+    auto region = devirt::recover_region(*lifter, image, 0x1000);
+    ASSERT_TRUE(region) << region.error().message;
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "window", image.arch());
+    lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
+    devirt::RegionLiftOptions options;
+    options.deobfuscate = false;
+    options.concrete = devirt::concrete_registers(layout, {{"rsp", 0x9000}});
+    auto fn = devirt::lift_region(*module, layout, *lifter, image, *region, "window", options);
+    ASSERT_TRUE(fn) << fn.error().message;
+    ASSERT_FALSE(llvm::verifyModule(*module, &llvm::errs()));
+    const llvm::Value *target = dispatch_return(**fn);
+    ASSERT_NE(target, nullptr);
+    EXPECT_FALSE(llvm::isa<llvm::Constant>(target));
+    EXPECT_EQ(module->getFunction("taroo.devirt.stack_window_keepalive"), nullptr);
+}
+
+// lift_region refuses a name the module already declares instead of
+// returning a function under a uniquified name.
+TEST(Devirt, LiftRegionRefusesAnExistingDeclaration) {
+    auto image = image::load_raw({0xff, 0xe0}, Arch::X86_64, 0x1000); // JMP RAX
+    auto lifter = sem::Lifter::create(image.arch());
+    ASSERT_TRUE(lifter);
+    auto region = devirt::recover_region(*lifter, image, 0x1000);
+    ASSERT_TRUE(region) << region.error().message;
+    llvm::LLVMContext context;
+    auto module = lift::create_module(context, "declared", image.arch());
+    lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
+    auto *ptr = llvm::PointerType::getUnqual(context);
+    llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getInt64Ty(context), {ptr, ptr}, false),
+                           llvm::Function::ExternalLinkage, "region", *module);
+    auto fn = devirt::lift_region(*module, layout, *lifter, image, *region, "region");
+    EXPECT_FALSE(fn);
+    EXPECT_EQ(module->getFunction("region.1"), nullptr);
+}

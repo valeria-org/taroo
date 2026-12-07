@@ -1,5 +1,12 @@
 #pragma once
 
+// Which input reads fed a handler's dispatch target (EvalOptions::
+// trace_dispatch_dependencies). The evaluator reports each instruction it
+// runs to DispatchProvenance, which keeps, per value and per memory byte, the
+// set of initial reads it depends on. identify_bytecode_dispatch
+// (guest_cfg.cpp) uses the result (EvalResult::dispatch_sources) to tell the
+// bytecode byte from the dispatch table.
+
 #include "taroo/devirt/eval.hpp"
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/DenseMap.h>

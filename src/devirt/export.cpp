@@ -1,3 +1,11 @@
+// Serializing an exploration path tree (explore.hpp) for people and tools.
+//
+// exploration_json writes the ExploreResult tree as schema
+// taroo.exploration.v1: every node (a straight run of handlers ending in a
+// fork or a leaf), its outgoing choices, and each leaf's final evaluation.
+// exploration_dot draws the same tree for Graphviz. Neither checks that a
+// path is feasible; the tree records what the evaluator was asked to try.
+
 #include "taroo/devirt/explore.hpp"
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>

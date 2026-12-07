@@ -1,3 +1,23 @@
+// Recovering the guest program's control-flow graph (stage 4).
+//
+// Two algorithms share the name recover_guest_cfg:
+//  - Trace projection folds an exploration path tree (explore.hpp) and its
+//    per-handler observations into guest instructions.
+//  - The abstract worklist (the main one) evaluates handler after handler
+//    from the entry. States are kept per guest location -- the handler, the
+//    bytecode location identify_bytecode_dispatch names, and for native
+//    helpers the last bytecode context -- and partitioned further by the
+//    concrete pointer-like words in memory. A revisit joins the new state
+//    into the old one (ByteStore::widen_with, capped on loop back edges) and
+//    re-queues it when it changed, until nothing changes or a budget runs
+//    out. A data fork replays the handler once per arm.
+// form_blocks then groups instructions into maximal basic blocks, and
+// guest_cfg_json / guest_cfg_dot serialize the result.
+//
+// The first part of this file, GuestFailureDiagnosticBuilder, and the
+// allocation profiles are optional, read-only diagnostics: they never choose
+// or merge a recovery state.
+
 #include "taroo/devirt/guest_cfg.hpp"
 #include "replay_inputs.hpp"
 #include "symbolic.hpp"
@@ -508,6 +528,48 @@ void form_blocks(GuestCfg &cfg, bool split_indexed_forks = false) {
             block.successors.push_back(block_of[edge.target]);
     cfg.entry_block = block_of[cfg.entry];
 }
+
+// A guest instruction's identity: the handler, the bytecode location it
+// executes and, only for native code with no location of its own (an
+// interpreter helper, say), the last known bytecode context. So a helper
+// reached from different guest instructions stays distinct, while a located
+// instruction is the same whatever led to it.
+using GuestLocationKey = std::tuple<std::uint64_t, std::optional<BytecodeDispatch>, std::optional<BytecodeDispatch>>;
+
+GuestLocationKey location_key(std::uint64_t handler, const std::optional<BytecodeDispatch> &location,
+                              const std::optional<BytecodeDispatch> &context) {
+    return {handler, location, location ? std::nullopt : context};
+}
+
+// A recognized dispatch table holds int32 displacements relative to the
+// table base, one per opcode, indexed by a one-byte opcode.
+constexpr std::uint64_t kDispatchEntryBytes = 4;
+constexpr std::uint64_t kDispatchTableEntries = 256;
+
+// How far from the entry stack pointer, either way, a concrete word may point
+// and still partition states as a stack pointer.
+constexpr std::int64_t kPartitionStackReach = 65536;
+// How far below the entry stack pointer a loop's word may point and still
+// count as pointer-like: a stack's typical committed reach (1 MiB), since
+// the VM's own frame can sit far below the entry stack pointer.
+constexpr std::int64_t kLoopPointerStackReach = std::int64_t{1} << 20;
+
+bool near_stack(std::uint64_t value, std::uint64_t origin, std::int64_t below, std::int64_t above) {
+    const auto delta = static_cast<std::int64_t>(value - origin);
+    return delta >= -below && delta <= above;
+}
+
+// Wall time since construction, for the optional profiles. A disabled
+// stopwatch does not read the clock when it starts.
+class Stopwatch {
+public:
+    explicit Stopwatch(bool enabled)
+        : start_(enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    double seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count(); }
+private:
+    std::chrono::steady_clock::time_point start_;
+};
+
 } // namespace
 
 std::optional<BytecodeDispatch> identify_bytecode_dispatch(
@@ -519,7 +581,8 @@ std::optional<BytecodeDispatch> identify_bytecode_dispatch(
         if (!source.image || source.bytes != 4 || !source.value) continue;
         const auto displacement = static_cast<std::int64_t>(static_cast<std::int32_t>(*source.value));
         const auto base = *result.next - static_cast<std::uint64_t>(displacement);
-        if (source.address < base || source.address - base >= 256 * 4 || (source.address - base) % 4)
+        if (source.address < base || source.address - base >= kDispatchTableEntries * kDispatchEntryBytes ||
+            (source.address - base) % kDispatchEntryBytes)
             continue;
         // The base must itself be a dispatch input or a resulting register,
         // not merely an arithmetic coincidence in an arbitrary mapped word.
@@ -535,7 +598,7 @@ std::optional<BytecodeDispatch> identify_bytecode_dispatch(
                                   != source.address_image_reads.end()) opcode_address = address;
         if (!opcode_address) continue;
         BytecodeDispatch candidate{*opcode_address, base, *result.next,
-                                   static_cast<unsigned>((source.address - base) / 4)};
+                                   static_cast<unsigned>((source.address - base) / kDispatchEntryBytes)};
         if (found && *found != candidate) return std::nullopt; // ambiguous evidence
         found = candidate;
     }
@@ -556,7 +619,7 @@ Result<GuestCfg> recover_guest_cfg(const ExploreResult &exploration,
     cfg.observations = observations.size();
     cfg.exploration_complete = !exploration.truncated && std::ranges::all_of(exploration.paths,
         [](const auto &path) { return path.result.stop == EvalStop::Returned; });
-    using Key = std::tuple<std::uint64_t, std::optional<BytecodeDispatch>, std::optional<BytecodeDispatch>>;
+    using Key = GuestLocationKey;
     std::map<Key, std::size_t> locations;
     struct Cursor {
         std::optional<std::size_t> previous;
@@ -580,11 +643,11 @@ Result<GuestCfg> recover_guest_cfg(const ExploreResult &exploration,
             if (cursor.next) cursor.context = cursor.next;
             // The outer return is ordinary native code, shared by VM exits.
             auto context = observation->stop == EvalStop::Returned ? std::nullopt : cursor.context;
-            Key key{observation->handler, cursor.next, cursor.next ? std::nullopt : context};
+            const Key key = location_key(observation->handler, cursor.next, context);
             auto [it, inserted] = locations.try_emplace(key, cfg.instructions.size());
             const auto id = it->second;
             if (inserted) cfg.instructions.push_back({observation->handler, cursor.next,
-                cursor.next ? std::nullopt : context, observation->stop == EvalStop::Returned, {}});
+                std::get<2>(key), observation->stop == EvalStop::Returned, {}});
             else cfg.instructions[id].returned |= observation->stop == EvalStop::Returned;
             if (cursor.previous) {
                 auto &edges = cfg.instructions[*cursor.previous].edges;
@@ -658,7 +721,7 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
     eval.fork_indexed_reads = true;
     eval.trace_dispatch_dependencies = true;
     GuestCfg cfg;
-    using Key = std::tuple<std::uint64_t, std::optional<BytecodeDispatch>, std::optional<BytecodeDispatch>>;
+    using Key = GuestLocationKey;
     cfg.method = "abstract_worklist";
     cfg.failure_diagnostics_enabled = options.capture_failure_diagnostics;
     cfg.join_diagnostics_enabled = options.diagnostic_join_address.has_value();
@@ -682,20 +745,19 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
             if (previous == at) continue;
             previous = at;
             if (auto value = state.read(at, 8)) {
-                const bool stack = stack_origin && static_cast<std::int64_t>(*value - *stack_origin) >= -65536 &&
-                    static_cast<std::int64_t>(*value - *stack_origin) <= 65536;
+                const bool stack = stack_origin &&
+                    near_stack(*value, *stack_origin, kPartitionStackReach, kPartitionStackReach);
                 if (image.is_mapped(*value) || stack) pointers.emplace_back(at, *value);
             }
         }
         return pointers;
     };
-    // The same classification pointer_context partitions states by.
-    // A loop keeps every alternative of a pointer word. The VM's own frame
-    // can sit far below the entry stack pointer, so look a stack's typical
-    // committed reach (1 MiB) down rather than only the partition window.
+    // The same classification pointer_context partitions states by, except
+    // that it looks further down the stack (kLoopPointerStackReach). A loop
+    // keeps every alternative of a pointer word.
     const std::function<bool(std::uint64_t)> pointer_like = [&](std::uint64_t value) {
-        const bool stack = stack_origin && static_cast<std::int64_t>(value - *stack_origin) >= -(1 << 20) &&
-            static_cast<std::int64_t>(value - *stack_origin) <= 65536;
+        const bool stack = stack_origin &&
+            near_stack(value, *stack_origin, kLoopPointerStackReach, kPartitionStackReach);
         return image.is_mapped(value) || stack;
     };
     // A join is a loop's back edge when its target instruction already reaches
@@ -778,7 +840,7 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
         } timer{options.profile_handler_allocations ? &cfg.handler_allocation_totals.schedule_seconds : nullptr,
                 options.profile_handler_allocations ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
         if (arena_failed) return;
-        Key key{handler, location, location ? std::nullopt : context};
+        const Key key = location_key(handler, location, context);
         // The pointer-context filter can omit concrete RSP values outside the
         // initial stack range. Anchor capped exact states as well as overflow
         // states so those frames cannot accidentally widen together either.
@@ -804,7 +866,7 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
             }
             id = states.size();
             auto [inst, inserted] = instructions.try_emplace(key, cfg.instructions.size());
-            if (inserted) cfg.instructions.push_back({handler, location, location ? std::nullopt : context, false, {}});
+            if (inserted) cfg.instructions.push_back({handler, location, std::get<2>(key), false, {}});
             if (options.profile_states) {
                 cfg.state_profile.resize(cfg.instructions.size());
                 auto &profile = cfg.state_profile[inst->second];
@@ -977,24 +1039,21 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
         // but siblings must all replay the same pre-handler snapshot.
         // Materialization is local to this replay epoch: the authoritative
         // widened entry must retain its abstract bit-fact representation.
-        const auto snapshot_started = options.profile_handler_allocations ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const Stopwatch snapshot_timer(options.profile_handler_allocations);
         auto snapshot = states[id].memory;
-        if (options.profile_handler_allocations) cfg.handler_allocation_totals.snapshot_copy_seconds +=
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - snapshot_started).count();
+        if (options.profile_handler_allocations)
+            cfg.handler_allocation_totals.snapshot_copy_seconds += snapshot_timer.seconds();
         const auto instruction_id = states[id].instruction;
         const auto diagnostic_epoch = options.capture_failure_diagnostics || options.diagnostic_join_address ||
             options.profile_join_allocations || options.profile_handler_allocations ? ++states[id].epoch : 0;
         const auto instruction = cfg.instructions[instruction_id];
         EvalAllocationDiagnostic preparation;
-        auto preparation_started = std::chrono::steady_clock::time_point{};
-        if (options.profile_handler_allocations) {
-            preparation.nodes_before = snapshot.symbolic_node_count();
-            preparation_started = std::chrono::steady_clock::now();
-        }
+        if (options.profile_handler_allocations) preparation.nodes_before = snapshot.symbolic_node_count();
+        const Stopwatch preparation_timer(options.profile_handler_allocations);
         auto prepared = detail::prepare_replay_inputs(snapshot, layout, eval);
         if (options.profile_handler_allocations) {
             preparation.nodes_after = snapshot.symbolic_node_count();
-            const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - preparation_started).count();
+            const auto seconds = preparation_timer.seconds();
             preparation.failed = !prepared;
             retain_handler_allocation({instruction_id, id, diagnostic_epoch, cfg.evaluations, instruction.handler, true, std::move(preparation), seconds});
         }
@@ -1009,12 +1068,12 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
         while (!arena_failed && !pending.empty() && cfg.evaluations < options.max_evaluations) {
             auto choices = std::move(pending.back());
             pending.pop_back();
-            const auto copy_started = options.profile_handler_allocations ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const Stopwatch copy_timer(options.profile_handler_allocations);
             auto after = snapshot;
-            if (options.profile_handler_allocations) cfg.handler_allocation_totals.snapshot_copy_seconds +=
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_started).count();
+            if (options.profile_handler_allocations)
+                cfg.handler_allocation_totals.snapshot_copy_seconds += copy_timer.seconds();
             ++cfg.evaluations;
-            const auto started = options.profile_states || options.profile_handler_allocations ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const Stopwatch handler_timer(options.profile_states || options.profile_handler_allocations);
             Result<EvalResult> result;
             EvalAllocationDiagnostic allocation;
             std::optional<EvalOptions> callback_options;
@@ -1029,14 +1088,14 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
             if (options.profile_handler_allocations) {
                 allocation.nodes_after = after.symbolic_node_count();
                 if (!completed || !result) allocation.mark_failed();
-                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                const auto seconds = handler_timer.seconds();
                 retain_handler_allocation({instruction_id, id, diagnostic_epoch, cfg.evaluations, instruction.handler, false, std::move(allocation), seconds});
             }
             if (!completed) break;
             if (options.profile_states) {
                 auto &profile = cfg.state_profile[instruction_id];
                 ++profile.evaluations;
-                profile.evaluation_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                profile.evaluation_seconds += handler_timer.seconds();
             }
             if (!result) {
                 cfg.unresolved.push_back(std::format("{:#x}: {}", instruction.handler, result.error().message));

@@ -1,5 +1,15 @@
 #pragma once
 
+// The guest program's control-flow graph, recovered from a VM's handlers.
+//
+// A guest instruction is one handler executed at one bytecode location
+// (BytecodeDispatch names it); its edges lead to the guest instructions that
+// can run next. Blocks group instructions into maximal straight runs.
+// recover_guest_cfg builds the graph by abstract interpretation over the
+// handlers (or, in its trace-projection overload, from an exploration path
+// tree); guest_cfg_json / guest_cfg_dot serialize it. Most of GuestCfg past
+// the graph itself is optional diagnostics and profiling.
+
 #include "taroo/devirt/explore.hpp"
 #include <span>
 
@@ -8,17 +18,24 @@ namespace taroo::devirt {
 // Evidence for the next virtual instruction: an image byte contributes to a
 // relative dispatch-table lookup whose loaded displacement reaches `handler`.
 struct BytecodeDispatch {
-    std::uint64_t bytecode = 0;
-    std::uint64_t table = 0;
-    std::uint64_t handler = 0;
-    unsigned opcode = 0;
+    std::uint64_t bytecode = 0; // address of the opcode byte
+    std::uint64_t table = 0;    // base of the int32 displacement table
+    std::uint64_t handler = 0;  // the handler the lookup dispatched to
+    unsigned opcode = 0;        // the table index
     auto operator<=>(const BytecodeDispatch &) const = default;
 };
 
+// The bytecode dispatch a handler evaluation ended in, recognised from its
+// dispatch dependencies (EvalOptions::trace_dispatch_dependencies): the
+// target is `table + int32 table[opcode]` with the opcode read from an image
+// byte. Nothing when there is no such evidence, or it is ambiguous.
 std::optional<BytecodeDispatch> identify_bytecode_dispatch(
     const EvalResult &result, const image::BinaryImage &image);
 
+// One handler evaluation observed along an exploration path, the input of
+// the trace-projection overload of recover_guest_cfg.
 struct GuestObservation {
+    // The ExploreResult node (path-tree segment) the evaluation belongs to.
     std::size_t segment = 0;
     std::uint64_t handler = 0;
     EvalStop stop = EvalStop::Budget;
@@ -26,20 +43,25 @@ struct GuestObservation {
     std::optional<BytecodeDispatch> dispatch;
 };
 
+// A possible successor of a guest instruction.
 struct GuestEdge {
-    std::size_t target = 0;
+    std::size_t target = 0; // index into GuestCfg::instructions
     // Tree segments witnessing this edge. Keep evidence across joins instead
     // of claiming all combinations of incoming/outgoing paths are feasible.
     std::vector<std::size_t> segments;
 };
 
+// One handler at one guest location. Identity is (handler, location,
+// context), the context set only when there is no location.
 struct GuestInstruction {
     std::uint64_t handler = 0;
+    // The bytecode dispatch that selected this handler; unset for native code
+    // with no bytecode of its own (VM entry/exit, interpreter helpers).
     std::optional<BytecodeDispatch> location;
     // Native continuations retain the last known bytecode context, so an
     // interpreter helper reached from different guest instructions is distinct.
     std::optional<BytecodeDispatch> context;
-    bool returned = false;
+    bool returned = false; // some path returned from the VM here
     // Some path through this instruction raises an architectural fault that
     // recovery keeps as a terminal outcome (GuestRecoveryOptions::fault_exits).
     bool faults = false;
@@ -51,11 +73,14 @@ struct GuestInstruction {
     bool external_call = false;
 };
 
+// A maximal straight run of guest instructions.
 struct GuestBlock {
-    std::vector<std::size_t> instructions;
-    std::vector<std::size_t> successors;
+    std::vector<std::size_t> instructions; // indices into GuestCfg::instructions, in order
+    std::vector<std::size_t> successors;   // indices into GuestCfg::blocks
 };
 
+// The fixed-point state a block is entered with
+// (GuestRecoveryOptions::retain_block_entries), for recover_block_semantics.
 struct GuestBlockEntry {
     std::size_t block = 0;
     ByteStore memory;
@@ -99,17 +124,24 @@ struct GuestHandlerAllocationTotals {
     double snapshot_copy_seconds = 0, schedule_seconds = 0;
 };
 
+// A recovered guest CFG. The graph is `instructions` (with their edges) and
+// `blocks`; the rest reports how complete it is and, when asked for,
+// diagnostics and profiles.
 struct GuestCfg {
-    std::size_t entry = 0;
+    std::size_t entry = 0; // the entry instruction
     std::vector<GuestInstruction> instructions;
     std::vector<GuestBlock> blocks;
     std::size_t entry_block = 0;
-    std::size_t observations = 0;
+    std::size_t observations = 0; // handler outcomes folded into the graph
+    // Every path was followed to its end: nothing was cut off by a budget or
+    // left unresolved (for the abstract worklist, `unresolved` is empty).
     bool exploration_complete = false;
-    std::uint64_t evaluations = 0;
+    std::uint64_t evaluations = 0; // handler evaluations, replays included
     std::size_t widened_states = 0;
-    std::optional<std::size_t> state_partitions;
+    std::optional<std::size_t> state_partitions; // abstract worklist: states kept
     std::vector<GuestStateProfile> state_profile; // indexed by instruction ID when enabled
+    // Why recovery is incomplete, one human-readable reason per problem
+    // (a handler that failed to evaluate, an unresolved dispatch, a budget).
     std::vector<std::string> unresolved;
     // Bounded read-only failure evidence, independently serialized diagnostic
     // objects. Expression IDs are meaningful only within each recorded arena.
@@ -130,7 +162,7 @@ struct GuestCfg {
     // Top 32 callbacks/preparations by node growth; failures always retained.
     // Each callback contains at most 32 existing LLVM instruction observations.
     std::vector<GuestHandlerAllocationRecord> handler_allocations;
-    std::string method = "trace_projection";
+    std::string method = "trace_projection"; // or "abstract_worklist"
     bool split_indexed_forks = false;
     bool partition_image_rvas = false;
     // Optional fixed-point entry states, retained only for semantic recovery.
@@ -138,6 +170,7 @@ struct GuestCfg {
     // Structural recovery does not prove predicates or candidate feasibility.
 };
 
+// Budgets, heuristics and diagnostics for the abstract-worklist recovery.
 struct GuestRecoveryOptions {
     EvalOptions eval;
     RegionOptions region;
@@ -202,6 +235,8 @@ Result<GuestCfg> recover_guest_cfg(const HandlerEvaluator &evaluate_handler,
 // Budget/unknown leaves keep exploration_complete false even if cycles appear.
 Result<GuestCfg> recover_guest_cfg(const ExploreResult &exploration,
                                   std::span<const GuestObservation> observations);
+// The CFG as JSON (instructions, edges, blocks and any diagnostics) and as
+// Graphviz DOT (blocks and their successors).
 std::string guest_cfg_json(const GuestCfg &cfg);
 std::string guest_cfg_dot(const GuestCfg &cfg);
 

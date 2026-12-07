@@ -1,3 +1,14 @@
+// Proving symbolic subexpressions constant with Z3.
+//
+// prove_expression_constants walks an expression DAG bottom-up, translating
+// each node to a Z3 bit-vector term. For every non-leaf node it first
+// substitutes four fixed sample inputs; only a node that comes out as the
+// same numeral every time is sent to the solver, which must show
+// `node != candidate` UNSAT before the node is replaced by that constant.
+// Samples only reject; SAT or UNKNOWN never authorizes a replacement. Proofs
+// are remembered in the arena and can be recorded as SMT-LIB queries, which
+// ConstantProofCache revalidates.
+
 #include "taroo/devirt/expression.hpp"
 #include "symbolic.hpp"
 #if TAROO_HAS_Z3 && TAROO_HAS_BITWRIGHT
@@ -7,6 +18,16 @@
 
 namespace taroo::devirt {
 namespace {
+// Largest DAG (distinct nodes) and widest value the prover translates; any
+// larger expression is returned unchanged.
+constexpr std::size_t kMaxProofNodes = 8192;
+constexpr unsigned kMaxProofWidth = 512;
+// Wall-clock budget for proving intermediate nodes of one expression. The
+// root always gets its own check (root_timeout_ms) even after it runs out.
+constexpr auto kProofBudget = std::chrono::seconds(15);
+// Solver timeout for one intermediate node's query.
+constexpr unsigned kSubexpressionTimeoutMs = 2000;
+
 // No native state, path guards, input facts or host CPU values enter this
 // translation. Unsupported operations abort the transformation unchanged.
 struct ConstantProver {
@@ -41,9 +62,11 @@ struct ConstantProver {
             auto v=ctx.bv_const(("input_"+std::to_string(e.raw())).c_str(),e.width());
             symbols.push_back(v);
             const std::uint64_t seeds[]{0,~0ull,0x13579bdf2468ace0ull,0xdeadbeefcafef00dull};
+            // Seeds are 64-bit patterns cut or zero-extended to the symbol's
+            // width; APInt(width, seed) would assert for narrow widths.
             for(unsigned i=0;i<4;++i) {
-                auto seed=llvm::APInt(e.width(),seeds[i]);
-                if(i==1) seed.setAllBits();
+                const auto seed=i==1 ? llvm::APInt::getAllOnes(e.width())
+                                     : llvm::APInt(64,seeds[i]).zextOrTrunc(e.width());
                 samples[i].push_back(numeral(seed));
             }
             return {v,e};
@@ -134,11 +157,11 @@ struct ConstantProver {
             auto [e,expanded]=work.back();work.pop_back();
             if(expanded) {order.push_back(e);continue;}
             if(!seen.insert(e.raw()).second) continue;
-            if(seen.size()>8192 || e.width()>512) return root;
+            if(seen.size()>kMaxProofNodes || e.width()>kMaxProofWidth) return root;
             work.emplace_back(e,true);
             for(auto child:e.children()) work.emplace_back(child,false);
         }
-        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+        auto deadline=std::chrono::steady_clock::now()+kProofBudget;
         for(auto e:order) {
             auto [value,replacement]=build(e);
             if(auto it=arena.proved_constants.find(e.raw());it!=arena.proved_constants.end()) {
@@ -157,7 +180,7 @@ struct ConstantProver {
                     // The root benefits from every earlier lemma and decides
                     // whether native evaluation can proceed. Reserve a final
                     // bounded check even when intermediate proof work ran out.
-                    solver.set("timeout",e==root ? root_timeout_ms : 2000u);
+                    solver.set("timeout",e==root ? root_timeout_ms : kSubexpressionTimeoutMs);
                     solver.add(value!=candidate);
                     const auto query=cache ? solver.to_smt2() : std::string{};
                     if((cache && cache->contains(query)) || solver.check()==z3::unsat) {
