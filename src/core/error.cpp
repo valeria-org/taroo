@@ -1,3 +1,5 @@
+// Display names for ErrorCode (see taroo/core/error.hpp).
+
 #include "taroo/core/error.hpp"
 
 namespace taroo {

@@ -51,3 +51,35 @@ TEST(BinaryImage, BuilderMergesSeedsAndZeroFills) {
     for (std::uint8_t byte : out) EXPECT_EQ(byte, 0);
     EXPECT_FALSE(img.read(0x101c, out));
 }
+
+TEST(BinaryImage, BuilderTrimsOverlappingSegments) {
+    static const std::array<std::uint8_t, 8> headers{1, 1, 1, 1, 1, 1, 1, 1};
+    static const std::array<std::uint8_t, 8> text{2, 2, 2, 2, 2, 2, 2, 2};
+    ImageBuilder builder(Format::Raw, Arch::X86_64, "t");
+    // A header mapping that runs 4 bytes into the code: the code keeps the
+    // rest of its range instead of being dropped.
+    builder.add_segment({"HEADERS", 0x1000, 8, Perm::Read, headers});
+    builder.add_segment({"text", 0x1004, 8, Perm::Read | Perm::Execute, text});
+    builder.add_segment({"inner", 0x1005, 2, Perm::Read, {}}); // fully covered: dropped
+    builder.add_seed(0x100a, SeedSource::Entry);
+    BinaryImage img = std::move(builder).build();
+
+    ASSERT_EQ(img.segments().size(), 2u);
+    EXPECT_EQ(img.segments()[1].address, 0x1008u);
+    EXPECT_EQ(img.segments()[1].size, 4u);
+    EXPECT_EQ(img.segments()[1].data.size(), 4u);
+    EXPECT_TRUE(img.is_executable(0x100b));
+    EXPECT_FALSE(img.is_executable(0x1007));
+    EXPECT_EQ(img.read_value<std::uint8_t>(0x1008), 2u);
+    EXPECT_EQ(img.seeds().size(), 1u);
+}
+
+TEST(BinaryImage, BuilderClampsSegmentsAtTopOfAddressSpace) {
+    ImageBuilder builder(Format::Raw, Arch::X86_64, "t");
+    builder.add_segment({"high", 0xffff'ffff'ffff'f000, 0x2000, Perm::Read, {}});
+    BinaryImage img = std::move(builder).build();
+    ASSERT_EQ(img.segments().size(), 1u);
+    EXPECT_GT(img.segments()[0].end(), img.segments()[0].address); // end() does not wrap
+    EXPECT_TRUE(img.is_mapped(0xffff'ffff'ffff'fffe));
+    EXPECT_FALSE(img.is_mapped(0x10));
+}

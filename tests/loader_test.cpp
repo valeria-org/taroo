@@ -217,3 +217,68 @@ TEST(Loader, WindowsNotepad) {
     ASSERT_TRUE(function) << function.error().message;
     EXPECT_GT(function->blocks().size(), 1u);
 }
+
+// AArch64 '$x' / '$d' mapping symbols are not program symbols.
+TEST(ElfLoader, SkipsMappingSymbols) {
+    BinaryImage img = load("sample-a64.so");
+    for (const Symbol &symbol : img.symbols()) EXPECT_FALSE(symbol.name.starts_with('$')) << symbol.name;
+}
+
+namespace {
+
+// Appends `value` to `out` as `bytes` little-endian bytes.
+void put_le(std::vector<std::uint8_t> &out, std::uint64_t value, unsigned bytes) {
+    for (unsigned i = 0; i < bytes; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+
+} // namespace
+
+// A section-header-less x86-64 ELF shared object whose DT_INIT_ARRAYSZ is
+// absurdly large: loading must not walk past the segment holding the array.
+TEST(ElfLoader, ClampsInitArrayToSegment) {
+    constexpr std::uint64_t kBase = 0x10000;
+    constexpr std::uint64_t kDynamicOffset = 64 + 2 * 56; // after the ELF header and two program headers
+    constexpr std::uint64_t kDynamicSize = 3 * 16;
+    constexpr std::uint64_t kArrayOffset = kDynamicOffset + kDynamicSize;
+    constexpr std::uint64_t kCodeOffset = kArrayOffset + 8;
+    constexpr std::uint64_t kFileSize = kCodeOffset + 8;
+
+    std::vector<std::uint8_t> elf = {0x7f, 'E', 'L', 'F', 2 /*64-bit*/, 1 /*LE*/, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    put_le(elf, 3, 2);  // e_type = ET_DYN
+    put_le(elf, 62, 2); // e_machine = EM_X86_64
+    put_le(elf, 1, 4);  // e_version
+    put_le(elf, 0, 8);  // e_entry
+    put_le(elf, 64, 8); // e_phoff
+    put_le(elf, 0, 8);  // e_shoff: no section headers
+    put_le(elf, 0, 4);  // e_flags
+    put_le(elf, 64, 2); // e_ehsize
+    put_le(elf, 56, 2); // e_phentsize
+    put_le(elf, 2, 2);  // e_phnum
+    put_le(elf, 64, 2); // e_shentsize
+    put_le(elf, 0, 2);  // e_shnum
+    put_le(elf, 0, 2);  // e_shstrndx
+    auto phdr = [&](std::uint32_t type, std::uint64_t offset, std::uint64_t size) {
+        put_le(elf, type, 4);
+        put_le(elf, 7, 4); // PF_R | PF_W | PF_X
+        put_le(elf, offset, 8);
+        put_le(elf, kBase + offset, 8); // p_vaddr
+        put_le(elf, kBase + offset, 8); // p_paddr
+        put_le(elf, size, 8);           // p_filesz
+        put_le(elf, size, 8);           // p_memsz
+        put_le(elf, 8, 8);              // p_align
+    };
+    phdr(1 /*PT_LOAD*/, 0, kFileSize);
+    phdr(2 /*PT_DYNAMIC*/, kDynamicOffset, kDynamicSize);
+    put_le(elf, 25, 8); // DT_INIT_ARRAY
+    put_le(elf, kBase + kArrayOffset, 8);
+    put_le(elf, 27, 8); // DT_INIT_ARRAYSZ
+    put_le(elf, 0x7fff'ffff'ffff'fff0, 8);
+    put_le(elf, 0, 16);                  // DT_NULL
+    put_le(elf, kBase + kCodeOffset, 8); // the one real init_array entry
+    put_le(elf, 0xc3, 8);                // ret
+    ASSERT_EQ(elf.size(), kFileSize);
+
+    auto img = load_memory(std::move(elf), "huge-init-array.so");
+    ASSERT_TRUE(img) << img.error().message;
+    EXPECT_TRUE(has_seed(*img, kBase + kCodeOffset, SeedSource::InitArray));
+}
