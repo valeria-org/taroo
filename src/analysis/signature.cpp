@@ -195,6 +195,13 @@ std::string format_signature(const Signature &signature, std::string_view name,
 
 namespace {
 
+// Whether `and` with `mask` clears the low byte, keeping only upper bytes:
+// the merge of a partial write (`mov al, 1`). Any width: vector register
+// fields are i128 / i512, beyond what getZExtValue() may be asked for.
+bool clears_low_byte(const llvm::ConstantInt &mask) {
+    return mask.getValue().countr_zero() >= std::min(8u, mask.getBitWidth());
+}
+
 // What a function does with its argument and return registers, from one
 // forward pass over its optimized IR.
 struct LocalFacts {
@@ -640,10 +647,12 @@ private:
                     continue;
                 }
                 if (c == nullptr || binary->getOperand(0) != v || c->getBitWidth() > 64) continue;
+                // Offsets wrap as guest addresses do (no signed overflow).
+                const std::int64_t step = c->getSExtValue();
                 if (binary->getOpcode() == llvm::Instruction::Add)
-                    address_uses(user, offset + c->getSExtValue(), seen, fields, pointer, depth + 1, exact);
+                    address_uses(user, wrapping_add(offset, step), seen, fields, pointer, depth + 1, exact);
                 else if (binary->getOpcode() == llvm::Instruction::Sub)
-                    address_uses(user, offset - c->getSExtValue(), seen, fields, pointer, depth + 1, exact);
+                    address_uses(user, wrapping_add(offset, wrapping_neg(step)), seen, fields, pointer, depth + 1, exact);
                 continue;
             }
             if (llvm::isa<llvm::PHINode>(user) || llvm::isa<llvm::SelectInst>(user))
@@ -759,7 +768,7 @@ private:
             if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user);
                 binary && binary->getOpcode() == llvm::Instruction::And)
                 if (const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
-                    mask && (mask->getZExtValue() & 0xff) == 0)
+                    mask && clears_low_byte(*mask))
                     continue;
             if (const auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
                 auto access = guest_access(*inst);
@@ -789,7 +798,7 @@ private:
             if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user);
                 binary && binary->getOpcode() == llvm::Instruction::And)
                 if (const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
-                    mask && (mask->getZExtValue() & 0xff) == 0)
+                    mask && clears_low_byte(*mask))
                     continue;
             if (const auto *inst = llvm::dyn_cast<llvm::Instruction>(user)) {
                 auto access = guest_access(*inst);
@@ -806,11 +815,11 @@ private:
         if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(value); c && c->getBitWidth() <= 64) return c->getZExtValue();
         if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
             binary && binary->getOpcode() == llvm::Instruction::Or)
-            if (const auto *low = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)); low && low->getZExtValue() <= 0xff)
+            if (const auto *low = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)); low && low->getValue().ule(0xff))
                 if (const auto *keep = llvm::dyn_cast<llvm::BinaryOperator>(binary->getOperand(0));
                     keep && keep->getOpcode() == llvm::Instruction::And)
                     if (const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(keep->getOperand(1));
-                        mask && (mask->getZExtValue() & 0xff) == 0)
+                        mask && clears_low_byte(*mask))
                         return low->getZExtValue();
         return std::nullopt;
     }
@@ -1800,7 +1809,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                     auto [mine, inserted] = pointers[entry].try_emplace(source);
                     std::vector<FieldAccess> merged = mine->second;
                     for (FieldAccess f : fields->second) {
-                        f.offset += offset;
+                        f.offset = wrapping_add(f.offset, offset);
                         merged.push_back(f);
                     }
                     merged = Scanner::merge_fields(std::move(merged));
