@@ -21,6 +21,7 @@
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/translator.hpp"
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
@@ -114,10 +115,11 @@ struct WindowAccess {
 };
 
 // `call` as an access wholly inside [low, high) at a constant address, or
-// nothing. A byte-buffer call whose buffer is `skip` is the window's own entry
-// seed and is never rewritten onto the window.
+// nothing. A byte-buffer call whose buffer lies in the window or its entry
+// snapshot (the entry seed, however the optimizer reshaped it) is never
+// rewritten: on the window itself it would become a self-copy.
 std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t low, std::uint64_t high,
-                                          const llvm::Value *skip) {
+                                          const llvm::Value *window, const llvm::Value *snapshot) {
     const llvm::Function *callee = call.getCalledFunction();
     if (callee == nullptr) return std::nullopt;
     const llvm::StringRef name = callee->getName();
@@ -126,7 +128,8 @@ std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t lo
         access.kind = name == runtime_name(lift::runtime::kWriteBytes) ? WindowAccess::Kind::WriteBytes
                                                                        : WindowAccess::Kind::ReadBytes;
         if (call.arg_size() != 4 || !call.getArgOperand(2)->getType()->isPointerTy()) return std::nullopt;
-        if (skip != nullptr && call.getArgOperand(2)->stripPointerCasts() == skip) return std::nullopt;
+        const llvm::Value *buffer = llvm::getUnderlyingObject(call.getArgOperand(2));
+        if (buffer != nullptr && (buffer == window || buffer == snapshot)) return std::nullopt;
         const auto *length = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
         if (length == nullptr || length->getValue().getActiveBits() > 64) return std::nullopt;
         access.size = length->getZExtValue();
@@ -208,7 +211,8 @@ public:
         for (llvm::BasicBlock &block : fn_)
             for (llvm::Instruction &inst : block)
                 if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                    if (auto access = window_access(*call, low_, high_, snapshot_)) accesses.push_back(*access);
+                    if (auto access = window_access(*call, low_, high_, window_, snapshot_))
+                        accesses.push_back(*access);
         if (accesses.empty()) return 0;
         if (!created_) create();
         // The keep-alive calls hold the window; if it is gone anyway, leave
