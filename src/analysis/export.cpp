@@ -62,7 +62,11 @@ std::string to_json(const discover::Program &program, const ProgramFacts &facts)
                         json.attributeArray("params", [&] {
                             for (const Param &p : f.signature->params)
                                 json.object([&] {
-                                    json.attribute("register", file.at(p.reg).name);
+                                    // A stack parameter's `reg` is unused (0).
+                                    if (p.stack_offset)
+                                        json.attribute("stack_offset", *p.stack_offset);
+                                    else
+                                        json.attribute("register", file.at(p.reg).name);
                                     json.attribute("kind", p.kind == ParamKind::Int     ? (p.pointer ? "pointer" : "int")
                                                            : p.kind == ParamKind::Float ? "float"
                                                                                         : "vector");
