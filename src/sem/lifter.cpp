@@ -58,12 +58,30 @@ Result<Fragment> Lifter::lift_instruction(std::span<const std::uint8_t> bytes,
     return std::move(*result.value);
 }
 
+namespace {
+
+// True when every byte of [address, address + len) lies in an executable
+// segment. Walks the segments with a count of remaining bytes, so a span
+// that runs past 2^64 is rejected instead of wrapping to low addresses.
+bool executable_range(const image::BinaryImage &image, std::uint64_t address, std::uint64_t len) {
+    while (len != 0) {
+        const image::Segment *segment = image.segment_at(address);
+        if (segment == nullptr || !image::has(segment->perms, image::Perm::Execute)) return false;
+        std::uint64_t available = segment->size - (address - segment->address); // > 0: contains()
+        if (available >= len) return true;
+        if (address + available < address) return false; // the span wraps past 2^64
+        address += available;
+        len -= available;
+    }
+    return true;
+}
+
+} // namespace
+
 archsem::Image make_archsem_image(const image::BinaryImage &image, bool executable_only) {
     return archsem::Image::reader(
         [&image, executable_only](std::uint64_t address, std::uint8_t *out, std::size_t len) {
-            if (executable_only && len != 0 &&
-                (!image.is_executable(address) || !image.is_executable(address + len - 1)))
-                return false;
+            if (executable_only && !executable_range(image, address, len)) return false;
             return image.read(address, std::span<std::uint8_t>(out, len));
         });
 }
