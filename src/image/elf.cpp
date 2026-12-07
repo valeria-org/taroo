@@ -1,7 +1,8 @@
 // ELF64 little-endian loader (ET_EXEC / ET_DYN). Maps the PT_LOAD segments,
 // then collects symbols, dynamic-symbol exports, GOT / PLT imports (from the
 // dynamic relocations, with stubs matched through LLVM's PLT decoder),
-// RELATIVE / RELR pointer slots, DT_NEEDED libraries, DT_INIT / DT_FINI and
+// RELATIVE / RELR pointer slots (from the relocation sections, or from the
+// dynamic table when there are none), DT_NEEDED libraries, DT_INIT / DT_FINI and
 // the init/fini arrays, and .eh_frame seeds.
 
 #include "loader_internal.hpp"
@@ -66,8 +67,17 @@ RelocKinds reloc_kinds(Arch arch) {
             ELF::R_AARCH64_ABS64};
 }
 
+// A table the dynamic section points at: its address and size in bytes.
+struct DynamicTable {
+    std::uint64_t address = 0, size = 0;
+};
+
 struct DynamicInfo {
-    std::uint64_t strtab = 0;
+    std::uint64_t strtab = 0, strsz = 0, symtab = 0;
+    // Relocation tables, for files without section headers. JMPREL holds
+    // REL or RELA entries, as DT_PLTREL says.
+    DynamicTable rela, rel, relr, jmprel;
+    std::uint64_t pltrel = 0;
     std::vector<std::uint64_t> needed; // string table offsets
     std::optional<std::uint64_t> init, fini;
     std::uint64_t init_array = 0, init_array_size = 0;
@@ -82,6 +92,17 @@ DynamicInfo read_dynamic(const ELF64LEObjectFile &obj) {
         std::uint64_t value = entry.getVal();
         switch (entry.getTag()) {
         case ELF::DT_STRTAB: info.strtab = value; break;
+        case ELF::DT_STRSZ: info.strsz = value; break;
+        case ELF::DT_SYMTAB: info.symtab = value; break;
+        case ELF::DT_RELA: info.rela.address = value; break;
+        case ELF::DT_RELASZ: info.rela.size = value; break;
+        case ELF::DT_REL: info.rel.address = value; break;
+        case ELF::DT_RELSZ: info.rel.size = value; break;
+        case ELF::DT_RELR: info.relr.address = value; break;
+        case ELF::DT_RELRSZ: info.relr.size = value; break;
+        case ELF::DT_JMPREL: info.jmprel.address = value; break;
+        case ELF::DT_PLTRELSZ: info.jmprel.size = value; break;
+        case ELF::DT_PLTREL: info.pltrel = value; break;
         case ELF::DT_NEEDED: info.needed.push_back(value); break;
         case ELF::DT_INIT: info.init = value; break;
         case ELF::DT_FINI: info.fini = value; break;
@@ -202,83 +223,207 @@ struct DynamicRelocations {
     std::vector<Import> imports;
 };
 
+// A slot whose link-time target is the value stored in it (RELR, and
+// RELATIVE without an explicit addend).
+void add_implicit_pointer(std::uint64_t slot, ImageBuilder &builder, DynamicRelocations &out) {
+    if (auto value = builder.partial().read_pointer(slot); value && *value != 0) {
+        out.relative[slot] = *value;
+        builder.add_pointer(slot, *value);
+    } else {
+        builder.add_pointer_slot(slot);
+    }
+}
+
 // SHT_RELR (-z pack-relative-relocs): RELATIVE relocations packed as a bitmap
 // of slots. RELR has no explicit addend: the slot holds the link-time target.
 void add_relr_pointers(const ELF64LEObjectFile &obj, const SectionRef &ref, ImageBuilder &builder,
                        DynamicRelocations &out) {
     const auto &file = obj.getELFFile();
-    const BinaryImage &partial = builder.partial();
     auto relrs = file.relrs(*obj.getSection(ref.getRawDataRefImpl()));
     if (!ok(relrs)) return;
-    for (const auto &rel : file.decode_relrs(*relrs)) {
-        std::uint64_t slot = rel.r_offset;
-        if (auto value = partial.read_pointer(slot); value && *value != 0) {
-            out.relative[slot] = *value;
-            builder.add_pointer(slot, *value);
-        } else {
-            builder.add_pointer_slot(slot);
-        }
-    }
+    for (const auto &rel : file.decode_relrs(*relrs)) add_implicit_pointer(rel.r_offset, builder, out);
 }
 
-// One REL / RELA relocation: RELATIVE slots become pointers; GLOB_DAT,
-// JUMP_SLOT and ABS64 slots become pointers (defined symbol) or imports
-// (undefined symbol). Other types are ignored.
-void classify_relocation(const ELF64LEObjectFile &obj, const RelocationRef &reloc, const RelocKinds &kinds,
-                         ImageBuilder &builder, DynamicRelocations &out) {
-    std::uint64_t type = reloc.getType();
-    std::uint64_t slot = reloc.getOffset();
-    if (type == kinds.relative) {
-        auto addend = ELFRelocationRef(reloc).getAddend();
-        if (ok(addend)) {
-            out.relative[slot] = static_cast<std::uint64_t>(*addend);
-            builder.add_pointer(slot, static_cast<std::uint64_t>(*addend));
+// One dynamic relocation, read either through a relocation section or
+// straight from a table the dynamic section names.
+struct Relocation {
+    std::uint64_t type = 0, slot = 0;
+    // RELA carries it; for REL it is whatever the slot holds on disk.
+    std::optional<std::int64_t> addend;
+    // The referenced symbol, when the relocation has one.
+    struct Symbol {
+        std::string name;
+        bool defined = false;
+        std::optional<std::uint64_t> address; // defined symbols only
+    };
+    std::optional<Symbol> symbol;
+};
+
+// RELATIVE slots become pointers; GLOB_DAT, JUMP_SLOT and ABS64 slots become
+// pointers (defined symbol) or imports (undefined symbol). Other types are
+// ignored.
+void classify_relocation(const Relocation &reloc, const RelocKinds &kinds, ImageBuilder &builder,
+                         DynamicRelocations &out) {
+    const std::uint64_t slot = reloc.slot;
+    if (reloc.type == kinds.relative) {
+        if (reloc.addend) {
+            out.relative[slot] = static_cast<std::uint64_t>(*reloc.addend);
+            builder.add_pointer(slot, static_cast<std::uint64_t>(*reloc.addend));
         } else {
-            builder.add_pointer_slot(slot);
+            add_implicit_pointer(slot, builder, out); // REL: the addend is in the slot
         }
         return;
     }
-    if (type != kinds.jump_slot && type != kinds.glob_dat && type != kinds.abs64) return;
-    symbol_iterator sym = reloc.getSymbol();
-    if (sym == obj.symbol_end()) return;
-    auto flags = sym->getFlags();
-    auto name = sym->getName();
-    if (!ok(flags) || !ok(name)) return;
-    if ((*flags & SymbolRef::SF_Undefined) == 0) {
+    if (reloc.type != kinds.jump_slot && reloc.type != kinds.glob_dat && reloc.type != kinds.abs64) return;
+    if (!reloc.symbol) return;
+    const Relocation::Symbol &sym = *reloc.symbol;
+    if (sym.defined) {
         // A defined symbol: the slot holds its address (+ addend).
-        auto address = sym->getAddress();
-        auto addend = ELFRelocationRef(reloc).getAddend();
         // ABS64 adds the addend; GOT / PLT slots hold the address.
-        if (type == kinds.abs64 && ok(address))
-            builder.add_pointer(slot, *address + (ok(addend) ? *addend : 0));
-        else if ((type == kinds.jump_slot || type == kinds.glob_dat) && ok(address) && *address != 0)
-            builder.add_pointer(slot, *address);
+        if (reloc.type == kinds.abs64 && sym.address)
+            builder.add_pointer(slot, *sym.address + static_cast<std::uint64_t>(reloc.addend.value_or(0)));
+        else if (reloc.type != kinds.abs64 && sym.address.value_or(0) != 0)
+            builder.add_pointer(slot, *sym.address);
         else
             builder.add_pointer_slot(slot);
         return;
     }
     builder.add_pointer_slot(slot);
-    if (name->empty()) return;
+    if (sym.name.empty()) return;
     Import import;
-    import.name = name->str();
+    import.name = sym.name;
     import.slot = slot;
     out.imports.push_back(std::move(import));
 }
 
-// Walks the relocation sections (SHT_REL, SHT_RELA, SHT_RELR). Relocations
-// are found through the section headers only, so a binary whose section
-// headers were stripped yields none.
+// A relocation from a SHT_REL / SHT_RELA section. A symbol whose flags or
+// name do not parse is left out, so only a RELATIVE relocation survives it.
+Relocation section_relocation(const ELF64LEObjectFile &obj, const RelocationRef &ref) {
+    Relocation reloc;
+    reloc.type = ref.getType();
+    reloc.slot = ref.getOffset();
+    if (auto addend = ELFRelocationRef(ref).getAddend(); ok(addend)) reloc.addend = *addend;
+    symbol_iterator sym = ref.getSymbol();
+    if (sym == obj.symbol_end()) return reloc;
+    auto flags = sym->getFlags();
+    auto name = sym->getName();
+    if (!ok(flags) || !ok(name)) return reloc;
+    Relocation::Symbol symbol{name->str(), (*flags & SymbolRef::SF_Undefined) == 0, std::nullopt};
+    if (auto address = sym->getAddress(); symbol.defined && ok(address)) symbol.address = *address;
+    reloc.symbol = std::move(symbol);
+    return reloc;
+}
+
+// Sizes of the ELF64 records read straight from memory below.
+constexpr std::uint64_t kRelSize = 16;  // Elf64_Rel: r_offset, r_info
+constexpr std::uint64_t kRelaSize = 24; // Elf64_Rela: r_offset, r_info, r_addend
+constexpr std::uint64_t kSymSize = 24;  // Elf64_Sym
+constexpr std::uint64_t kRelrSize = 8;
+// RELR: a bitmap entry describes this many slots after the base.
+constexpr unsigned kRelrBitmapSlots = 63;
+
+// Clamps a table the dynamic section names to the segment holding it; the
+// size comes straight from the file.
+std::optional<DynamicTable> mapped_table(const BinaryImage &image, DynamicTable table) {
+    const Segment *segment = table.address != 0 ? image.segment_at(table.address) : nullptr;
+    if (segment == nullptr || table.size == 0) return std::nullopt;
+    table.size = std::min(table.size, segment->end() - table.address);
+    return table;
+}
+
+// The symbol a dynamic-table relocation names: entry `index` of DT_SYMTAB.
+std::optional<Relocation::Symbol> dynamic_symbol(const BinaryImage &image, const DynamicInfo &dynamic,
+                                                 std::uint64_t index) {
+    if (index == 0 || dynamic.symtab == 0) return std::nullopt;
+    const std::uint64_t at = dynamic.symtab + index * kSymSize;
+    auto name = image.read_value<std::uint32_t>(at);                        // st_name
+    auto shndx = image.read_value<std::uint16_t>(at + 6);                   // st_shndx
+    auto value = image.read_value<std::uint64_t>(at + 8);                   // st_value
+    if (!name || !shndx || !value || dynamic.strtab == 0) return std::nullopt;
+    if (dynamic.strsz != 0 && *name >= dynamic.strsz) return std::nullopt;
+    Relocation::Symbol symbol;
+    symbol.name = read_cstring(image, dynamic.strtab + *name);
+    symbol.defined = *shndx != ELF::SHN_UNDEF;
+    if (symbol.defined) symbol.address = *value;
+    return symbol;
+}
+
+// The REL or RELA entries of one table the dynamic section names.
+void classify_table(const BinaryImage &image, const DynamicInfo &dynamic, DynamicTable table, bool rela,
+                    const RelocKinds &kinds, ImageBuilder &builder, DynamicRelocations &out) {
+    const auto mapped = mapped_table(image, table);
+    if (!mapped) return;
+    const std::uint64_t entry = rela ? kRelaSize : kRelSize;
+    for (std::uint64_t offset = 0; offset + entry <= mapped->size; offset += entry) {
+        const std::uint64_t at = mapped->address + offset;
+        auto slot = image.read_value<std::uint64_t>(at);
+        auto info = image.read_value<std::uint64_t>(at + 8);
+        if (!slot || !info) return;
+        Relocation reloc;
+        reloc.slot = *slot;
+        reloc.type = *info & 0xffffffffu; // ELF64_R_TYPE
+        if (rela)
+            if (auto addend = image.read_value<std::int64_t>(at + 16)) reloc.addend = *addend;
+        reloc.symbol = dynamic_symbol(image, dynamic, *info >> 32); // ELF64_R_SYM
+        classify_relocation(reloc, kinds, builder, out);
+    }
+}
+
+// DT_RELR: even entries are addresses, odd ones bitmaps of the 63 slots that
+// follow the last address (or the previous bitmap's slots).
+void classify_relr_table(const BinaryImage &image, DynamicTable table, ImageBuilder &builder,
+                         DynamicRelocations &out) {
+    const auto mapped = mapped_table(image, table);
+    if (!mapped) return;
+    std::uint64_t base = 0;
+    for (std::uint64_t offset = 0; offset + kRelrSize <= mapped->size; offset += kRelrSize) {
+        auto entry = image.read_value<std::uint64_t>(mapped->address + offset);
+        if (!entry) return;
+        if ((*entry & 1) == 0) {
+            add_implicit_pointer(*entry, builder, out);
+            base = *entry + kPointerSize;
+            continue;
+        }
+        for (unsigned bit = 1; bit <= kRelrBitmapSlots; ++bit)
+            if ((*entry >> bit) & 1) add_implicit_pointer(base + (bit - 1) * kPointerSize, builder, out);
+        base += kRelrBitmapSlots * kPointerSize;
+    }
+}
+
+// Walks the relocation sections (SHT_REL, SHT_RELA, SHT_RELR). A file with
+// none of them (section headers stripped, or never written) has its
+// relocations read from the tables the dynamic section names instead:
+// DT_RELA, DT_REL, DT_RELR and DT_JMPREL, with symbols from DT_SYMTAB.
 DynamicRelocations classify_dynamic_relocations(const ELF64LEObjectFile &obj, Arch arch, ImageBuilder &builder) {
     const RelocKinds kinds = reloc_kinds(arch);
     DynamicRelocations out;
+    bool found_sections = false;
     for (const SectionRef &ref : obj.sections()) {
         const std::uint32_t type = ELFSectionRef(ref).getType();
         if (type == ELF::SHT_RELR || type == ELF::SHT_ANDROID_RELR) {
+            found_sections = true;
             add_relr_pointers(obj, ref, builder, out);
         } else if (type == ELF::SHT_RELA || type == ELF::SHT_REL) {
-            for (const RelocationRef &reloc : ref.relocations()) classify_relocation(obj, reloc, kinds, builder, out);
+            found_sections = true;
+            for (const RelocationRef &reloc : ref.relocations())
+                classify_relocation(section_relocation(obj, reloc), kinds, builder, out);
         }
     }
+    if (found_sections) return out;
+
+    DynamicInfo dynamic = read_dynamic(obj);
+    const BinaryImage &image = builder.partial();
+    // Some linkers count the PLT relocations in DT_RELASZ / DT_RELSZ too
+    // (glibc's loader allows it); read them once, as DT_JMPREL.
+    for (DynamicTable *table : {&dynamic.rela, &dynamic.rel})
+        if (dynamic.jmprel.address > table->address && dynamic.jmprel.address < table->address + table->size)
+            table->size = dynamic.jmprel.address - table->address;
+        else if (dynamic.jmprel.address == table->address && dynamic.jmprel.size != 0)
+            table->size = 0;
+    classify_table(image, dynamic, dynamic.rela, true, kinds, builder, out);
+    classify_table(image, dynamic, dynamic.rel, false, kinds, builder, out);
+    classify_table(image, dynamic, dynamic.jmprel, dynamic.pltrel != ELF::DT_REL, kinds, builder, out);
+    classify_relr_table(image, dynamic.relr, builder, out);
     return out;
 }
 

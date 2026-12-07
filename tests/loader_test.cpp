@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 
 using namespace taroo;
@@ -132,6 +133,53 @@ INSTANTIATE_TEST_SUITE_P(Fixtures, ElfLoader,
                                            std::pair{"sample-a64.so", Arch::AArch64}),
                          fixture_test_name);
 
+// Without section headers the loader finds the relocations through the
+// dynamic table (DT_RELA, DT_RELR, DT_JMPREL with DT_SYMTAB) and must see the
+// same pointers, imports and init-array seeds as with them.
+class ElfWithoutSections : public ::testing::TestWithParam<std::pair<const char *, const char *>> {};
+
+TEST_P(ElfWithoutSections, ReadsRelocationsFromDynamicTable) {
+    auto [full_name, stripped_name] = GetParam();
+    if (!std::filesystem::exists(fixture(stripped_name)))
+        GTEST_SKIP() << "llvm-objcopy was not found at configure time";
+    BinaryImage full = load(full_name);
+    BinaryImage stripped = load(stripped_name);
+    ASSERT_TRUE(stripped.sections().empty());
+    EXPECT_FALSE(stripped.pointer_slots().empty());
+    EXPECT_TRUE(std::ranges::equal(full.pointer_slots(), stripped.pointer_slots()));
+    EXPECT_TRUE(std::ranges::equal(full.pointers(), stripped.pointers()));
+
+    auto import_slots = [](const BinaryImage &img) {
+        std::vector<std::pair<std::string, std::uint64_t>> out;
+        for (const Import &import : img.imports())
+            if (import.slot) out.emplace_back(import.name, import.slot);
+        std::ranges::sort(out);
+        return out;
+    };
+    EXPECT_EQ(import_slots(full), import_slots(stripped));
+    ASSERT_NE(find_import(stripped, "ext_func"), nullptr);
+
+    auto init_seeds = [](const BinaryImage &img) {
+        std::vector<std::uint64_t> out;
+        for (const FunctionSeed &seed : img.seeds())
+            if (seed.sources & static_cast<std::uint32_t>(SeedSource::InitArray)) out.push_back(seed.address);
+        return out;
+    };
+    EXPECT_FALSE(init_seeds(stripped).empty());
+    EXPECT_EQ(init_seeds(full), init_seeds(stripped));
+}
+
+INSTANTIATE_TEST_SUITE_P(Fixtures, ElfWithoutSections,
+                         ::testing::Values(std::pair{"sample-x64.so", "sample-x64-nosections.so"},
+                                           std::pair{"sample-a64.so", "sample-a64-nosections.so"},
+                                           std::pair{"sample-x64-relr.so", "sample-x64-relr-nosections.so"}),
+                         [](const auto &info) {
+                             std::string name = info.param.second;
+                             std::ranges::replace_if(
+                                 name, [](char c) { return !std::isalnum(static_cast<unsigned char>(c)); }, '_');
+                             return name;
+                         });
+
 class PeLoader : public ::testing::TestWithParam<std::pair<const char *, Arch>> {};
 
 TEST_P(PeLoader, LoadsDll) {
@@ -154,6 +202,20 @@ INSTANTIATE_TEST_SUITE_P(Fixtures, PeLoader,
                          ::testing::Values(std::pair{"sample-x64.dll", Arch::X86_64},
                                            std::pair{"sample-a64.dll", Arch::AArch64}),
                          fixture_test_name);
+
+// GNU as gives a static function a section-definition aux record, which
+// LLVM marks SF_FormatSpecific; it is still a function symbol and a seed.
+TEST(Loader, MingwStaticFunctionsAreSymbols) {
+    if (!std::filesystem::exists(fixture("mingw_static-x64.dll")))
+        GTEST_SKIP() << "x86_64-w64-mingw32-gcc was not found at configure time";
+    BinaryImage img = load("mingw_static-x64.dll");
+    const Symbol *helper = nullptr;
+    for (const Symbol &symbol : img.symbols())
+        if (symbol.name == "helper") helper = &symbol;
+    ASSERT_NE(helper, nullptr);
+    EXPECT_EQ(helper->kind, SymbolKind::Function);
+    EXPECT_TRUE(has_seed(img, helper->address, SeedSource::Symbol));
+}
 
 class MachOLoader : public ::testing::TestWithParam<std::pair<const char *, Arch>> {};
 

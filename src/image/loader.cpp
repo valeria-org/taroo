@@ -8,6 +8,7 @@
 #include <llvm/DebugInfo/DWARF/DWARFContext.h>
 #include <llvm/DebugInfo/DWARF/DWARFDebugFrame.h>
 #include <llvm/Object/Binary.h>
+#include <llvm/Object/COFF.h>
 #include <llvm/Object/MachOUniversal.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -27,14 +28,20 @@ void add_object_symbols(const llvm::object::ObjectFile &obj, ImageBuilder &build
     using llvm::object::SymbolRef;
     for (const SymbolRef &sym : obj.symbols()) {
         auto flags = sym.getFlags();
-        // SF_FormatSpecific marks symbols that do not name program entities:
-        // the ELF null symbol, STT_FILE / STT_SECTION, AArch64 '$x' / '$d'
-        // mapping symbols, COFF file and section records, Mach-O stabs.
-        if (!ok(flags) || (*flags & (SymbolRef::SF_Undefined | SymbolRef::SF_FormatSpecific))) continue;
+        if (!ok(flags) || (*flags & SymbolRef::SF_Undefined)) continue;
         auto name = sym.getName();
         auto address = sym.getAddress();
         auto type = sym.getType();
         if (!ok(name) || !ok(address) || !ok(type) || name->empty()) continue;
+        // SF_FormatSpecific marks symbols that do not name program entities:
+        // the ELF null symbol, STT_FILE / STT_SECTION, AArch64 '$x' / '$d'
+        // mapping symbols, Mach-O stabs. On COFF it marks every symbol with
+        // a section-definition aux record, which includes each static
+        // function GNU as emits (storage class STATIC, function type), so
+        // keep functions there; COFF section records are ST_Debug, below.
+        if ((*flags & SymbolRef::SF_FormatSpecific) &&
+            !(llvm::isa<llvm::object::COFFObjectFile>(obj) && *type == SymbolRef::ST_Function))
+            continue;
 
         Symbol symbol;
         symbol.name = name->str();

@@ -155,6 +155,34 @@ foreach(fixture IN ITEMS "strings-x64.so;x86_64-linux-gnu;-fPIC;-shared"
     list(POP_FRONT fixture output triple)
     taroo_fixture_from(${output} ${triple} 2 strings.c ${fixture})
 endforeach()
+# sample.c packed with RELR, and copies of the ELF builds without section
+# headers: the loader then reads relocations from the dynamic table.
+taroo_fixture(sample-x64-relr.so x86_64-linux-gnu -fPIC -shared -Wl,-z,pack-relative-relocs)
+# Without llvm-objcopy, ElfWithoutSections skips itself.
+find_program(TAROO_OBJCOPY llvm-objcopy HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}")
+if(TAROO_OBJCOPY)
+    foreach(elf IN ITEMS sample-x64 sample-a64 sample-x64-relr)
+        add_custom_command(OUTPUT "${_fixture_dir}/${elf}-nosections.so"
+            COMMAND "${TAROO_OBJCOPY}" --strip-sections "${_fixture_dir}/${elf}.so"
+                    "${_fixture_dir}/${elf}-nosections.so"
+            DEPENDS "${_fixture_dir}/${elf}.so"
+            COMMENT "Building fixture ${elf}-nosections.so"
+            VERBATIM)
+        list(APPEND _fixtures "${_fixture_dir}/${elf}-nosections.so")
+    endforeach()
+endif()
+# mingw_static.c: GNU toolchain symbol table shapes, only when MinGW GCC is
+# installed (Loader.MingwStaticFunctionsAreSymbols skips otherwise).
+find_program(TAROO_MINGW_GCC x86_64-w64-mingw32-gcc)
+if(TAROO_MINGW_GCC)
+    add_custom_command(OUTPUT "${_fixture_dir}/mingw_static-x64.dll"
+        COMMAND "${TAROO_MINGW_GCC}" -O1 -shared -nostdlib -o "${_fixture_dir}/mingw_static-x64.dll"
+                "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mingw_static.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mingw_static.c"
+        COMMENT "Building fixture mingw_static-x64.dll"
+        VERBATIM)
+    list(APPEND _fixtures "${_fixture_dir}/mingw_static-x64.dll")
+endif()
 add_custom_command(OUTPUT "${_fixture_dir}/sample-fat.dylib"
     COMMAND "${TAROO_LIPO}" -create "${_fixture_dir}/sample-x64.dylib"
             "${_fixture_dir}/sample-a64.dylib" -output "${_fixture_dir}/sample-fat.dylib"
