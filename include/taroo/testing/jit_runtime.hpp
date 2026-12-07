@@ -64,8 +64,9 @@ struct JitMemory {
 };
 
 // A deterministic host model of the opaque intrinsics tests can compare
-// (x86.cpuid, x86.xgetbv): one 64-bit limb per argument and result. Shared by
-// the JIT runtime and the difftest's reference machine so both sides agree.
+// (x86.cpuid, x86.xgetbv, aarch64.fp.round.controls): one 64-bit limb per
+// argument and result. Shared by the JIT runtime and the difftest's reference
+// machine so both sides agree.
 // False for intrinsics without a model.
 bool has_opaque_model(std::string_view name);
 bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,

@@ -118,7 +118,7 @@ void rt_opaque(void *, void *mem, const char *name, const void *args, void *resu
         return;
     }
     // Limb counts of the modelled signatures: cpuid(i32, i32) -> 4 x i32,
-    // xgetbv(i32) -> i64.
+    // xgetbv(i32) -> i64, aarch64.fp.round.controls(i32) -> i3.
     std::size_t arg_count = op == "x86.cpuid" ? 2 : 1;
     std::size_t result_count = op == "x86.cpuid" ? 4 : 1;
     emulate_opaque(op, std::span(static_cast<const std::uint64_t *>(args), arg_count),
@@ -186,7 +186,9 @@ std::size_t rt_wcslen16(const char16_t *s) {
 
 } // namespace
 
-bool has_opaque_model(std::string_view name) { return name == "x86.cpuid" || name == "x86.xgetbv"; }
+bool has_opaque_model(std::string_view name) {
+    return name == "x86.cpuid" || name == "x86.xgetbv" || name == "aarch64.fp.round.controls";
+}
 
 bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,
                     std::span<std::uint64_t> results) {
@@ -208,6 +210,13 @@ bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,
     if (name == "x86.xgetbv" && !args.empty() && !results.empty()) {
         // XCR0 = x87 | SSE | AVX; other XCRs zero.
         results[0] = static_cast<std::uint32_t>(args[0]) == 0 ? 7 : 0;
+        return true;
+    }
+    if (name == "aarch64.fp.round.controls" && !args.empty() && !results.empty()) {
+        // The effective FPCR AH / merging / FIZ controls (bits 0-2). The
+        // modelled AArch64 CPU lacks FEAT_AFP, so they all read as zero
+        // whatever FPCR holds (Architectura's arm64::fp_round::controls).
+        results[0] = 0;
         return true;
     }
     return false;

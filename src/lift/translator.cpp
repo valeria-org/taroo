@@ -24,6 +24,7 @@
 #include <llvm/Support/ModRef.h>
 
 #include <array>
+#include <bit>
 #include <format>
 
 namespace taroo::lift {
@@ -979,6 +980,33 @@ struct FragmentTranslator::Impl {
     }
 
     // ── memory nodes ──
+    // AArch64 ordered accesses (LDAR/STLR, LDAPR, LDLAR/STLLR, LDAP1/STL1)
+    // carry a guest-defined atomicity policy: whether a misaligned one faults
+    // depends on FEAT_LSE2 and the alignment controls. taroo lifts for the
+    // same baseline as archsem's reference machine, without LSE2, where every
+    // misaligned ordered access raises an alignment fault. Plain and pair
+    // accesses (unordered) never fault for alignment there.
+    void check_ordered_alignment(const Node &n, std::size_t index, llvm::Value *addr) {
+        if (file.arch() != Arch::AArch64) return;
+        auto access = fragment.memory_access(index);
+        if (!access || access->atomicity() != archsem::Atomicity::Other) return;
+        switch (access->ordering()) {
+        case archsem::MemoryOrder::NotApplicable:
+        case archsem::MemoryOrder::Unordered:
+        case archsem::MemoryOrder::Relaxed: return;
+        default: break;
+        }
+        const unsigned bits = n.memory().data_bits();
+        if (bits <= 8 || bits > 128 || !std::has_single_bit(bits)) return;
+        llvm::Value *misaligned = b.CreateICmpNE(b.CreateAnd(addr, b.getInt64(bits / 8 - 1)), b.getInt64(0));
+        llvm::Function *fn = b.GetInsertBlock()->getParent();
+        auto *cont = llvm::BasicBlock::Create(ctx(), "aligned", fn);
+        b.CreateCondBr(misaligned,
+                       fault_block(bits == 128 ? "aarch64.ordered_simd.alignment" : "aarch64.ordered_gpr.alignment"),
+                       cont);
+        b.SetInsertPoint(cont);
+    }
+
     // A load that only happens when its condition holds; 0 otherwise.
     Result<llvm::Value *> load_if(const Node &n) {
         auto ops = inputs<2>(n); // address, condition
@@ -998,13 +1026,15 @@ struct FragmentTranslator::Impl {
         return phi;
     }
 
-    Result<void> store_node(const Node &n) {
+    Result<void> store_node(const Node &n, std::size_t index) {
         auto ops = inputs<2>(n); // address, value
         if (!ops) return std::unexpected(ops.error());
         llvm::Value *a = (*ops)[0], *v = (*ops)[1];
         unsigned bits = n.memory().data_bits();
         if (n.kind() == NodeKind::Store) {
-            store(address(a), v, bits);
+            llvm::Value *addr = address(a);
+            check_ordered_alignment(n, index, addr);
+            store(addr, v, bits);
             return {};
         }
         auto c = in(n, 2); // StoreCond: the condition
@@ -1168,11 +1198,13 @@ struct FragmentTranslator::Impl {
         case NodeKind::Load: {
             auto a = in(n, 0);
             if (!a) return std::unexpected(a.error());
-            return set(load(address(*a), n.memory().data_bits()));
+            llvm::Value *addr = address(*a);
+            check_ordered_alignment(n, index, addr);
+            return set(load(addr, n.memory().data_bits()));
         }
         case NodeKind::LoadCond: return set(load_if(n));
         case NodeKind::Store:
-        case NodeKind::StoreCond: return store_node(n);
+        case NodeKind::StoreCond: return store_node(n, index);
         case NodeKind::FpBinOp:
         case NodeKind::FpFma: return fp_node(n, index);
         case NodeKind::FpFmaStatus:
