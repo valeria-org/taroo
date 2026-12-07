@@ -1,7 +1,11 @@
 #pragma once
 
 // Facts derived from a lifted, optimized program module: cross-references,
-// the call graph, stack-pointer deltas and frame sizes, and strings.
+// the call graph, stack-pointer deltas and frame sizes, strings, native
+// signatures and their calling-convention conformance, and recognized
+// runtime helpers. analyze() builds them; export.hpp turns them into JSON /
+// DOT, the CLI prints them, and clean.hpp uses the frame sizes and
+// signatures to build native-callable modules.
 
 #include "taroo/analysis/signature.hpp"
 #include "taroo/discover/program.hpp"
@@ -11,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace llvm {
@@ -19,9 +24,12 @@ class Module;
 
 namespace taroo::analysis {
 
+// How an instruction refers to an address: calls or jumps to it, reads or
+// writes guest memory there, or uses it as a constant.
 enum class XrefKind { Call, Jump, Read, Write, Address };
 std::string_view to_string(XrefKind kind) noexcept;
 
+// A cross-reference from an instruction to an address.
 struct Xref {
     std::uint64_t from = 0; // instruction address (0 if unknown)
     std::uint64_t to = 0;
@@ -32,6 +40,7 @@ struct Xref {
     friend auto operator<=>(const Xref &, const Xref &) = default;
 };
 
+// Everything analyze() learns about one lifted function.
 struct FunctionFacts {
     std::uint64_t entry = 0;
     std::string name;
@@ -41,7 +50,8 @@ struct FunctionFacts {
     // Stack pointer at the function's returns minus at entry (x86-64: +8
     // for a plain `ret`), when every return agrees.
     std::optional<std::int64_t> sp_delta;
-    // Deepest stack access below the entry stack pointer, in bytes.
+    // Deepest stack access below the entry stack pointer, in bytes (through
+    // the stack pointer or a frame pointer).
     std::int64_t frame_bytes = 0;
     // Stack slots: offset from the entry stack pointer → accesses.
     struct StackSlot {
@@ -71,12 +81,14 @@ struct FunctionFacts {
     std::vector<Xref> xrefs;
 };
 
+// A string found in the image's data.
 struct StringInfo {
     std::uint64_t address = 0;
     std::string text; // UTF-8
     bool wide = false; // found as UTF-16LE
 };
 
+// The facts of a whole program, by function entry.
 struct ProgramFacts {
     std::map<std::uint64_t, FunctionFacts> functions;
     // Imports' prototypes from their call sites ("import.X" → signature),
@@ -87,11 +99,13 @@ struct ProgramFacts {
     // Every xref, indexed by target.
     std::multimap<std::uint64_t, Xref> xrefs_to;
 
+    // Functions with a call or jump xref to `entry`.
     std::set<std::uint64_t> callers(std::uint64_t entry) const;
 };
 
 // Printable ASCII / UTF-16LE runs of at least `min_length` characters in
-// non-executable mapped data.
+// non-executable mapped data, ending in a NUL or the segment's end, sorted
+// by address.
 std::vector<StringInfo> find_strings(const image::BinaryImage &image, std::size_t min_length = 4);
 
 // "stack probe", "CFG dispatch", "delay-load thunk" (empty for None).
