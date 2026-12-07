@@ -228,9 +228,6 @@ TEST(FunctionChunks, ChainedUnwindChunkStaysInItsFunction) {
     EXPECT_TRUE(info->tail_targets.contains(*other));
 }
 
-// Closure check: a jump-table bound that held on the incomplete CFG (the
-// range check dominated the jump) is dropped once another resolved table
-// adds an edge into the jump's block; the other table stays resolved.
 // Table-extent scanning (opt-in) resolves a control-flow-flattening
 // dispatcher whose index is opaque: the default bounded methods find only
 // the first state, extent scanning reads the table to its end. It stays off
@@ -255,6 +252,9 @@ TEST(JumpTableClosure, ExtentScanResolvesFlatteningDispatcher) {
     EXPECT_EQ(biggest(on), 4u);    // the whole four-state table
 }
 
+// Closure check: a jump-table bound that held on the incomplete CFG (the
+// range check dominated the jump) is dropped once another resolved table
+// adds an edge into the jump's block; the other table stays resolved.
 TEST(JumpTableClosure, StaleBoundIsDropped) {
     image::BinaryImage img = load_fixture("stale_bound-x64.dll");
     auto entry = address_of(img, "stale");
@@ -269,4 +269,15 @@ TEST(JumpTableClosure, StaleBoundIsDropped) {
     ASSERT_TRUE(info->jump_tables.contains(table2));
     EXPECT_EQ(info->jump_tables.at(table2).size(), 2u);
     EXPECT_TRUE(info->closure_stable);
+}
+
+// Noreturn imports match by their exact name (PE / ELF keep the C name's own
+// underscores) or with the one '_' Mach-O prepends removed.
+TEST(NoreturnImports, MatchesExactAndMachOUnderscoredNames) {
+    for (const char *name : {"exit", "_exit", "__exit", "_Exit", "abort", "_abort", "_CxxThrowException",
+                             "_invalid_parameter_noinfo_noreturn", "_amsg_exit", "__cxa_throw", "___cxa_throw",
+                             "___stack_chk_fail", "ExitProcess", "_longjmp"})
+        EXPECT_TRUE(discover::is_noreturn_import(name)) << name;
+    for (const char *name : {"printf", "_printf", "CxxThrowException", "Exit", "", "_"})
+        EXPECT_FALSE(discover::is_noreturn_import(name)) << name;
 }
