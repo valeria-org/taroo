@@ -1,3 +1,27 @@
+// Jump-table resolution: which addresses can an indirect jump reach?
+//
+// The function is translated to LLVM IR with every indirect jump marked by a
+// `__jump_site(site, target)` call, and optimized at O2. For each marker:
+//   1. Slice: the target expression is followed backwards to its single
+//      input (the leaf): a load of a State field (a register at entry) or a
+//      phi. Anything else (a non-State load, an opaque call) gives up.
+//   2. Candidates: values on the way from the leaf to the target whose
+//      unsigned range is small, from the value itself (masks, extensions)
+//      and the dominating branch conditions (the switch's range check).
+//   3. Enumeration: for each value of the smallest candidate's range that
+//      the guards let through, the target is evaluated concretely
+//      (Evaluator), reading table entries from the image. If every result
+//      is executable code, the site is resolved.
+//   4. Classification: a table whose every entry is a relocated 64-bit
+//      pointer is a table of functions (tail calls), otherwise a jump table
+//      of this function's blocks.
+// Two fallbacks follow: the opt-in, unsound table-extent scan, and the single
+// constant target (GOT / IAT jumps).
+//
+// Debugging: TAROO_DUMP_JUMP_TABLES=1 prints the optimized module (or why
+// translation failed); TAROO_TRACE_JUMPS prints each site's slice and
+// extent-scan results. Both go to stderr.
+
 #include "taroo/discover/jump_tables.hpp"
 
 #include "taroo/lift/function.hpp"
@@ -6,40 +30,95 @@
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/state.hpp"
 
-#include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/ConstantFolding.h>
-#include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Analysis/ValueTracking.h>
-#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LLVMContext.h>
-#include <llvm/Support/KnownBits.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/PassManager.h>
-#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/KnownBits.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
-#include <format>
 #include <cstdio>
 #include <cstdlib>
-#include <llvm/Support/raw_ostream.h>
+#include <cstring>
+#include <format>
+#include <map>
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace taroo::discover {
 namespace {
+
+// Debug output switches, read from the environment once.
+struct DebugFlags {
+    bool dump = false;  // TAROO_DUMP_JUMP_TABLES (non-empty): print the optimized module
+    bool trace = false; // TAROO_TRACE_JUMPS (set): print each site's slice and extent scan
+};
+
+const DebugFlags &debug_flags() {
+    static const DebugFlags flags = [] {
+        DebugFlags out;
+        const char *dump = std::getenv("TAROO_DUMP_JUMP_TABLES");
+        out.dump = dump != nullptr && *dump != '\0';
+        out.trace = std::getenv("TAROO_TRACE_JUMPS") != nullptr;
+        return out;
+    }();
+    return flags;
+}
+
+// A domain at most this large is enumerated value by value and filtered by
+// the dominating guards even when it exceeds max_cases (a range check of an
+// odd shape, e.g. `x == 124 || x - 10 <u 114`, on a 16-bit index).
+constexpr std::uint64_t kMaxFilteredDomain = 1u << 16;
+// Recursion limit for low_bits_equal's walk over two expressions.
+constexpr int kMaxLowBitsDepth = 8;
+// Recursion limit for FastProgram's compilation of a condition.
+constexpr int kMaxFastProgramDepth = 64;
+
+// The run-time value of a relocated 64-bit pointer slot (a GOT entry, a
+// pointer table in a PIE), if `slot` is one.
+std::optional<std::uint64_t> relocated_pointer(const image::BinaryImage &image, std::uint64_t slot) {
+    auto it = std::ranges::lower_bound(image.pointers(), slot, {}, &std::pair<std::uint64_t, std::uint64_t>::first);
+    if (it == image.pointers().end() || it->first != slot) return std::nullopt;
+    return it->second;
+}
+
+// A conditional branch's condition, with the outcome that leads on.
+using Guard = std::pair<llvm::Value *, bool>;
+
+// The conditions of the conditional branches that dominate `block` through
+// exactly one of their edges, nearest first, with the outcome on that edge.
+std::vector<Guard> dominating_conditions(llvm::BasicBlock *block, llvm::DominatorTree &dt) {
+    std::vector<Guard> out;
+    for (llvm::DomTreeNode *node = dt.getNode(block); node != nullptr && node->getIDom() != nullptr;
+         node = node->getIDom()) {
+        llvm::BasicBlock *dom = node->getIDom()->getBlock();
+        auto *branch = llvm::dyn_cast<llvm::BranchInst>(dom->getTerminator());
+        if (branch == nullptr || !branch->isConditional()) continue;
+        bool via_true = dt.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(0)), block);
+        bool via_false = dt.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(1)), block);
+        if (via_true != via_false) out.emplace_back(branch->getCondition(), via_true);
+    }
+    return out;
+}
 
 // The single input a jump target depends on: a load from the function's
 // State argument (a register at entry), or a value the function computes
 // that does not fold (a phi of several paths' indices, say).
 struct Slice {
-    llvm::Instruction *leaf = nullptr;
-    bool ok = true;
+    llvm::Instruction *leaf = nullptr; // null: the target depends on no input
+    bool ok = true;                    // false: some input is not a State field
 };
 
+// Whether `call` is the lifter's guest-memory read helper; `bits` receives
+// its width.
 bool is_guest_read(const llvm::CallInst *call, unsigned *bits) {
     const llvm::Function *callee = call->getCalledFunction();
     if (callee == nullptr) return false;
@@ -52,6 +131,8 @@ bool is_guest_read(const llvm::CallInst *call, unsigned *bits) {
     return false;
 }
 
+// Follows `v` backwards through side-effect-free computation and guest reads
+// (table loads), recording its input in `slice`.
 void collect(llvm::Value *v, llvm::Argument *state, Slice &slice, std::set<llvm::Value *> &seen) {
     if (!slice.ok || !seen.insert(v).second) return;
     if (llvm::isa<llvm::Constant>(v)) return;
@@ -101,12 +182,16 @@ void collect(llvm::Value *v, llvm::Argument *state, Slice &slice, std::set<llvm:
     for (llvm::Value *op : inst->operands()) collect(op, state, slice, seen);
 }
 
-// Concrete evaluation of the target expression with the leaf fixed.
+// Concrete evaluation of the target expression with the leaf fixed: IR is
+// constant-folded, guest reads come from the image (relocated pointer slots
+// read as their relocated value), and every read is recorded.
 class Evaluator {
 public:
     Evaluator(const llvm::DataLayout &layout, const image::BinaryImage &image, llvm::Instruction *leaf)
         : layout_(layout), image_(image), leaf_(leaf) {}
 
+    // `v` with the leaf (and every load of the leaf's field) set to
+    // `leaf_value`; null when it does not fold to a constant.
     llvm::Constant *eval(llvm::Value *v, llvm::Constant *leaf_value) {
         memo_.clear();
         last_reads_.clear();
@@ -125,7 +210,8 @@ public:
 
     // Guest addresses read by all evaluations so far (with their widths).
     const std::set<std::pair<std::uint64_t, unsigned>> &reads() const { return reads_; }
-    // Guest addresses read by the most recent eval() only.
+    // Guest addresses read since the most recent eval() began (eval_pinned()
+    // calls after it add to the set).
     const std::set<std::pair<std::uint64_t, unsigned>> &last_reads() const { return last_reads_; }
 
 private:
@@ -159,11 +245,8 @@ private:
                 std::memcpy(&raw, buffer, bits / 8);
                 // A relocated pointer slot (GOT entry, pointer table in a PIE)
                 // holds its relocated value at run time, not the file's bytes.
-                if (bits == 64) {
-                    auto slot = std::ranges::lower_bound(image_.pointers(), at, {},
-                                                         &std::pair<std::uint64_t, std::uint64_t>::first);
-                    if (slot != image_.pointers().end() && slot->first == at) raw = slot->second;
-                }
+                if (bits == 64)
+                    if (auto relocated = relocated_pointer(image_, at)) raw = *relocated;
                 return llvm::ConstantInt::get(call->getType(), raw);
             }
             if (llvm::Function *fn = call->getCalledFunction()) {
@@ -198,51 +281,32 @@ private:
     std::set<std::pair<std::uint64_t, unsigned>> last_reads_;
 };
 
-// A value derived from the leaf by operations that keep low bits (trunc,
-// zext, and-with-constant), with the leaf value that makes it `b`.
-struct Bounded {
-    llvm::Value *value;
-    enum { Same, Trunc, Mask } kind;
-};
-
-std::vector<Bounded> bounded_candidates(llvm::Instruction *leaf) {
-    std::vector<Bounded> out{{leaf, Bounded::Same}};
-    std::vector<llvm::Value *> work{leaf};
+// The leaf, and the values derived from it by operations that keep its low
+// bits (trunc, zext, and-with-constant, transitively: trunc(and(x)) too).
+// Setting the leaf to a value `b` makes such a value `b` as well, as long as
+// `b` fits it, so they are enumerated by assigning the leaf.
+std::vector<llvm::Value *> low_bits_values(llvm::Instruction *leaf) {
+    std::vector<llvm::Value *> out{leaf};
     std::set<llvm::Value *> seen{leaf};
-    auto consider = [&](llvm::Value *from) {
-        for (llvm::User *user : from->users()) {
+    for (std::size_t i = 0; i < out.size(); ++i)
+        for (llvm::User *user : out[i]->users()) {
             auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
             if (inst == nullptr || !seen.insert(inst).second) continue;
-            if (llvm::isa<llvm::TruncInst>(inst)) {
-                out.push_back({inst, Bounded::Trunc});
-                work.push_back(inst);
-            } else if (inst->getOpcode() == llvm::Instruction::And &&
-                       llvm::isa<llvm::ConstantInt>(inst->getOperand(1))) {
-                out.push_back({inst, Bounded::Mask});
-                work.push_back(inst);
-            } else if (llvm::isa<llvm::ZExtInst>(inst)) {
-                out.push_back({inst, Bounded::Mask});
-                work.push_back(inst);
-            }
+            bool keeps_low_bits = llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
+                                  (inst->getOpcode() == llvm::Instruction::And &&
+                                   llvm::isa<llvm::ConstantInt>(inst->getOperand(1)));
+            if (keeps_low_bits) out.push_back(inst);
         }
-    };
-    // Only one level of the chain from the leaf is followed per step, but
-    // chains like trunc(and(x)) are reached transitively.
-    for (std::size_t i = 0; i < work.size(); ++i) consider(work[i]);
-    // Also the leaf's other loads of the same field.
     return out;
 }
 
-// The unsigned range of `value` at `at`: what the value itself implies
-// (masks, extensions) intersected with the conditions of the conditional
-// branches that dominate `at` (the switch's range check).
 // Whether the low bits of `wide` are `narrow` (narrow's width): the same
 // computation on the low bits — a truncation of it, or the same add / sub /
 // and / or / xor / mul / shl with truncated constants. (InstCombine keeps a
 // 32-bit `lea eax, [rcx-2]` compared as `trunc(x) - 2 <u 18` apart from the
 // zero-extended index `(x - 2) & 0xffffffff` it feeds the table.)
 bool low_bits_equal(const llvm::Value *wide, const llvm::Value *narrow, int depth = 0) {
-    if (depth > 8) return false;
+    if (depth > kMaxLowBitsDepth) return false;
     unsigned bits = narrow->getType()->getIntegerBitWidth();
     if (const auto *trunc = llvm::dyn_cast<llvm::TruncInst>(narrow)) {
         const llvm::Value *source = trunc->getOperand(0);
@@ -296,37 +360,31 @@ bool zext_of(const llvm::Value *value, const llvm::Value *narrow) {
     return m != nullptr && m->getValue().isMask(bits) && low_bits_equal(mask->getOperand(0), narrow);
 }
 
-llvm::ConstantRange bound(llvm::Value *value, llvm::Instruction *at, llvm::DominatorTree &dt) {
+// The unsigned range of `value` where `guards` hold: what the value itself
+// implies (masks, extensions) intersected with the guards that compare it,
+// or a narrower value it zero-extends, against a constant (the switch's
+// range check).
+llvm::ConstantRange bound(llvm::Value *value, const std::vector<Guard> &guards) {
     llvm::ConstantRange range = llvm::computeConstantRange(value, /*ForSigned=*/false);
-    llvm::BasicBlock *block = at->getParent();
-    llvm::DomTreeNode *node = dt.getNode(block);
-    while (node != nullptr && node->getIDom() != nullptr) {
-        llvm::BasicBlock *dom = node->getIDom()->getBlock();
-        auto *branch = llvm::dyn_cast<llvm::BranchInst>(dom->getTerminator());
-        if (branch != nullptr && branch->isConditional()) {
-            bool via_true = dt.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(0)), block);
-            bool via_false = dt.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(1)), block);
-            auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
-            if (via_true != via_false && cmp != nullptr) {
-                llvm::CmpInst::Predicate pred = via_true ? cmp->getPredicate() : cmp->getInversePredicate();
-                llvm::Value *lhs = cmp->getOperand(0);
-                llvm::Value *rhs = cmp->getOperand(1);
-                if (lhs != value && rhs == value) {
-                    std::swap(lhs, rhs);
-                    pred = llvm::CmpInst::getSwappedPredicate(pred);
-                }
-                if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs); lhs == value && constant)
-                    range = range.intersectWith(
-                        llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue())));
-                // A check on a narrower value this one zero-extends (an
-                // unsigned compare: the range carries over).
-                else if (constant && llvm::ICmpInst::isUnsigned(pred) && zext_of(value, lhs))
-                    range = range.intersectWith(
-                        llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue()))
-                            .zeroExtend(value->getType()->getIntegerBitWidth()));
-            }
+    for (const auto &[condition, holds] : guards) {
+        auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition);
+        if (cmp == nullptr) continue;
+        llvm::CmpInst::Predicate pred = holds ? cmp->getPredicate() : cmp->getInversePredicate();
+        llvm::Value *lhs = cmp->getOperand(0);
+        llvm::Value *rhs = cmp->getOperand(1);
+        if (lhs != value && rhs == value) {
+            std::swap(lhs, rhs);
+            pred = llvm::CmpInst::getSwappedPredicate(pred);
         }
-        node = node->getIDom();
+        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs); lhs == value && constant)
+            range = range.intersectWith(
+                llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue())));
+        // A check on a narrower value this one zero-extends (an unsigned
+        // compare: the range carries over).
+        else if (constant && llvm::ICmpInst::isUnsigned(pred) && zext_of(value, lhs))
+            range = range.intersectWith(
+                llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue()))
+                    .zeroExtend(value->getType()->getIntegerBitWidth()));
     }
     return range;
 }
@@ -413,7 +471,7 @@ private:
 
     std::optional<int> slot(llvm::Value *v, int depth) {
         if (auto it = index_.find(v); it != index_.end()) return it->second;
-        if (depth > 64 || !v->getType()->isIntegerTy()) return std::nullopt;
+        if (depth > kMaxFastProgramDepth || !v->getType()->isIntegerTy()) return std::nullopt;
         Op op;
         op.bits = v->getType()->getIntegerBitWidth();
         auto operand = [&](llvm::Value *in, int &into) {
@@ -468,23 +526,303 @@ private:
     std::vector<bool> valid_;
 };
 
+// Whether every guest read `evaluator` made is of a relocated 64-bit pointer:
+// the entries of a table of code pointers (function-pointer table, GOT / PLT
+// slot), whose targets are other functions, not blocks of this one.
+bool reads_only_code_pointers(const Evaluator &evaluator, const image::BinaryImage &image) {
+    if (evaluator.reads().empty()) return false;
+    for (const auto &[address, bits] : evaluator.reads())
+        if (bits != 64 || !relocated_pointer(image, address)) return false;
+    return true;
+}
+
+// The targets of one resolved site, and whether they came from a table of
+// code pointers (tail calls) rather than a jump table.
+struct Resolution {
+    std::vector<std::uint64_t> targets;
+    bool pointer_table = false;
+};
+
+void record(ResolvedJumps &result, std::uint64_t site, Resolution resolution) {
+    (resolution.pointer_table ? result.tail_calls : result.tables)[site] = std::move(resolution.targets);
+}
+
+// What resolving one jump works with.
+struct Site {
+    std::uint64_t address = 0;          // the jump instruction
+    llvm::Value *target = nullptr;      // the target expression
+    Slice slice;                        // the target's input
+    std::vector<Guard> guards;          // conditions on the way to the jump
+};
+
+// A value whose small range bounds the jump's index.
+struct Candidate {
+    llvm::Value *value;
+    // false: enumerated by assigning the leaf (a low_bits_values() value);
+    // true: pinned itself in the evaluation (any other value of the target).
+    bool pinned;
+    llvm::ConstantRange range;
+};
+
+// The bounded values to enumerate, smallest range first. Candidates come
+// only from a State-field input: values derived from it that keep its low
+// bits (evaluated by fixing the input), and any bounded value inside the
+// target (evaluated with that value pinned, e.g. an index InstCombine turned
+// into `and (shl x, 2), 4`). Without an input the target is a constant
+// expression or an opaque memory-indexed table (left to the extent scan and
+// the constant fallback).
+std::vector<Candidate> gather_candidates(const Site &site, const JumpTableOptions &options) {
+    std::vector<Candidate> candidates;
+    const Slice &slice = site.slice;
+    if (slice.leaf == nullptr) return candidates;
+    auto consider = [&](llvm::Value *value, bool pinned) {
+        if (!value->getType()->isIntegerTy() || value->getType()->getIntegerBitWidth() > 64) return;
+        llvm::ConstantRange range = bound(value, site.guards);
+        if (range.isFullSet() || range.isEmptySet() || range.isWrappedSet()) return;
+        std::uint64_t size = (range.getUpper() - range.getLower()).getLimitedValue();
+        if (size > options.max_cases && (site.guards.empty() || size > kMaxFilteredDomain)) return;
+        candidates.push_back({value, pinned, range});
+    };
+
+    // The values the target is computed from, in walk order.
+    std::vector<llvm::Instruction *> operands;
+    std::set<llvm::Value *> visited;
+    std::vector<llvm::Value *> work{site.target};
+    while (!work.empty()) {
+        llvm::Value *v = work.back();
+        work.pop_back();
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
+        if (inst == nullptr || !visited.insert(inst).second || inst == slice.leaf) continue;
+        if (inst != site.target) operands.push_back(inst);
+        for (llvm::Value *op : inst->operands()) work.push_back(op);
+    }
+    // A value derived from the leaf counts only if the target is computed
+    // from it: an unrelated `x & 3` elsewhere in the function would otherwise
+    // enumerate just four leaf values and resolve the switch to a subset of
+    // its cases.
+    for (llvm::Value *value : low_bits_values(slice.leaf))
+        if (value == slice.leaf || visited.contains(value)) consider(value, false);
+    for (llvm::Instruction *inst : operands) consider(inst, true);
+
+    std::ranges::stable_sort(candidates, [](const Candidate &a, const Candidate &b) {
+        return (a.range.getUpper() - a.range.getLower()).ult(b.range.getUpper() - b.range.getLower());
+    });
+    return candidates;
+}
+
+// The values of the candidate's range its known bits allow (`and x, 4` is 0
+// or 4).
+std::vector<llvm::APInt> small_domain(const Candidate &candidate, const llvm::KnownBits &known) {
+    std::vector<llvm::APInt> out;
+    for (llvm::APInt b = candidate.range.getLower(); b != candidate.range.getUpper(); ++b)
+        if ((b & known.Zero) == 0 && (~b & known.One) == 0) out.push_back(b);
+    return out;
+}
+
+// A domain past max_cases: the values its known bits allow that the deciding
+// guards, compiled once to a FastProgram over `input` and run per value, let
+// through. Nullopt when the guards do not compile or more than max_cases
+// values pass.
+std::optional<std::vector<llvm::APInt>> filtered_domain(const Candidate &candidate, const llvm::KnownBits &known,
+                                                        const std::vector<Guard> &deciding, llvm::Value *input,
+                                                        unsigned leaf_bits, std::uint64_t max_cases) {
+    FastProgram program;
+    std::vector<llvm::Value *> conditions;
+    for (const auto &guard : deciding) conditions.push_back(guard.first);
+    if (!program.compile(conditions, input)) return std::nullopt;
+    std::vector<llvm::APInt> out;
+    for (llvm::APInt b = candidate.range.getLower(); b != candidate.range.getUpper(); ++b) {
+        if ((b & known.Zero) != 0 || (~b & known.One) != 0) continue;
+        auto values = program.run(candidate.pinned ? b : b.zextOrTrunc(leaf_bits));
+        bool reaches = true;
+        for (std::size_t i = 0; i < values.size() && reaches; ++i)
+            if (values[i] && values[i]->isOne() != deciding[i].second) reaches = false;
+        if (reaches) out.push_back(b);
+        if (out.size() > max_cases) return std::nullopt;
+    }
+    return out;
+}
+
+// Enumerates the candidate's values that reach the jump and evaluates the
+// target for each. Resolved only when every value gives executable code.
+std::optional<Resolution> try_candidate(const Site &site, const Candidate &candidate,
+                                        const llvm::DataLayout &layout, const image::BinaryImage &image,
+                                        const JumpTableOptions &options) {
+    const Slice &slice = site.slice;
+    Evaluator evaluator(layout, image, slice.leaf);
+    // Unpinned candidates (the only users of leaf_bits) exist only for an
+    // integer leaf: low_bits_values follows trunc / and / zext.
+    unsigned leaf_bits = slice.leaf != nullptr && slice.leaf->getType()->isIntegerTy()
+                             ? slice.leaf->getType()->getIntegerBitWidth()
+                             : 0;
+    auto evaluate_at = [&](llvm::Value *v, const llvm::APInt &b) -> llvm::Constant * {
+        if (candidate.pinned)
+            return evaluator.eval_pinned(v, candidate.value, llvm::ConstantInt::get(candidate.value->getType(), b));
+        // A leaf value that makes the bounded value `b`: the low bits.
+        return evaluator.eval(v, llvm::ConstantInt::get(slice.leaf->getType(), b.zextOrTrunc(leaf_bits)));
+    };
+
+    // The guards this candidate decides (the others filter nothing); a
+    // domain past max_cases is only worth enumerating with one.
+    std::vector<Guard> deciding;
+    for (const Guard &guard : site.guards)
+        if (llvm::isa_and_nonnull<llvm::ConstantInt>(evaluate_at(guard.first, candidate.range.getLower())))
+            deciding.push_back(guard);
+    const bool large = (candidate.range.getUpper() - candidate.range.getLower()).ugt(options.max_cases);
+    if (deciding.empty() && large) return std::nullopt;
+
+    llvm::KnownBits known = llvm::computeKnownBits(candidate.value, layout);
+    std::vector<llvm::APInt> domain;
+    if (large) {
+        llvm::Value *input = candidate.pinned ? candidate.value : static_cast<llvm::Value *>(slice.leaf);
+        auto filtered = filtered_domain(candidate, known, deciding, input, leaf_bits, options.max_cases);
+        if (!filtered) return std::nullopt;
+        domain = std::move(*filtered);
+    } else {
+        domain = small_domain(candidate, known);
+    }
+
+    std::set<std::uint64_t> targets;
+    std::uint64_t feasible = 0;
+    for (const llvm::APInt &b : domain) {
+        // A value a guard rules out never reaches the jump. (A filtered
+        // domain passed FastProgram already; the full evaluation also
+        // decides guards FastProgram could not.)
+        bool reaches = true;
+        for (const auto &[condition, holds] : deciding)
+            if (auto *c = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate_at(condition, b));
+                c != nullptr && c->isOne() != holds) {
+                reaches = false;
+                break;
+            }
+        if (!reaches) continue;
+        if (++feasible > options.max_cases) return std::nullopt;
+        auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate_at(site.target, b));
+        if (out == nullptr || !image.is_executable(out->getZExtValue())) return std::nullopt;
+        targets.insert(out->getZExtValue());
+    }
+    if (targets.empty()) return std::nullopt;
+    return Resolution{{targets.begin(), targets.end()}, reads_only_code_pointers(evaluator, image)};
+}
+
+// The table load of a jump target, with its width: a guest read whose
+// address is not constant (an indexed table access). Its presence means a
+// genuine memory-indexed table, not a constant / GOT jump.
+std::pair<llvm::CallInst *, unsigned> find_table_read(llvm::Value *target) {
+    std::vector<llvm::Value *> work{target};
+    std::set<llvm::Value *> visited;
+    while (!work.empty()) {
+        llvm::Value *v = work.back();
+        work.pop_back();
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
+        if (inst == nullptr || !visited.insert(inst).second) continue;
+        unsigned bits = 0;
+        if (auto *c = llvm::dyn_cast<llvm::CallInst>(inst);
+            c && is_guest_read(c, &bits) && !llvm::isa<llvm::ConstantInt>(c->getArgOperand(1)))
+            return {c, bits};
+        for (llvm::Value *op : inst->operands()) work.push_back(op);
+    }
+    return {nullptr, 0};
+}
+
+// Table-extent scan. Bounding the index statically covers only what is
+// known where the jump is (a flattening dispatcher's index is an opaque loop
+// variable; its known bits may reach only the first few states). Instead read
+// the table memory directly: from the table load's base address, read
+// consecutive slots, computing the target from each entry, until one is not
+// valid code. The table's extent is where its entries stop being code. Only
+// used when the bounded methods left the site unresolved, so a normal switch,
+// already resolved to its exact case set, is never over-extended into an
+// adjacent table of code addresses. Unsound (it assumes the index stays
+// within the table), hence opt-in.
+std::optional<Resolution> extent_scan(const Site &site, llvm::CallInst *table_read, unsigned width,
+                                      const llvm::DataLayout &layout, const image::BinaryImage &image,
+                                      const JumpTableOptions &options) {
+    Evaluator evaluator(layout, image, site.slice.leaf);
+    llvm::Value *addr = table_read->getArgOperand(1);
+    // The table base: the address at index 0 (the leaf and any opaque input
+    // read as 0 / their file bytes). Evaluating the whole target first also
+    // records its reads for the classification below.
+    llvm::Constant *zero = site.slice.leaf ? llvm::Constant::getNullValue(site.slice.leaf->getType()) : nullptr;
+    evaluator.eval(site.target, zero);
+    auto *base = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluator.eval(addr, zero));
+    if (base == nullptr) return std::nullopt;
+    std::uint64_t stride = width / 8;
+    std::set<std::uint64_t> targets;
+    for (std::uint64_t j = 0; j <= options.max_cases; ++j) {
+        std::uint64_t slot = base->getZExtValue() + j * stride;
+        auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+            evaluator.eval_pinned(site.target, addr, llvm::ConstantInt::get(addr->getType(), slot)));
+        if (out == nullptr || !image.is_executable(out->getZExtValue())) break;
+        // The pin must actually route through the table slot.
+        if (evaluator.last_reads().count({slot, width}) == 0) break;
+        targets.insert(out->getZExtValue());
+    }
+    if (targets.size() < 2) return std::nullopt;
+    if (debug_flags().trace)
+        std::fputs(std::format("site 0x{:x}: extent scan found {} targets from base 0x{:x} stride {}\n",
+                               site.address, targets.size(), base->getZExtValue(), stride)
+                       .c_str(),
+                   stderr);
+    return Resolution{{targets.begin(), targets.end()}, reads_only_code_pointers(evaluator, image)};
+}
+
+// A single constant target: a direct or computed jump to one place (a GOT /
+// PLT tail call, or a jump whose only inputs are the image bytes).
+std::optional<Resolution> constant_target(const Site &site, const llvm::DataLayout &layout,
+                                          const image::BinaryImage &image) {
+    Evaluator evaluator(layout, image, nullptr);
+    auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluator.eval(site.target, nullptr));
+    if (out == nullptr || !image.is_executable(out->getZExtValue())) return std::nullopt;
+    return Resolution{{out->getZExtValue()}, reads_only_code_pointers(evaluator, image)};
+}
+
+// The import slot a jump reads its target from (`jmp [__imp_X]`), when the
+// target is exactly that read.
+std::optional<std::uint64_t> import_slot(const Site &site, const image::BinaryImage &image) {
+    if (site.slice.leaf != nullptr) return std::nullopt;
+    auto *read = llvm::dyn_cast<llvm::CallInst>(site.target);
+    if (read == nullptr || !is_guest_read(read, nullptr)) return std::nullopt;
+    auto *slot = llvm::dyn_cast<llvm::ConstantInt>(read->getArgOperand(1));
+    if (slot == nullptr || image.import_at_slot(slot->getZExtValue()) == nullptr) return std::nullopt;
+    return slot->getZExtValue();
+}
+
+void trace_slice(const Site &site) {
+    std::string text;
+    llvm::raw_string_ostream stream(text);
+    site.target->print(stream);
+    std::fputs(std::format("site 0x{:x}: slice {} leaf {} target {}{}", site.address, site.slice.ok,
+                           site.slice.leaf != nullptr, text, '\n')
+                   .c_str(),
+               stderr);
+}
+
 } // namespace
 
 Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
                                           const image::BinaryImage &image, const JumpTargets &known,
                                           const JumpTableOptions &options) {
+    const DebugFlags &debug = debug_flags();
     llvm::LLVMContext context;
     auto module = lift::create_module(context, "jump_tables", image.arch());
     lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
     lift::FunctionOptions fn_options;
+    // Flags dead at calls and returns: their computation does not clutter
+    // the target expressions.
     fn_options.abi_flags_dead = true;
     // Calls stay calls (to declarations): stopping at them would make every
     // jump after a call unreachable.
+    fn_options.stop_at_calls = false;
+    // Each indirect jump calls the __jump_site marker, so its target
+    // expression survives optimization.
     fn_options.mark_indirect_jumps = true;
+    // Sites already resolved become switches, so tables behind them are
+    // reachable.
     fn_options.jump_targets = &known;
     auto fn = lift::translate_function(*module, layout, function, fn_options, "analyze");
     if (!fn) {
-        if (const char *dump = std::getenv("TAROO_DUMP_JUMP_TABLES"); dump && *dump)
+        if (debug.dump)
             std::fputs(("jump tables: translation failed: " + fn.error().message + '\n').c_str(), stderr);
         return std::unexpected(fn.error());
     }
@@ -495,7 +833,7 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
     ResolvedJumps result;
     if (analyzed == nullptr || marker == nullptr) return result;
 
-    if (const char *dump = std::getenv("TAROO_DUMP_JUMP_TABLES"); dump && *dump) {
+    if (debug.dump) {
         std::string text;
         llvm::raw_string_ostream stream(text);
         module->print(stream, nullptr);
@@ -510,271 +848,44 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
         if (call == nullptr || call->getFunction() != analyzed) continue;
         auto *site_constant = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
         if (site_constant == nullptr) continue;
-        std::uint64_t site = site_constant->getZExtValue();
-        llvm::Value *target = call->getArgOperand(1);
-        const bool trace = std::getenv("TAROO_TRACE_JUMPS") != nullptr;
+        Site site;
+        site.address = site_constant->getZExtValue();
+        site.target = call->getArgOperand(1);
 
-        Slice slice;
         std::set<llvm::Value *> seen;
-        collect(target, state, slice, seen);
-        if (trace) {
-            std::string text;
-            llvm::raw_string_ostream stream(text);
-            target->print(stream);
-            std::fputs(std::format("site 0x{:x}: slice {} leaf {} target {}{}", site, slice.ok,
-                                   slice.leaf != nullptr, text, '\n').c_str(),
-                       stderr);
-        }
-        if (!slice.ok) continue;
-
-        auto classify = [&](const Evaluator &evaluator) {
-            // Every table entry a relocated pointer: an array of code
-            // pointers (function-pointer table, GOT/PLT slot), not a jump table.
-            if (evaluator.reads().empty()) return false;
-            for (const auto &[address, bits] : evaluator.reads()) {
-                auto slot = std::ranges::lower_bound(image.pointers(), address, {},
-                                                     &std::pair<std::uint64_t, std::uint64_t>::first);
-                if (bits != 64 || slot == image.pointers().end() || slot->first != address)
-                    return false;
-            }
-            return true;
-        };
+        collect(site.target, state, site.slice, seen);
+        if (debug.trace) trace_slice(site);
+        if (!site.slice.ok) continue;
 
         // A jump through an import slot is a tail call to the import.
-        if (slice.leaf == nullptr)
-            if (auto *read = llvm::dyn_cast<llvm::CallInst>(target); read && is_guest_read(read, nullptr))
-                if (auto *slot = llvm::dyn_cast<llvm::ConstantInt>(read->getArgOperand(1));
-                    slot && image.import_at_slot(slot->getZExtValue())) {
-                    result.import_tail_calls[site] = slot->getZExtValue();
-                    continue;
-                }
+        if (auto slot = import_slot(site, image)) {
+            result.import_tail_calls[site.address] = *slot;
+            continue;
+        }
 
-        // Bounded values, smallest range first: values derived from the
-        // input that keep its low bits (evaluated by fixing the input), and
-        // any other value of the slice (evaluated with that value pinned,
-        // e.g. an index InstCombine turned into `and (shl x, 2), 4`).
-        struct Candidate {
-            llvm::Value *value;
-            bool pinned;
-            llvm::ConstantRange range;
+        // The branch conditions on the way to the jump: they bound the
+        // candidates' ranges and filter the values each enumerates.
+        site.guards = dominating_conditions(call->getParent(), dominators);
+        for (const Candidate &candidate : gather_candidates(site, options))
+            if (auto resolution = try_candidate(site, candidate, data_layout, image, options)) {
+                record(result, site.address, std::move(*resolution));
+                break;
+            }
+
+        auto resolved = [&] {
+            return result.tables.contains(site.address) || result.tail_calls.contains(site.address);
         };
-        std::vector<Candidate> candidates;
-        // The branch conditions on the way to the jump (with the outcome that
-        // leads there): a range check of any shape (`x == 124 || x - 10 <u
-        // 114` on a 16-bit index) filters the values a candidate enumerates.
-        std::vector<std::pair<llvm::Value *, bool>> guards;
-        for (llvm::DomTreeNode *node = dominators.getNode(call->getParent()); node && node->getIDom();
-             node = node->getIDom()) {
-            llvm::BasicBlock *dom = node->getIDom()->getBlock();
-            auto *branch = llvm::dyn_cast<llvm::BranchInst>(dom->getTerminator());
-            if (branch == nullptr || !branch->isConditional()) continue;
-            bool via_true = dominators.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(0)), call->getParent());
-            bool via_false = dominators.dominates(llvm::BasicBlockEdge(dom, branch->getSuccessor(1)), call->getParent());
-            if (via_true != via_false) guards.emplace_back(branch->getCondition(), via_true);
-        }
-        // A domain this small is enumerated and filtered by the guards.
-        constexpr std::uint64_t kFiltered = 1u << 16;
-        auto consider = [&](llvm::Value *value, bool pinned) {
-            if (!value->getType()->isIntegerTy() || value->getType()->getIntegerBitWidth() > 64) return;
-            llvm::ConstantRange range = bound(value, call, dominators);
-            if (range.isFullSet() || range.isEmptySet() || range.isWrappedSet()) return;
-            std::uint64_t size = (range.getUpper() - range.getLower()).getLimitedValue();
-            if (size > options.max_cases && (guards.empty() || size > kFiltered)) return;
-            candidates.push_back({value, pinned, range});
-        };
-        // Candidates come only from a State-field input: values derived from
-        // it that keep its low bits, and any bounded value inside the target
-        // (an index InstCombine turned into `and (shl x, 2), 4`). Without an
-        // input the target is a constant expression or an opaque memory-indexed
-        // table (handled by the extent scan / constant fallback below).
-        if (slice.leaf != nullptr) {
-            // The values the target is computed from, in walk order.
-            std::vector<llvm::Instruction *> operands;
-            std::set<llvm::Value *> visited;
-            std::vector<llvm::Value *> work{target};
-            while (!work.empty()) {
-                llvm::Value *v = work.back();
-                work.pop_back();
-                auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
-                if (inst == nullptr || !visited.insert(inst).second || inst == slice.leaf) continue;
-                if (inst != target) operands.push_back(inst);
-                for (llvm::Value *op : inst->operands()) work.push_back(op);
-            }
-            // A value derived from the leaf counts only if the target is
-            // computed from it: an unrelated `x & 3` elsewhere in the function
-            // would otherwise enumerate just four leaf values and resolve the
-            // switch to a subset of its cases.
-            for (const Bounded &candidate : bounded_candidates(slice.leaf))
-                if (candidate.value == slice.leaf || visited.contains(candidate.value))
-                    consider(candidate.value, false);
-            for (llvm::Instruction *inst : operands) consider(inst, true);
-        }
-        std::ranges::stable_sort(candidates, [](const Candidate &a, const Candidate &b) {
-            return (a.range.getUpper() - a.range.getLower()).ult(b.range.getUpper() - b.range.getLower());
-        });
+        auto [table_read, width] = find_table_read(site.target);
+        if (options.extent_scan && table_read != nullptr && (width == 32 || width == 64) && !resolved())
+            if (auto resolution = extent_scan(site, table_read, width, data_layout, image, options))
+                record(result, site.address, std::move(*resolution));
 
-        for (const Candidate &candidate : candidates) {
-            Evaluator evaluator(data_layout, image, slice.leaf);
-            std::set<std::uint64_t> targets;
-            bool all_valid = true;
-            // Unpinned candidates (the only users of leaf_bits) exist only for
-            // an integer leaf: bounded_candidates follows trunc / and / zext.
-            unsigned leaf_bits = slice.leaf != nullptr && slice.leaf->getType()->isIntegerTy()
-                                     ? slice.leaf->getType()->getIntegerBitWidth()
-                                     : 0;
-            // Only values its known bits allow (`and x, 4` is 0 or 4).
-            llvm::KnownBits known = llvm::computeKnownBits(candidate.value, data_layout);
-            std::uint64_t feasible = 0;
-            auto evaluate_at = [&](llvm::Value *v, const llvm::APInt &b) -> llvm::Constant * {
-                if (candidate.pinned)
-                    return evaluator.eval_pinned(v, candidate.value, llvm::ConstantInt::get(candidate.value->getType(), b));
-                // A leaf value that makes the bounded value `b`: the low bits.
-                return evaluator.eval(v, llvm::ConstantInt::get(slice.leaf->getType(), b.zextOrTrunc(leaf_bits)));
-            };
-            // The guards this candidate decides (the others filter nothing);
-            // a domain past max_cases is only worth enumerating with one.
-            std::vector<std::pair<llvm::Value *, bool>> deciding;
-            for (const auto &guard : guards)
-                if (llvm::isa_and_nonnull<llvm::ConstantInt>(evaluate_at(guard.first, candidate.range.getLower())))
-                    deciding.push_back(guard);
-            const bool large = (candidate.range.getUpper() - candidate.range.getLower()).ugt(options.max_cases);
-            if (deciding.empty() && large) continue;
-            // A large domain: the deciding guards compiled once, run per value;
-            // the values they let through (at most max_cases) are the domain.
-            std::optional<std::vector<llvm::APInt>> domain;
-            if (large) {
-                FastProgram program;
-                std::vector<llvm::Value *> conditions;
-                for (const auto &guard : deciding) conditions.push_back(guard.first);
-                llvm::Value *input = candidate.pinned ? candidate.value : static_cast<llvm::Value *>(slice.leaf);
-                if (!program.compile(conditions, input)) continue;
-                domain.emplace();
-                for (llvm::APInt b = candidate.range.getLower(); b != candidate.range.getUpper(); ++b) {
-                    if ((b & known.Zero) != 0 || (~b & known.One) != 0) continue;
-                    auto values = program.run(candidate.pinned ? b : b.zextOrTrunc(leaf_bits));
-                    bool reaches = true;
-                    for (std::size_t i = 0; i < values.size() && reaches; ++i)
-                        if (values[i] && values[i]->isOne() != deciding[i].second) reaches = false;
-                    if (reaches) domain->push_back(b);
-                    if (domain->size() > options.max_cases) break;
-                }
-                if (domain->size() > options.max_cases) continue;
-            } else {
-                domain.emplace();
-                for (llvm::APInt b = candidate.range.getLower(); b != candidate.range.getUpper(); ++b)
-                    if ((b & known.Zero) == 0 && (~b & known.One) == 0) domain->push_back(b);
-            }
-            for (const llvm::APInt &b : *domain) {
-                auto evaluate = [&](llvm::Value *v) { return evaluate_at(v, b); };
-                // A value a guard rules out never reaches the jump.
-                bool reaches = true;
-                for (const auto &[condition, holds] : deciding)
-                    if (auto *c = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate(condition));
-                        c != nullptr && c->isOne() != holds) {
-                        reaches = false;
-                        break;
-                    }
-                if (!reaches) continue;
-                if (++feasible > options.max_cases) {
-                    all_valid = false;
-                    break;
-                }
-                llvm::Constant *out_value = evaluate(target);
-                auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(out_value);
-                if (out == nullptr || !image.is_executable(out->getZExtValue())) {
-                    all_valid = false;
-                    break;
-                }
-                targets.insert(out->getZExtValue());
-            }
-            if (!all_valid || targets.empty()) continue;
-            std::vector<std::uint64_t> list(targets.begin(), targets.end());
-            (classify(evaluator) ? result.tail_calls : result.tables)[site] = std::move(list);
-            break;
-        }
-
-        // The table load, if any: a guest read whose address is not constant
-        // (an indexed table access). Its presence means this is a genuine
-        // memory-indexed table, not a constant / GOT jump.
-        llvm::CallInst *table_read = nullptr;
-        unsigned width = 0;
-        {
-            std::vector<llvm::Value *> work{target};
-            std::set<llvm::Value *> visited;
-            while (!work.empty()) {
-                llvm::Value *v = work.back();
-                work.pop_back();
-                auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
-                if (inst == nullptr || !visited.insert(inst).second) continue;
-                unsigned bits = 0;
-                if (auto *c = llvm::dyn_cast<llvm::CallInst>(inst); c && is_guest_read(c, &bits) &&
-                                                                    !llvm::isa<llvm::ConstantInt>(c->getArgOperand(1))) {
-                    table_read = c;
-                    width = bits;
-                    break;
-                }
-                for (llvm::Value *op : inst->operands()) work.push_back(op);
-            }
-        }
-
-        // Table-extent scan. Bounding the index statically covers only what
-        // is known where the jump is (a flattening dispatcher's index is an
-        // opaque loop variable; its known bits may reach only the first few
-        // states). Instead read the table memory directly: from the table
-        // load's base address, read consecutive slots — computing the target
-        // from each entry — until one is not valid code. The table's extent is
-        // where its entries stop being code. It runs only when the
-        // conservative bounded methods left the site unresolved (an opaque /
-        // unbounded index, as a flattening dispatcher produces), so a normal
-        // switch — already resolved to its exact case set — is never
-        // over-extended into an adjacent table of valid code addresses. Off by
-        // default: assuming the index stays within the table is unsound.
-        if (options.extent_scan && table_read != nullptr && (width == 32 || width == 64) &&
-            result.tables.count(site) == 0 && result.tail_calls.count(site) == 0) {
-                Evaluator evaluator(data_layout, image, slice.leaf);
-                llvm::Value *addr = table_read->getArgOperand(1);
-                // The table base: the address at index 0 (the leaf and any
-                // opaque input read as 0 / their file bytes).
-                llvm::Constant *zero = slice.leaf ? llvm::Constant::getNullValue(slice.leaf->getType()) : nullptr;
-                evaluator.eval(target, zero);
-                auto *base = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluator.eval(addr, zero));
-                std::uint64_t stride = width / 8;
-                std::set<std::uint64_t> targets;
-                if (base != nullptr) {
-                    for (std::uint64_t j = 0; j <= options.max_cases; ++j) {
-                        std::uint64_t slot = base->getZExtValue() + j * stride;
-                        auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(
-                            evaluator.eval_pinned(target, addr, llvm::ConstantInt::get(addr->getType(), slot)));
-                        if (out == nullptr || !image.is_executable(out->getZExtValue())) break;
-                        // The pin must actually route through the table slot.
-                        if (evaluator.last_reads().count({slot, width}) == 0) break;
-                        targets.insert(out->getZExtValue());
-                    }
-                }
-                if (targets.size() >= 2) {
-                    if (trace)
-                        std::fputs(std::format("site 0x{:x}: extent scan found {} targets from base 0x{:x} stride {}\n",
-                                               site, targets.size(), base->getZExtValue(), stride)
-                                       .c_str(),
-                                   stderr);
-                    (classify(evaluator) ? result.tail_calls : result.tables)[site] =
-                        std::vector<std::uint64_t>(targets.begin(), targets.end());
-                }
-        }
-
-        // A single constant target: a direct or computed jump to one place (a
-        // GOT / PLT tail call, or a jump whose only inputs are the image
-        // bytes). Only for a genuine constant jump — never a memory-indexed
-        // table, whose one entry the file bytes happen to select would be an
-        // incomplete resolution (that stays unresolved for the dispatcher, or
-        // is handled by the extent scan).
-        if (slice.leaf == nullptr && table_read == nullptr && result.tables.count(site) == 0 &&
-            result.tail_calls.count(site) == 0) {
-            Evaluator evaluator(data_layout, image, nullptr);
-            auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluator.eval(target, nullptr));
-            if (out != nullptr && image.is_executable(out->getZExtValue()))
-                (classify(evaluator) ? result.tail_calls : result.tables)[site] = {out->getZExtValue()};
-        }
+        // Only for a genuine constant jump: a memory-indexed table's one entry
+        // that the file bytes happen to select would be an incomplete
+        // resolution (that stays unresolved, or is the extent scan's job).
+        if (site.slice.leaf == nullptr && table_read == nullptr && !resolved())
+            if (auto resolution = constant_target(site, data_layout, image))
+                record(result, site.address, std::move(*resolution));
     }
     return result;
 }
