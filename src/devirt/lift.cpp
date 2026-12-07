@@ -64,6 +64,11 @@ llvm::StringRef runtime_name(std::string_view name) { return {name.data(), name.
 // and real handlers settle in two or three.
 constexpr int kMaxFoldRounds = 8;
 
+// Bytes fetched to translate one native instruction: enough for the longest
+// x86-64 encoding (15 bytes; AArch64 needs 4), rounded up. region.cpp walks
+// with exactly 15; a decoded instruction is never longer than either.
+constexpr std::size_t kInstructionFetchBytes = 16;
+
 // Loads from non-writable image memory read what the image holds: the
 // protector cannot write there, so the bytecode stream is a constant. The
 // runtime read calls are rewritten in place, before anything else runs.
@@ -317,7 +322,7 @@ Result<std::size_t> emit_native_steps(
         b.CreateRet(llvm::ConstantInt::get(i64, kRegionFault));
     });
 
-    std::uint8_t bytes[16] = {};
+    std::uint8_t bytes[kInstructionFetchBytes] = {};
     for (const auto &[address, step] : region.steps) {
         if (!should_emit(address)) continue;
         ++emitted;
@@ -429,7 +434,9 @@ Result<std::size_t> emit_native_steps(
         // the addresses: either arm may be the lower one.
         // The condition is on the edges: a successor is guarded When a value
         // holds or Unless it does. Taking it from there (rather than from the
-        // control node, which x86 leaves unset) also says which arm is which.
+        // control node, which x86 leaves unset) also says which arm is which:
+        // the first guarded successor is the taken arm, and the unguarded one
+        // (or a second guarded one) is the fallthrough.
         llvm::Value *cond = nullptr;
         std::optional<std::uint64_t> taken, fallthrough;
         for (archsem::Successor successor : control.successors()) {
@@ -448,8 +455,6 @@ Result<std::size_t> emit_native_steps(
             if (guard == archsem::Guard::Unless) value = b.CreateNot(value);
             if (cond == nullptr) {
                 cond = value;
-                taken = *to;
-            } else if (!taken) {
                 taken = *to;
             } else {
                 fallthrough = *to;
@@ -559,7 +564,7 @@ Result<detail::NativeRegionAppend> detail::append_native_region(
     // place; no append copies the whole accumulated graph or its map indexes.
     std::map<std::uint64_t, NativeRegionStorage::Shape> new_shapes;
     for (const auto &[at, step] : region.steps) {
-        if (step.address != at || !step.length || step.length > 16)
+        if (step.address != at || !step.length || step.length > kInstructionFetchBytes)
             return make_error(ErrorCode::InvalidArgument, "malformed shared native instruction");
         std::vector<std::uint8_t> encoding(step.length);
         if (!image.read(at, encoding))
@@ -642,6 +647,111 @@ Result<detail::NativeRegionAppend> detail::append_native_region(
     return NativeRegionAppend{fn, selected_entry, *emitted};
 }
 
+namespace {
+
+// The window [low, high) around the concrete stack pointer, or nothing when
+// stack memory is off or the stack pointer is not concrete.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> stack_window_bounds(const lift::StateLayout &layout,
+                                                                           const RegionLiftOptions &options) {
+    if (!options.stack_memory) return std::nullopt;
+    const auto sp = options.concrete.find(layout.registers().stack_pointer());
+    if (sp == options.concrete.end()) return std::nullopt;
+    return std::pair{sp->second - options.stack_below, sp->second + options.stack_above};
+}
+
+// Instructions and distinct addresses a call target may have to count as a
+// small leaf helper worth inlining.
+constexpr std::uint64_t kMaxLeafHelperInstructions = 64;
+
+// For RegionLiftOptions::inline_small_calls: every direct call target of the
+// region that is a small leaf (no calls of its own, every exit a `ret`),
+// lifted raw into its own internal always-inline function, by target.
+Result<std::map<std::uint64_t, llvm::Function *>> lift_leaf_helpers(
+    llvm::Module &module, const lift::StateLayout &layout, const sem::Lifter &lifter,
+    const image::BinaryImage &image, const Region &region, const std::string &fn_name) {
+    std::map<std::uint64_t, llvm::Function *> helpers;
+    std::set<std::uint64_t> inspected;
+    for (const auto &[site, step] : region.steps) {
+        if (!step.synthetic_flow || !step.retained) continue;
+        const auto control = step.retained->fragment->control();
+        if (control.kind() != archsem::ControlKind::Call) continue;
+        const auto successor = control.successor(archsem::SuccessorRole::CallTarget);
+        const auto target = successor ? successor->address() : std::nullopt;
+        if (!target || !inspected.insert(*target).second) continue;
+        RegionOptions limits;
+        limits.max_instructions = limits.max_states = kMaxLeafHelperInstructions;
+        limits.retain_fragments = true;
+        auto helper = recover_region(lifter, image, *target, limits);
+        if (!helper || !helper->complete()) continue;
+        bool leaf = !helper->exits.empty();
+        for (const auto &[at, body] : helper->steps) {
+            auto kind = body.retained->fragment->control().kind();
+            if (kind == archsem::ControlKind::Call) leaf = false;
+            if (auto exit = helper->exits.find(at); exit != helper->exits.end())
+                if (exit->second != RegionExit::Dispatch || kind != archsem::ControlKind::Return) leaf = false;
+        }
+        if (!leaf) continue;
+        RegionLiftOptions raw;
+        raw.optimize = raw.deobfuscate = raw.stack_memory = raw.fold_image_reads = false;
+        auto lifted = lift_region(module, layout, lifter, image, *helper,
+            std::format("{}.helper_{:x}", fn_name, *target), raw);
+        if (!lifted) return std::unexpected(lifted.error());
+        (*lifted)->setLinkage(llvm::GlobalValue::InternalLinkage);
+        (*lifted)->addFnAttr(llvm::Attribute::AlwaysInline);
+        helpers.emplace(*target, *lifted);
+    }
+    return helpers;
+}
+
+// Inline only the native helpers lift_leaf_helpers created, then delete the
+// ones nothing calls any more. A module-wide inliner would also expand typed
+// hardware operations (CPUID, etc.) into generic opaque wrappers and hide
+// their semantics from the raw evaluator.
+std::optional<Error> inline_leaf_helpers(llvm::Function &fn,
+                                         const std::map<std::uint64_t, llvm::Function *> &helpers) {
+    std::vector<llvm::CallInst *> calls;
+    for (auto &block : fn) for (auto &inst : block)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+            for (const auto &[target, helper] : helpers)
+                if (call->getCalledFunction() == helper) calls.push_back(call);
+    for (auto *call : calls) {
+        llvm::InlineFunctionInfo info;
+        auto result = llvm::InlineFunction(*call, info);
+        if (!result.isSuccess())
+            return Error{ErrorCode::InvalidArgument,
+                std::format("native helper inlining failed: {}", result.getFailureReason())};
+    }
+    for (const auto &[target, helper] : helpers)
+        if (helper->use_empty()) helper->eraseFromParent();
+    return std::nullopt;
+}
+
+// Give SROA ownership of the working register file. Direct loads and stores
+// through the external State pointer do not become loop PHIs, so a helper's
+// balanced stack updates otherwise remain memory-backed. Runtime operations
+// receive the working state whenever their native descriptor says they access
+// registers. Copy every field back on each ordinary/fault region exit,
+// including unexpected return targets.
+void localize_state(llvm::Function &fn, const lift::StateLayout &layout) {
+    llvm::Value *state = fn.getArg(0);
+    llvm::IRBuilder<> setup(&fn.getEntryBlock(), fn.getEntryBlock().getFirstInsertionPt());
+    auto *local = setup.CreateAlloca(layout.type(), nullptr, "native.state");
+    state->replaceAllUsesWith(local);
+    const auto registers = static_cast<std::uint32_t>(layout.registers().registers().size());
+    for (std::uint32_t reg = 0; reg < registers; ++reg)
+        setup.CreateStore(setup.CreateLoad(layout.field_type(reg), layout.pointer(setup, state, reg)),
+                          layout.pointer(setup, local, reg));
+    for (auto &block : fn)
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) {
+            llvm::IRBuilder<> finish(ret);
+            for (std::uint32_t reg = 0; reg < registers; ++reg)
+                finish.CreateStore(finish.CreateLoad(layout.field_type(reg), layout.pointer(finish, local, reg)),
+                                   layout.pointer(finish, state, reg));
+        }
+}
+
+} // namespace
+
 Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayout &layout,
                                      const sem::Lifter &lifter, const image::BinaryImage &image,
                                      const Region &region, std::string_view name,
@@ -681,20 +791,6 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
     auto *unreached = llvm::BasicBlock::Create(ctx, "unreached", fn);
     llvm::IRBuilder<>(unreached).CreateRet(llvm::ConstantInt::get(i64, kRegionFault));
 
-    // The stack window, when the stack pointer is one of the concrete
-    // registers: real memory for the slots the handler works on. The alloca
-    // itself is made when the first access is rewritten onto it.
-    bool windowed = false;
-    std::uint64_t stack_low = 0, stack_high = 0;
-    if (options.stack_memory) {
-        const std::uint32_t sp = layout.registers().stack_pointer();
-        if (auto it = options.concrete.find(sp); it != options.concrete.end()) {
-            stack_low = it->second - options.stack_below;
-            stack_high = it->second + options.stack_above;
-            windowed = true;
-        }
-    }
-
     {
         lift::Builder b(entry);
         for (const auto &[reg, value] : options.concrete) {
@@ -707,36 +803,9 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
 
     std::map<std::uint64_t, llvm::Function *> helpers;
     if (options.inline_small_calls) {
-        std::set<std::uint64_t> inspected;
-        for (const auto &[site, step] : region.steps) {
-            if (!step.synthetic_flow || !step.retained) continue;
-            const auto control = step.retained->fragment->control();
-            if (control.kind() != archsem::ControlKind::Call) continue;
-            const auto successor = control.successor(archsem::SuccessorRole::CallTarget);
-            const auto target = successor ? successor->address() : std::nullopt;
-            if (!target || !inspected.insert(*target).second) continue;
-            RegionOptions limits;
-            limits.max_instructions = limits.max_states = 64;
-            limits.retain_fragments = true;
-            auto helper = recover_region(lifter, image, *target, limits);
-            if (!helper || !helper->complete()) continue;
-            bool leaf = !helper->exits.empty();
-            for (const auto &[at, body] : helper->steps) {
-                auto kind = body.retained->fragment->control().kind();
-                if (kind == archsem::ControlKind::Call) leaf = false;
-                if (auto exit = helper->exits.find(at); exit != helper->exits.end())
-                    if (exit->second != RegionExit::Dispatch || kind != archsem::ControlKind::Return) leaf = false;
-            }
-            if (!leaf) continue;
-            RegionLiftOptions raw;
-            raw.optimize = raw.deobfuscate = raw.stack_memory = raw.fold_image_reads = false;
-            auto lifted = lift_region(module, layout, lifter, image, *helper,
-                std::format("{}.helper_{:x}", fn_name, *target), raw);
-            if (!lifted) return fail(lifted.error());
-            (*lifted)->setLinkage(llvm::GlobalValue::InternalLinkage);
-            (*lifted)->addFnAttr(llvm::Attribute::AlwaysInline);
-            helpers.emplace(*target, *lifted);
-        }
+        auto lifted = lift_leaf_helpers(module, layout, lifter, image, region, fn_name);
+        if (!lifted) return fail(lifted.error());
+        helpers = std::move(*lifted);
     }
     if (auto emitted = emit_native_steps(module, layout, lifter, image, region, *fn, unreached,
             options, [&](std::uint64_t at) -> llvm::BasicBlock * {
@@ -745,50 +814,14 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
             },
             [](std::uint64_t) { return true; }, &helpers); !emitted)
         return fail(emitted.error());
-    // Inline only the native helpers we just created. A module-wide inliner
-    // would also expand typed hardware operations (CPUID, etc.) into generic
-    // opaque wrappers and hide their semantics from the raw evaluator.
-    if (!helpers.empty()) {
-        std::vector<llvm::CallInst *> calls;
-        for (auto &block : *fn) for (auto &inst : block)
-            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                for (const auto &[target, helper] : helpers)
-                    if (call->getCalledFunction() == helper) calls.push_back(call);
-        for (auto *call : calls) {
-            llvm::InlineFunctionInfo info;
-            auto result = llvm::InlineFunction(*call, info);
-            if (!result.isSuccess())
-                return fail(Error{ErrorCode::InvalidArgument,
-                    std::format("native helper inlining failed: {}", result.getFailureReason())});
-        }
-        for (const auto &[target, helper] : helpers)
-            if (helper->use_empty()) helper->eraseFromParent();
-    }
+    if (!helpers.empty())
+        if (auto error = inline_leaf_helpers(*fn, helpers)) return fail(std::move(*error));
     if (!options.optimize) {
         if (options.fold_image_reads) fold_image_reads(*fn, image);
         return fn;
     }
-    if (options.inline_small_calls) {
-        // Give SROA ownership of the working register file. Direct loads and
-        // stores through the external State pointer do not become loop PHIs,
-        // so a helper's balanced stack updates otherwise remain memory-backed.
-        // Runtime operations receive the working state whenever their native
-        // descriptor says they access registers. Copy every field back on each
-        // ordinary/fault region exit, including unexpected return targets.
-        llvm::IRBuilder<> setup(&fn->getEntryBlock(), fn->getEntryBlock().getFirstInsertionPt());
-        auto *local = setup.CreateAlloca(layout.type(), nullptr, "native.state");
-        state->replaceAllUsesWith(local);
-        for (std::uint32_t reg = 0; reg < layout.registers().registers().size(); ++reg)
-            setup.CreateStore(setup.CreateLoad(layout.field_type(reg), layout.pointer(setup, state, reg)),
-                              layout.pointer(setup, local, reg));
-        for (auto &block : *fn)
-            if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) {
-                llvm::IRBuilder<> finish(ret);
-                for (std::uint32_t reg = 0; reg < layout.registers().registers().size(); ++reg)
-                    finish.CreateStore(finish.CreateLoad(layout.field_type(reg), layout.pointer(finish, local, reg)),
-                                       layout.pointer(finish, state, reg));
-            }
-    }
+    if (options.inline_small_calls) localize_state(*fn, layout);
+
     // An address is a constant only once the arithmetic that built it has
     // folded, and a rewritten access only forwards once the optimizer runs
     // again -- and each round of forwarding exposes further constants (the
@@ -796,7 +829,7 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
     // optimize, rewrite, and go round until nothing new turns up. `fn` is an
     // external definition, so no optimizer run deletes or renames it.
     std::optional<StackWindow> window;
-    if (windowed) window.emplace(*fn, stack_low, stack_high);
+    if (auto bounds = stack_window_bounds(layout, options)) window.emplace(*fn, bounds->first, bounds->second);
     for (int round = 0; round < kMaxFoldRounds; ++round) {
         lift::optimize(module);
         std::size_t changed = 0;
