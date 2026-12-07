@@ -34,6 +34,13 @@ std::string_view to_string(HandlerScheme scheme) noexcept {
 
 namespace {
 
+// DWARF EH pointer encoding (DW_EH_PE_*) bits above the value format: how
+// the value is applied, and whether it addresses the pointer instead.
+constexpr std::uint8_t kEhApplicationMask = 0x70;
+constexpr std::uint8_t kEhAbsolute = 0x00;   // DW_EH_PE_absptr
+constexpr std::uint8_t kEhPcRelative = 0x10; // DW_EH_PE_pcrel
+constexpr std::uint8_t kEhIndirect = 0x80;   // DW_EH_PE_indirect
+
 // Sequential little-endian reads from the image; `ok` drops on any unmapped
 // byte and stays down.
 class Cursor {
@@ -102,8 +109,18 @@ public:
         case 0x0c: value = take<std::uint64_t>(); break;
         default: return fail();
         }
-        if ((encoding & 0x70) == 0x10) value += field;
-        if ((encoding & 0x80) && ok_) value = image_.read_pointer(value).value_or(0);
+        switch (encoding & kEhApplicationMask) {
+        case kEhAbsolute: break;
+        case kEhPcRelative: value += field; break;
+        // textrel / datarel / funcrel / aligned: not supported, and reading
+        // them as absolute would invent addresses.
+        default: return fail();
+        }
+        if ((encoding & kEhIndirect) && ok_) {
+            auto pointer = image_.read_pointer(value);
+            if (!pointer) return fail();
+            value = *pointer;
+        }
         return value;
     }
 
@@ -205,7 +222,7 @@ public:
         if (!rva) return false;
         // Funclets name their parent's FuncInfo: interpret it once, for the
         // parent (the first entry in address order).
-        if (!seen_.insert(*rva).second) return true;
+        if (seen_.contains(*rva)) return true;
         Cursor c(image_, base_ + *rva);
         std::uint32_t magic = c.u32() & 0x1fffffff;
         if (magic < 0x19930520 || magic > 0x19930522) return false;
@@ -217,6 +234,10 @@ public:
         std::uint32_t ip_map = c.u32();
         if (!c.ok() || max_state < 0 || max_state > 100000 || try_count > 100000 || ip_count > 1000000)
             return false;
+        // Only a valid FuncInfo is remembered: unnamed SEH scope tables are
+        // tried as FH3 first, and their first dword (the scope count) must
+        // not make later tables with the same count look already parsed.
+        seen_.insert(*rva);
 
         for (std::int32_t s = 0; s < max_state && unwind_map != 0; ++s) {
             auto action = image_.read_value<std::int32_t>(base_ + unwind_map + 8ull * s + 4);
