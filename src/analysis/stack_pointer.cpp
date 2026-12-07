@@ -1,3 +1,11 @@
+// The stack-pointer dataflow (see stack_pointer.hpp): the base layer the ABI
+// analyses build on. compute() runs once per function: a forward pass over
+// the blocks in reverse post-order until the SP (and frame-pointer) values
+// at every block entry settle, recording the value each tracked State load
+// sees, the SP at each guest call and at each of the function's returns.
+// offset() then answers for any IR value by following its arithmetic back
+// to such loads. preserves() looks into callees for registers they keep.
+
 #include "taroo/analysis/stack_pointer.hpp"
 
 #include "taroo/lift/runtime.hpp"
@@ -26,6 +34,15 @@ SpValue SpValue::meet(const SpValue &o) const {
 
 namespace {
 
+// Bounds. offset() answers Bottom (unknown) past kMaxOffsetDepth operands;
+// preserves() answers "not preserved" past kMaxPreservesDepth nested
+// callees; compute() stops after kMaxRounds passes over the blocks (loops
+// settle well within them; unsettled values stay as the last pass left them).
+constexpr int kMaxOffsetDepth = 32;
+constexpr int kMaxPreservesDepth = 8;
+constexpr int kMaxRounds = 64;
+
+// Whether `inst` calls the function named `name`.
 bool calls(const llvm::Instruction &inst, std::string_view name) {
     const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
     return call != nullptr && call->getCalledFunction() != nullptr &&
@@ -144,7 +161,7 @@ std::optional<std::size_t> StackPointerAnalysis::tracked_field(const llvm::Value
 SpValue StackPointerAnalysis::offset(const llvm::Value *value) const { return offset(value, 0); }
 
 SpValue StackPointerAnalysis::offset(const llvm::Value *value, int depth) const {
-    if (depth > 32) return SpValue::bottom();
+    if (depth > kMaxOffsetDepth) return SpValue::bottom();
     if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
         // Other registers never hold stack addresses here: storing one there
         // is an escape the promotion checks separately.
@@ -201,7 +218,7 @@ std::optional<std::int64_t> StackPointerAnalysis::known_constant(const llvm::Val
 }
 
 bool StackPointerAnalysis::preserves(const llvm::Function *callee, std::uint64_t field, int depth) const {
-    if (callee == nullptr || callee->isDeclaration() || depth > 8) return false;
+    if (callee == nullptr || callee->isDeclaration() || depth > kMaxPreservesDepth) return false;
     auto [it, inserted] = preserves_.try_emplace({callee, field}, false);
     if (!inserted) return it->second; // known, or in progress (assumed not)
     const llvm::Value *state = callee->getArg(0);
@@ -241,7 +258,7 @@ void StackPointerAnalysis::compute() {
     Fields start(1 + frame_fields_.size(), SpValue::not_sp());
     start[0] = SpValue::constant(0); // frame registers hold the caller's values at entry
     in[&fn_.getEntryBlock()] = start;
-    for (int round = 0; round < 64; ++round) {
+    for (int round = 0; round < kMaxRounds; ++round) {
         // A round that changes nothing leaves the memo consistent with it.
         phi_memo_.clear();
         bool changed = false;
@@ -296,10 +313,8 @@ void StackPointerAnalysis::compute() {
                         }
                     }
                 } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                    if (auto field = tracked_field(store->getPointerOperand())) {
+                    if (auto field = tracked_field(store->getPointerOperand()))
                         cur[*field] = offset(store->getValueOperand());
-                        if (*field != 0 && cur[*field].is_const()) frame_holds_sp_.insert(*field);
-                    }
                 } else if (is_guest_call(inst)) {
                     calls_[llvm::cast<llvm::CallInst>(&inst)] = cur[0];
                     // Callees pop the return address; frame registers are

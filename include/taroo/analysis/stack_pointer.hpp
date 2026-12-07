@@ -96,8 +96,6 @@ public:
     // Which tracked field `pointer` addresses: 0 for the SP field, i + 1
     // for frame_fields[i].
     std::optional<std::size_t> tracked_field(const llvm::Value *pointer) const;
-    // Whether frame field i + 1 is ever set to an SP-derived value.
-    bool frame_holds_sp(std::size_t field) const { return frame_holds_sp_.contains(field); }
 
     // Meet of the SP at this function's own guest returns.
     SpValue at_returns() const;
@@ -128,7 +126,6 @@ private:
     std::uint64_t sp_field_;
     std::int64_t callee_adjust_;
     std::vector<std::uint64_t> frame_fields_;
-    std::set<std::size_t> frame_holds_sp_;
     std::map<const llvm::LoadInst *, SpValue> loads_;
     std::map<const llvm::LoadInst *, std::int64_t> constant_loads_;
     mutable std::map<std::pair<const llvm::Function *, std::uint64_t>, bool> preserves_;
