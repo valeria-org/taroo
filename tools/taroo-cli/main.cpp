@@ -1442,8 +1442,9 @@ int cmd_vmlift(std::span<char *const> raw_args) {
     options.fold_carry_loops = has_flag(*args, "--fold-carry-loops");
     options.inline_small_calls = has_flag(*args, "--close-calls") || inline_helpers;
     options.preserve_static_frontiers = options.inline_small_calls;
-    // The caller's return slot and arguments are existing memory, not fresh
-    // callee scratch. Do not turn their reads into uninitialized alloca loads.
+    // The caller's return slot and arguments are live memory the callee may
+    // write, and stack-window stores are never written back to guest memory,
+    // so keep them out of the window.
     if (options.inline_small_calls) options.stack_above = 0;
     if (has_flag(*args, "--close-calls"))
         for (const auto &[at, step] : region->steps)

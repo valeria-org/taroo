@@ -7,7 +7,8 @@
 // registers concrete it then folds to a fixpoint: -O2, constant reads of
 // read-only image memory, and a stack window that turns constant-address
 // stack traffic into IR-visible memory so pushes forward to pops. Optional
-// leaf-helper inlining, MBA and carry-loop folding follow.
+// leaf-helper inlining happens before the fixpoint; MBA and carry-loop
+// folding follow it.
 //
 // append_native_region (native_region.hpp) is the other entry point: it adds
 // regions to one shared, unoptimized function under a rollback transaction
@@ -158,6 +159,24 @@ std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t lo
     return access;
 }
 
+// Whether `fn` still has a runtime read or write call (scalar or byte-buffer)
+// whose address is not a constant. Such a call may touch the window once its
+// address folds, but until then LLVM sees it only as inaccessible memory.
+bool has_unresolved_runtime_access(const llvm::Function &fn) {
+    for (const llvm::BasicBlock &block : fn)
+        for (const llvm::Instruction &inst : block) {
+            const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+            if (callee == nullptr) continue;
+            const llvm::StringRef name = callee->getName();
+            if (name != runtime_name(lift::runtime::kReadBytes) && name != runtime_name(lift::runtime::kWriteBytes) &&
+                !name.starts_with(kReadPrefix) && !name.starts_with(kWritePrefix))
+                continue;
+            if (call->arg_size() < 2 || !llvm::isa<llvm::ConstantInt>(call->getArgOperand(1))) return true;
+        }
+    return false;
+}
+
 // Rewrites one window access into a load, store or memmove on `window`.
 void rewrite_window_access(const WindowAccess &access, llvm::Value *window) {
     llvm::CallInst *call = access.call;
@@ -203,6 +222,12 @@ constexpr llvm::StringLiteral kStackKeepAlive = "taroo.devirt.stack_window_keepa
 //    rewritten in one round is still there for a load whose address only
 //    becomes constant in a later round.
 //  - It is held by identity, never looked up again by name.
+//  - No access moves onto it while any runtime read or write in the function
+//    still has a non-constant address. Such a write might later fold onto a
+//    window slot, but until then it touches only inaccessible memory as far
+//    as LLVM knows, so -O2 would forward a window read past it to the entry
+//    snapshot and keep the stale value. Accesses are rewritten only once
+//    every address has folded.
 // finish() removes the keep-alive calls and optimizes once more, so SROA can
 // promote the window. If no read of an unwritten slot survives, the snapshot
 // and its runtime read are dropped too.
@@ -212,6 +237,7 @@ public:
 
     // One rewriting round; returns how many accesses moved onto the window.
     std::size_t lower() {
+        if (has_unresolved_runtime_access(fn_)) return 0;
         std::vector<WindowAccess> accesses;
         for (llvm::BasicBlock &block : fn_)
             for (llvm::Instruction &inst : block)
