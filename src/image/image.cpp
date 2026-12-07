@@ -218,7 +218,8 @@ void ImageBuilder::normalize_segments() {
 
 void ImageBuilder::normalize_seeds() {
     // Only mapped executable addresses can start functions; one seed per
-    // address, carrying every source and the first known size.
+    // address, carrying every source and one known size, picked arbitrarily
+    // if they disagree.
     std::erase_if(image_.seeds_, [&](const FunctionSeed &s) { return !image_.is_executable(s.address); });
     std::ranges::sort(image_.seeds_, {}, &FunctionSeed::address);
     std::vector<FunctionSeed> merged;
