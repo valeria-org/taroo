@@ -1,3 +1,11 @@
+// SemanticExpression, the public handle on an evaluator expression: a shared
+// SymbolicArena plus a node ID. Besides inspection (width, text, inputs,
+// exactness) and concrete evaluation, it serializes the expression DAG as JSON
+// (schema "taroo.bitvector.v1"): every reachable node once, by ID, followed by
+// the inputs and their declared known bits. SemanticExpressionJsonWriter
+// (a bounded cache of serialized DAGs) and SemanticExpressionJsonTable
+// (references into one shared table) avoid writing a shared DAG repeatedly.
+
 #include "taroo/devirt/expression.hpp"
 #include "symbolic.hpp"
 #include <llvm/Support/JSON.h>
@@ -312,14 +320,18 @@ void SemanticExpressionJsonWriter::write(const SemanticExpression &value, llvm::
 #if TAROO_HAS_BITWRIGHT
     // Only walk immutable dependencies. Limit both distinct nodes and visits;
     // large/shared guards keep streaming without a second full serialization.
+    // Small DAGs (path guards, register values) are the ones worth caching.
+    constexpr unsigned max_cached_visits = 192;
+    constexpr std::size_t max_cached_nodes = 64;
+    constexpr std::size_t max_fragment_bytes = 128u << 10;
     std::vector<bw::Expr> work{value.arena_->context.wrap(value.id_)};
     std::vector<std::uint64_t> seen;
     unsigned visits = 0;
     while (!work.empty()) {
         const auto node = work.back(); work.pop_back();
-        if (++visits > 192) { value.write_json(json); return; }
+        if (++visits > max_cached_visits) { value.write_json(json); return; }
         if (std::ranges::find(seen, node.raw()) != seen.end()) continue;
-        if (seen.size() == 64) { value.write_json(json); return; }
+        if (seen.size() == max_cached_nodes) { value.write_json(json); return; }
         seen.push_back(node.raw());
         const auto children = node.children();
         work.insert(work.end(), children.begin(), children.end());
@@ -337,7 +349,7 @@ void SemanticExpressionJsonWriter::write(const SemanticExpression &value, llvm::
         }
         std::uint64_t current_pos() const override { return text.size(); }
         std::size_t limit_;
-    } stream(std::min<std::size_t>(128u << 10, cache.max_bytes - cache.bytes));
+    } stream(std::min<std::size_t>(max_fragment_bytes, cache.max_bytes - cache.bytes));
     llvm::json::OStream fragment(stream);
     value.write_json(fragment);
     if (!stream.overflow) {

@@ -1,5 +1,11 @@
 #pragma once
 
+// The per-byte table behind every layer of a ByteStore (concrete bytes,
+// unknown-byte provenance, known bits, symbolic slices). The evaluator copies
+// a whole guest memory snapshot at every fork and join, so the table must be
+// cheap to copy: it is a sorted index of shared, copy-on-write 64-key pages,
+// and a copy duplicates only that index.
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,10 +28,18 @@ namespace taroo::devirt::detail {
 // Thus even a proxy retained across a snapshot performs a proper COW write.
 template<class T>
 class PagedByteMap {
+    // A page holds the keys sharing all but their low `page_shift` bits. The
+    // presence mask is one 64-bit word, so a page cannot hold more keys.
+    static constexpr unsigned page_shift = 6;
+    static constexpr unsigned page_keys = 1u << page_shift;
+    static constexpr std::uint64_t slot_mask = page_keys - 1;
+    static_assert(page_keys == 64, "a page's presence mask is one std::uint64_t");
     struct Page {
-        std::uint64_t present = 0;
-        std::array<T, 64> values{};
+        std::uint64_t present = 0; // bit i: values[i] holds a key
+        std::array<T, page_keys> values{};
     };
+    // Page number (key >> page_shift) to the page. Every indexed page has at
+    // least one present key.
     using Index = std::flat_map<std::uint64_t, std::shared_ptr<Page>>;
 public:
     using key_type = std::uint64_t;
@@ -47,13 +61,13 @@ public:
         const_iterator() = default;
         reference operator*() const {
             const auto page = owner_->pages_.begin() + page_;
-            return {(page->first << 6) | slot_, page->second->values[slot_]};
+            return {(page->first << page_shift) | slot_, page->second->values[slot_]};
         }
         Arrow operator->() const { return {operator*()}; }
         const_iterator &operator++() {
             const auto &page = (owner_->pages_.begin() + page_)->second;
             // Avoid shifting by 64 for the last slot of the last address page.
-            const auto remaining = slot_ == 63 ? 0 : page->present & (~std::uint64_t{0} << (slot_ + 1));
+            const auto remaining = slot_ == slot_mask ? 0 : page->present & (~std::uint64_t{0} << (slot_ + 1));
             if (remaining) slot_ = std::countr_zero(remaining);
             else {
                 ++page_;
@@ -90,9 +104,10 @@ public:
     PagedByteMap(std::initializer_list<value_type> values) {
         for (const auto &value : values) insert_or_assign(value.first, value.second);
     }
-    // Reset the moved-from count alongside the moved page index.
+    // Copies share every page; the first write to a shared page clones it.
     PagedByteMap(const PagedByteMap &) = default;
     PagedByteMap &operator=(const PagedByteMap &) = default;
+    // Reset the moved-from count alongside the moved page index.
     PagedByteMap(PagedByteMap &&other) noexcept(std::is_nothrow_move_constructible_v<Index>)
         : pages_(std::move(other.pages_)), size_(std::exchange(other.size_, 0)) { other.pages_.clear(); }
     PagedByteMap &operator=(PagedByteMap &&other) noexcept(std::is_nothrow_move_assignable_v<Index>) {
@@ -107,17 +122,17 @@ public:
     size_type size() const noexcept { return size_; }
     bool empty() const noexcept { return !size_; }
     void clear() noexcept { pages_.clear(); size_ = 0; }
-    // Calls f(first key of the page) for each 64-key page whose contents may
+    // Calls f(first key of the page) for each page whose contents may
     // differ from `other`'s: present in only one map, or held by different
     // page objects. Copies share pages until written, so a shared page is
     // identical by construction and is skipped without comparing it.
     template<class F> void for_each_unshared_page(const PagedByteMap &other, F &&f) const {
         auto a = pages_.begin(), b = other.pages_.begin();
         while (a != pages_.end() || b != other.pages_.end()) {
-            if (b == other.pages_.end() || (a != pages_.end() && a->first < b->first)) { f(a->first << 6); ++a; }
-            else if (a == pages_.end() || b->first < a->first) { f(b->first << 6); ++b; }
+            if (b == other.pages_.end() || (a != pages_.end() && a->first < b->first)) { f(a->first << page_shift); ++a; }
+            else if (a == pages_.end() || b->first < a->first) { f(b->first << page_shift); ++b; }
             else {
-                if (a->second != b->second) f(a->first << 6);
+                if (a->second != b->second) f(a->first << page_shift);
                 ++a; ++b;
             }
         }
@@ -129,19 +144,19 @@ public:
     const_iterator cbegin() const noexcept { return begin(); }
     const_iterator cend() const noexcept { return end(); }
     const_iterator lower_bound(key_type key) const noexcept {
-        const auto page = pages_.lower_bound(key >> 6);
+        const auto page = pages_.lower_bound(key >> page_shift);
         if (page == pages_.end()) return end();
         auto position = static_cast<std::size_t>(page - pages_.begin());
         const auto available = page->second->present &
-            (page->first == (key >> 6) ? (~std::uint64_t{0} << (key & 63)) : ~std::uint64_t{0});
+            (page->first == (key >> page_shift) ? (~std::uint64_t{0} << (key & slot_mask)) : ~std::uint64_t{0});
         if (available) return const_iterator(this, position, std::countr_zero(available));
         if (++position == pages_.size()) return end();
         return const_iterator(this, position, std::countr_zero((pages_.begin() + position)->second->present));
     }
     const_iterator find(key_type key) const noexcept {
-        const auto page = pages_.find(key >> 6);
-        if (page == pages_.end() || !(page->second->present & (std::uint64_t{1} << (key & 63)))) return end();
-        return const_iterator(this, static_cast<std::size_t>(page - pages_.begin()), key & 63);
+        const auto page = pages_.find(key >> page_shift);
+        if (page == pages_.end() || !(page->second->present & (std::uint64_t{1} << (key & slot_mask)))) return end();
+        return const_iterator(this, static_cast<std::size_t>(page - pages_.begin()), key & slot_mask);
     }
     bool contains(key_type key) const noexcept { return find(key) != end(); }
     const T &at(key_type key) const {
@@ -155,15 +170,15 @@ public:
         return Assignment(this, key);
     }
     std::pair<const_iterator, bool> insert_or_assign(key_type key, T value) {
-        const auto slot = key & 63;
+        const auto slot = key & slot_mask;
         const auto bit = std::uint64_t{1} << slot;
-        auto page = pages_.find(key >> 6);
+        auto page = pages_.find(key >> page_shift);
         bool inserted = true;
         if (page == pages_.end()) {
             auto owner = std::make_shared<Page>();
             owner->values[slot] = std::move(value);
             owner->present = bit;
-            pages_.emplace(key >> 6, std::move(owner));
+            pages_.emplace(key >> page_shift, std::move(owner));
         } else {
             auto &owner = page->second;
             inserted = !(owner->present & bit);
@@ -175,14 +190,14 @@ public:
         return {find(key), inserted};
     }
     size_type erase(key_type key) {
-        auto page = pages_.find(key >> 6);
-        const auto bit = std::uint64_t{1} << (key & 63);
+        auto page = pages_.find(key >> page_shift);
+        const auto bit = std::uint64_t{1} << (key & slot_mask);
         if (page == pages_.end() || !(page->second->present & bit)) return 0;
-        if (page->second->present == bit) pages_.erase(key >> 6);
+        if (page->second->present == bit) pages_.erase(key >> page_shift);
         else {
             auto &owner = page->second;
             if (owner.use_count() != 1) owner = std::make_shared<Page>(*owner);
-            owner->values[key & 63] = T{};
+            owner->values[key & slot_mask] = T{};
             owner->present &= ~bit;
         }
         --size_;
@@ -196,9 +211,9 @@ public:
     void assign_range(key_type address, unsigned count, Producer &&producer) {
         unsigned offset = 0;
         while (offset < count) {
-            const auto slot = static_cast<unsigned>(address & 63);
-            const auto chunk = std::min(count - offset, 64u - slot);
-            const auto key = address >> 6;
+            const auto slot = static_cast<unsigned>(address & slot_mask);
+            const auto chunk = std::min(count - offset, page_keys - slot);
+            const auto key = address >> page_shift;
             auto page = pages_.find(key);
             unsigned first = 0;
             if (page == pages_.end()) {
@@ -229,18 +244,18 @@ public:
     size_type erase_range(key_type address, unsigned count) {
         size_type removed = 0;
         while (count) {
-            const auto slot = static_cast<unsigned>(address & 63);
-            const auto chunk = std::min(count, 64u - slot);
-            const auto mask = chunk == 64 ? ~std::uint64_t{0} :
+            const auto slot = static_cast<unsigned>(address & slot_mask);
+            const auto chunk = std::min(count, page_keys - slot);
+            const auto mask = chunk == page_keys ? ~std::uint64_t{0} :
                 ((std::uint64_t{1} << chunk) - 1) << slot;
-            auto page = pages_.find(address >> 6);
+            auto page = pages_.find(address >> page_shift);
             if (page != pages_.end()) {
                 auto &owner = page->second;
                 const auto erased = owner->present & mask;
                 const auto erased_count = std::popcount(erased);
                 if (erased) {
                     if (erased == owner->present) {
-                        pages_.erase(address >> 6);
+                        pages_.erase(address >> page_shift);
                     } else {
                         if (owner.use_count() != 1) owner = std::make_shared<Page>(*owner);
                         for (auto bits = erased; bits; bits &= bits - 1)

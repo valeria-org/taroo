@@ -1,3 +1,19 @@
+// The partial evaluator behind taroo::devirt::evaluate (see eval.hpp).
+//
+// The file has two halves:
+//   - ByteStore: guest memory and the CPU State as layered per-byte tables
+//     (concrete bytes, unknown bytes with provenance, known bits, symbolic
+//     slices) over the read-only image, plus the path's facts. widen_with is
+//     the monotone join the guest-CFG walk uses at control-flow merges;
+//     begin_semantic_block restarts a store as a block's entry state.
+//   - Evaluator: one run over one lifted region (`i64 @(ptr state, ptr mem)`).
+//     It walks the unoptimized IR block by block and gives every SSA value a
+//     concrete APInt, LLVM known bits, or (with bitwright) an expression.
+//     __taroo_read_N/__taroo_write_N calls are guest memory accesses; plain
+//     loads and stores are State (register) or compiler-local traffic. What it
+//     cannot decide (a branch on guest data, a symbolic address or target) ends
+//     the run with a fork the caller replays with EvalOptions choices.
+
 #include "taroo/devirt/eval.hpp"
 #include "provenance.hpp"
 #include "native_entry.hpp"
@@ -267,6 +283,17 @@ std::optional<std::uint64_t> ByteStore::read(std::uint64_t address, unsigned byt
     return value;
 }
 
+void ByteStore::drop_symbolic_facts(std::uint64_t address, unsigned bytes) {
+    symbolic_bytes_.erase_range(address, bytes);
+    // A joined finite domain describes a whole aligned word; any write into
+    // the word ends it.
+    for (unsigned i = 0; i < bytes;) {
+        const auto at = address + i;
+        joined_words_.erase(at & ~7ull);
+        i += std::min(bytes - i, 8u - static_cast<unsigned>(at & 7));
+    }
+}
+
 void ByteStore::write(std::uint64_t address, unsigned bytes, std::uint64_t value) {
     invalidate_imports(address, bytes);
     written_.assign_range(address, bytes, [&](unsigned i) {
@@ -274,12 +301,7 @@ void ByteStore::write(std::uint64_t address, unsigned bytes, std::uint64_t value
     });
     unknown_.erase_range(address, bytes);
     partial_.erase_range(address, bytes);
-    symbolic_bytes_.erase_range(address, bytes);
-    for (unsigned i = 0; i < bytes;) {
-        const auto at = address + i;
-        joined_words_.erase(at & ~7ull);
-        i += std::min(bytes - i, 8u - static_cast<unsigned>(at & 7));
-    }
+    drop_symbolic_facts(address, bytes);
 }
 
 void ByteStore::forget(std::uint64_t address, unsigned bytes, std::string_view source) {
@@ -292,12 +314,7 @@ void ByteStore::forget(std::uint64_t address, unsigned bytes, std::string_view s
     written_.erase_range(address, bytes);
     unknown_.assign_range(address, bytes, [&](unsigned) { return index; });
     partial_.erase_range(address, bytes);
-    symbolic_bytes_.erase_range(address, bytes);
-    for (unsigned i = 0; i < bytes;) {
-        const auto at = address + i;
-        joined_words_.erase(at & ~7ull);
-        i += std::min(bytes - i, 8u - static_cast<unsigned>(at & 7));
-    }
+    drop_symbolic_facts(address, bytes);
 }
 
 llvm::KnownBits ByteStore::read_bits(std::uint64_t address, unsigned bytes) const {
@@ -336,13 +353,6 @@ void ByteStore::write_bits(std::uint64_t address, const llvm::KnownBits &value,
             partial_.insert_or_assign(address + i, {static_cast<std::uint8_t>(byte.Zero.getZExtValue()),
                                                    static_cast<std::uint8_t>(byte.One.getZExtValue())});
     }
-}
-
-bool ByteStore::known(std::uint64_t address) const {
-    if (unknown_.contains(address)) return false;
-    if (written_.contains(address)) return true;
-    std::uint8_t byte = 0;
-    return image_ != nullptr && image_->read(address, {&byte, 1});
 }
 
 bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *watch,
@@ -604,7 +614,11 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         const auto complete = arena.finite(a, finite_word_values);
         if (complete && std::ranges::includes(values, *complete)) remember_base(at, a, b, a, values);
     }
-    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> original_roots;
+    // (aligned word, root expression) pairs of this store's symbolic bytes,
+    // collected on the first forget_shared_inputs query. That query can come
+    // from the per-word join below, so words joined before it already show
+    // their joined roots, not their pre-join ones.
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> stored_word_roots;
     std::map<std::pair<std::uint64_t, std::uint64_t>, bool> dependency_checks;
     auto may_depend = [&](std::uint64_t root, bw::Expr input) {
         const auto key = std::pair{root, input.raw()};
@@ -637,16 +651,16 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
             if (current.kind() == bw::Kind::Symbol) inputs.push_back(current);
             for (auto child : current.children()) work.push_back(child);
         }
-        if (!original_roots) {
-            original_roots.emplace();
+        if (!stored_word_roots) {
+            stored_word_roots.emplace();
             for (auto [byte_address, byte] : symbolic_bytes_) {
                 const auto entry = std::pair{byte_address & ~7ull, byte.expression};
-                if (original_roots->empty() || original_roots->back() != entry) original_roots->push_back(entry);
+                if (stored_word_roots->empty() || stored_word_roots->back() != entry) stored_word_roots->push_back(entry);
             }
-            std::ranges::sort(*original_roots);
-            original_roots->erase(std::unique(original_roots->begin(), original_roots->end()), original_roots->end());
+            std::ranges::sort(*stored_word_roots);
+            stored_word_roots->erase(std::unique(stored_word_roots->begin(), stored_word_roots->end()), stored_word_roots->end());
         }
-        for (auto [at, root] : *original_roots) {
+        for (auto [at, root] : *stored_word_roots) {
             if (subject_bit == UINT_MAX && at == address) continue;
             bool shared = root == before.raw();
             for (auto input : inputs) {
@@ -679,7 +693,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
             affected &= stored;
             if (affected.isZero()) continue;
             if (!start || affected.popcount() > 16 || !incoming) return true;
-            const auto bytes = expression.width() / 8;
+            const unsigned bytes = expression.width() / 8;
             for (unsigned i = 0; i < bytes; ++i) {
                 const auto part = symbolic_bytes_.find(*start + i);
                 if (part == symbolic_bytes_.end() || part->second.expression != root || part->second.offset != i * 8) return true;
@@ -752,13 +766,19 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     // Flags may precede the counter they describe in address order. Prepare
     // small finite bases before mutating any word, then reuse those exact
     // choices when their own words are processed.
-    unsigned base_work = 32;
+    // Candidate words one join analyses as functional bases; bounds the
+    // finite-function work below.
+    constexpr unsigned max_base_words = 32;
+    // A word whose known bits leave at most this many bits free has at most
+    // 2^4 = 16 values, so enumerating it as a base is cheap.
+    constexpr unsigned max_cheap_free_bits = 4;
+    unsigned base_work = max_base_words;
     std::vector<std::pair<bool, std::uint64_t>> base_candidates;
     for (auto at : words) {
         if (differing_words < 2 && !drop_bindings) break;
         const auto left_bits = read_bits(at, 8), right_bits = other.read_bits(at, 8);
         const auto cheap_finite = [](const auto &bits) {
-            return (~(bits.Zero | bits.One)).popcount() <= 4;
+            return (~(bits.Zero | bits.One)).popcount() <= max_cheap_free_bits;
         };
         if ((!cheap_finite(left_bits) && !joined_words_.contains(at)) ||
             (!cheap_finite(right_bits) && !other.joined_words_.contains(at))) continue;
@@ -1282,7 +1302,27 @@ private:
 
     struct DivisionAssumption { const llvm::Value *condition; bool truth; };
 
-    bool division_nonpoison(const llvm::Value *value, unsigned &work, unsigned depth = 0) {
+    // Definedness (poison) analysis. It began with signed division, but it
+    // decides for any LLVM value whether it is a defined machine value, before
+    // that value may become an exact expression, a recorded path predicate, a
+    // memory address or a dispatch target:
+    //   - is_defined_value: no poison or undef reaches the value;
+    //   - freezes_are_defined: every freeze the value depends on freezes a
+    //     defined value, so the freeze cannot pick an arbitrary result;
+    //   - value_excludes: the value can never equal a candidate, given its
+    //     known bits and the select conditions assumed on the way to it.
+
+    // Work budget of each of the two walks of one defined_machine_value query.
+    static constexpr unsigned definedness_work = 1024;
+
+    // No poison reaches `value`, and every freeze it depends on freezes a
+    // defined value, so its expression denotes what the machine computes.
+    bool defined_machine_value(const llvm::Value *value) {
+        unsigned defined_work = definedness_work, freeze_work = definedness_work;
+        return is_defined_value(value, defined_work) && freezes_are_defined(value, freeze_work);
+    }
+
+    bool is_defined_value(const llvm::Value *value, unsigned &work, unsigned depth = 0) {
         if (!work || depth > 24) return false;
         --work;
         if (llvm::isa<llvm::ConstantInt>(value)) return true;
@@ -1290,7 +1330,7 @@ private:
         const auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
         if (!inst || inst->hasPoisonGeneratingMetadata() || inst->hasPoisonGeneratingReturnAttributes())
             return false;
-        auto child = [&](const llvm::Value *v) { return division_nonpoison(v, work, depth + 1); };
+        auto child = [&](const llvm::Value *v) { return is_defined_value(v, work, depth + 1); };
         if (llvm::isa<llvm::FreezeInst>(inst)) return true;
         // These are reads of concrete machine bits in the evaluator's model.
         if (llvm::isa<llvm::LoadInst>(inst)) return true;
@@ -1358,23 +1398,23 @@ private:
         return false;
     }
 
-    bool division_safe_freezes(const llvm::Value *value, unsigned &work, unsigned depth = 0) {
+    bool freezes_are_defined(const llvm::Value *value, unsigned &work, unsigned depth = 0) {
         if (!work || depth > 24) return false;
         --work;
         const auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
         if (!inst || llvm::isa<llvm::LoadInst>(inst)) return true;
         if (const auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(inst)) {
             unsigned defined_work = 512;
-            if (!division_nonpoison(freeze->getOperand(0), defined_work)) return false;
+            if (!is_defined_value(freeze->getOperand(0), defined_work)) return false;
         }
         if (const auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
             if (!llvm::isa<llvm::IntrinsicInst>(call)) return true;
             for (const auto &arg : call->args())
-                if (!division_safe_freezes(arg, work, depth + 1)) return false;
+                if (!freezes_are_defined(arg, work, depth + 1)) return false;
             return true;
         }
         for (const auto &operand : inst->operands())
-            if (!division_safe_freezes(operand, work, depth + 1)) return false;
+            if (!freezes_are_defined(operand, work, depth + 1)) return false;
         return true;
     }
 
@@ -1431,9 +1471,9 @@ private:
         return std::nullopt;
     }
 
-    bool division_excludes(const llvm::Value *value, const llvm::APInt &candidate,
-                           std::vector<DivisionAssumption> &assumptions,
-                           unsigned &work, unsigned depth = 0) {
+    bool value_excludes(const llvm::Value *value, const llvm::APInt &candidate,
+                        std::vector<DivisionAssumption> &assumptions,
+                        unsigned &work, unsigned depth = 0) {
         if (!work || depth > 24) return false;
         --work;
         const auto known = bits(value);
@@ -1446,7 +1486,7 @@ private:
             if (hypothetical && !hypothetical->isZero() != assumption.truth) return true;
         }
         if (const auto *freeze = llvm::dyn_cast<llvm::FreezeInst>(value))
-            return division_excludes(freeze->getOperand(0), candidate, assumptions, work, depth + 1);
+            return value_excludes(freeze->getOperand(0), candidate, assumptions, work, depth + 1);
         if (const auto *cast = llvm::dyn_cast<llvm::CastInst>(value)) {
             if (cast->getOpcode() != llvm::Instruction::ZExt &&
                 cast->getOpcode() != llvm::Instruction::SExt) return false;
@@ -1455,13 +1495,13 @@ private:
             const auto extended = cast->getOpcode() == llvm::Instruction::ZExt
                 ? narrow.zext(candidate.getBitWidth()) : narrow.sext(candidate.getBitWidth());
             if (extended != candidate) return true;
-            return division_excludes(cast->getOperand(0), narrow, assumptions, work, depth + 1);
+            return value_excludes(cast->getOperand(0), narrow, assumptions, work, depth + 1);
         }
         if (const auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
             assumptions.push_back({select->getCondition(), true});
-            const auto yes = division_excludes(select->getTrueValue(), candidate, assumptions, work, depth + 1);
+            const auto yes = value_excludes(select->getTrueValue(), candidate, assumptions, work, depth + 1);
             assumptions.back().truth = false;
-            const auto no = division_excludes(select->getFalseValue(), candidate, assumptions, work, depth + 1);
+            const auto no = value_excludes(select->getFalseValue(), candidate, assumptions, work, depth + 1);
             assumptions.pop_back();
             return yes && no;
         }
@@ -1471,8 +1511,8 @@ private:
             case llvm::Intrinsic::smin: case llvm::Intrinsic::smax:
                 // Min/max always returns one operand. No range approximation
                 // or assumed independence between operands is needed here.
-                return division_excludes(intr->getArgOperand(0), candidate, assumptions, work, depth + 1) &&
-                       division_excludes(intr->getArgOperand(1), candidate, assumptions, work, depth + 1);
+                return value_excludes(intr->getArgOperand(0), candidate, assumptions, work, depth + 1) &&
+                       value_excludes(intr->getArgOperand(1), candidate, assumptions, work, depth + 1);
             default: break;
             }
         }
@@ -1491,9 +1531,9 @@ private:
         const auto width = a->getType()->getIntegerBitWidth();
         const auto minimum = llvm::APInt::getSignedMinValue(width);
         const auto minus_one = llvm::APInt::getAllOnes(width);
-        const bool nonzero = division_excludes(b, llvm::APInt(width, 0), assumptions, work);
-        bool overflow_excluded = division_excludes(a, minimum, assumptions, work) ||
-                                 division_excludes(b, minus_one, assumptions, work);
+        const bool nonzero = value_excludes(b, llvm::APInt(width, 0), assumptions, work);
+        bool overflow_excluded = value_excludes(a, minimum, assumptions, work) ||
+                                 value_excludes(b, minus_one, assumptions, work);
         if (!overflow_excluded)
             for (const auto &assumption : assumptions) {
                 unsigned condition_work = 64;
@@ -1523,27 +1563,25 @@ private:
         // ordinary bit propagation cannot certify facts beneath a potentially
         // poison freeze, whose result may be any value of the full result type.
         unsigned freeze_work = 1024;
-        if (!division_safe_freezes(bin->getOperand(0), freeze_work) ||
-            !division_safe_freezes(bin->getOperand(1), freeze_work)) return false;
+        if (!freezes_are_defined(bin->getOperand(0), freeze_work) ||
+            !freezes_are_defined(bin->getOperand(1), freeze_work)) return false;
         unsigned defined_work = 1024;
-        return division_nonpoison(bin->getOperand(0), defined_work) &&
-               division_nonpoison(bin->getOperand(1), defined_work);
+        return is_defined_value(bin->getOperand(0), defined_work) &&
+               is_defined_value(bin->getOperand(1), defined_work);
     }
 
     bool count_zero_defined(const llvm::CallInst *call) {
         // Count-zero is total only when is_zero_poison is false. Check machine
         // value definedness before using any facts that might cross a freeze.
         if (call->hasPoisonGeneratingMetadata()) return false;
-        unsigned freeze_work = 1024, defined_work = 1024;
         const auto *operand = call->getArgOperand(0);
-        if (!division_safe_freezes(operand, freeze_work) ||
-            !division_nonpoison(operand, defined_work)) return false;
+        if (!defined_machine_value(operand)) return false;
         const auto flag = get(call->getArgOperand(1));
         if (!flag) return false;
         if (!flag->isZero()) {
             std::vector<DivisionAssumption> assumptions;
             unsigned work = 256;
-            if (!division_excludes(operand,
+            if (!value_excludes(operand,
                 llvm::APInt(operand->getType()->getIntegerBitWidth(), 0), assumptions, work)) return false;
         }
         // LLVM can infer a narrow count range from a forced one bit. Keep the
@@ -1619,11 +1657,9 @@ private:
         return value ? SemanticExpression(memory_.symbolic_arena_, value.raw()) : SemanticExpression{};
     }
 
-    // Specialization substitutes every path binding and mask through the whole
-    // operand DAG; operands are revisited many times while a handler grows its
-    // expressions. Results are memoized until the bindings or masks change
-    // (constrain()). A specialized value is a fixed point: its bound inputs are
-    // replaced and its masked inputs shielded.
+    // A pure LLVM round trip of `value` (normalize_expression_llvm), then,
+    // with prove_constants, solver-proved constant substitution; repeated for
+    // up to constant_proof_rounds while it keeps changing the expression.
     bw::Expr normalize(bw::Expr value, bool try_proof = true) {
         const bool prove = options_.prove_constants && try_proof;
         const auto rounds = prove ? std::max(1u, options_.constant_proof_rounds) : 1u;
@@ -1639,6 +1675,11 @@ private:
         return value;
     }
 
+    // Specialization substitutes every path binding and mask through the whole
+    // operand DAG; operands are revisited many times while a handler grows its
+    // expressions. Results are memoized until the bindings or masks change
+    // (constrain()). A specialized value is a fixed point: its bound inputs are
+    // replaced and its masked inputs shielded.
     bw::Expr specialize(bw::Expr value) {
         if (!value) return value;
         if (memory_.symbolic_bindings_.empty() && memory_.symbolic_masks_.empty()) return value;
@@ -1660,9 +1701,7 @@ private:
     // do not substitute an equality into itself when testing a candidate.
     void record_checked_predicate(const llvm::Value *value, bw::Expr root, std::uint64_t expected) {
         if (!root || root.width() > 64 || memory_.symbolic_checked_predicates_.size() >= 32) return;
-        unsigned defined_work = 1024, freeze_work = 1024;
-        if (snapshot(root).exact() && division_nonpoison(value, defined_work) &&
-            division_safe_freezes(value, freeze_work))
+        if (snapshot(root).exact() && defined_machine_value(value))
             memory_.symbolic_checked_predicates_.emplace_back(root.raw(), expected);
     }
 
@@ -1721,9 +1760,7 @@ private:
     void filter_branch_candidates(const llvm::Value *value, bw::Expr address,
                                   std::vector<std::uint64_t> &candidates) {
         if (memory_.symbolic_checked_predicates_.empty() || memory_.symbolic_bindings_.size() > 256) return;
-        unsigned defined_work = 1024, freeze_work = 1024;
-        if (!address || !snapshot(address).exact() ||
-            !division_nonpoison(value, defined_work) || !division_safe_freezes(value, freeze_work)) return;
+        if (!address || !snapshot(address).exact() || !defined_machine_value(value)) return;
         std::erase_if(candidates, [&](auto candidate) { return candidate_contradicts_branch(address, candidate); });
     }
 
@@ -1739,7 +1776,7 @@ private:
     // change. Returns false (the run stops at the import) when the contract
     // does not apply: an unknown function, or a non-concrete pointer or size.
     bool external_call(const image::Import &import, std::uint64_t slot, const llvm::Instruction &inst) {
-        enum class Kind { Set, Copy, Compare, Length, Opaque };
+        enum class Kind { Set, Copy, Compare, ReadOnlyResult, Opaque };
         Kind kind;
         // Opaque state functions: they write fixed-size objects through
         // pointer arguments (argument register, bytes) and nothing else. The
@@ -1768,7 +1805,7 @@ private:
                      "IsProcessorFeaturePresent", "IsThreadAFiber", "TlsAlloc", "GetCurrentThreadId",
                      "GetCurrentProcessId", "GetLastError", "GetTickCount"};
                  read_only.contains(import.name))
-            kind = Kind::Length;
+            kind = Kind::ReadOnlyResult;
         else return false;
         const auto &file = layout_.registers();
         auto slot_of = [&](std::string_view name) -> std::optional<std::uint64_t> {
@@ -1784,6 +1821,7 @@ private:
         if (!ret || !memory_.image() || !memory_.image()->is_mapped(*ret)) return false;
         auto concrete = [&](std::string_view name) { return memory_.read(*slot_of(name), 8); };
         auto value = [&](std::string_view name) { return read_expression(*slot_of(name), 8); };
+        // Largest memory range a modelled library call may read or write.
         constexpr std::uint64_t max_bytes = 1u << 16;
         const auto a = concrete("rcx"), b = concrete("rdx"), n = concrete("r8");
 
@@ -1846,7 +1884,7 @@ private:
             result = call_value("result", llvm::KnownBits(64));
             break;
         }
-        case Kind::Length:
+        case Kind::ReadOnlyResult:
             call->contract = std::format("{}: reads its string arguments through their terminators (the n "
                                          "variants: at most n characters); writes nothing; result is the call's",
                                          import.name);
@@ -2005,8 +2043,8 @@ private:
                 if (++depth > 8 || select->hasPoisonGeneratingAnnotations()) break;
                 unsigned freeze_work = 256, defined_work = 256;
                 const auto *condition = select->getCondition();
-                if (!division_safe_freezes(condition, freeze_work) ||
-                    !division_nonpoison(condition, defined_work)) break;
+                if (!freezes_are_defined(condition, freeze_work) ||
+                    !is_defined_value(condition, defined_work)) break;
                 const auto chosen = get(condition);
                 if (!chosen) break;
                 quotient = chosen->isZero() ? select->getFalseValue() : select->getTrueValue();
@@ -2024,8 +2062,8 @@ private:
             unsigned work = 256;
             const auto minimum = llvm::APInt::getSignedMinValue(narrow).sext(wide);
             const bool numerator_safe = (narrow > 1 && sign_extended_width(numerator, narrow - 1)) ||
-                division_excludes(division->getOperand(0), minimum, assumptions, work);
-            const bool divisor_safe = division_excludes(division->getOperand(1),
+                value_excludes(division->getOperand(0), minimum, assumptions, work);
+            const bool divisor_safe = value_excludes(division->getOperand(1),
                 llvm::APInt::getAllOnes(wide), assumptions, work);
             if (numerator_safe || divisor_safe) return cmp->getPredicate() == llvm::CmpInst::ICMP_EQ;
         }
@@ -2038,9 +2076,7 @@ private:
     bool choose_dispatch(const llvm::ReturnInst &ret, Val &resolved) {
         const auto *value = ret.getReturnValue();
         if (!value || !value->getType()->isIntegerTy(64)) return false;
-        unsigned freeze_work = 1024, defined_work = 1024;
-        if (!division_safe_freezes(value, freeze_work) ||
-            !division_nonpoison(value, defined_work)) return false;
+        if (!defined_machine_value(value)) return false;
         const auto raw = expression(value);
         auto target = options_.capture_semantics
             ? specialize(arena().simplify(raw)) : raw;
@@ -2442,6 +2478,17 @@ private:
         return true;
     }
 
+    // Appends an environment read to the ordered memory trace: an event with
+    // no call and no memory, whose record names the read, its inputs
+    // (`arguments`) and its outputs (`clobbered`).
+    void record_environment(const llvm::CallInst &call, SemanticExternalCall record) {
+        record.environment = true;
+        SemanticMemoryAccess event;
+        event.instruction = pc_of(call);
+        event.step = out_.steps;
+        event.call = std::make_shared<const SemanticExternalCall>(std::move(record));
+        out_.memory_accesses.push_back(std::move(event));
+    }
 
     // CPUID: the CPU's answer for (leaf, subleaf), an exact input of the
     // program like a call's value; the lowering asks the running CPU.
@@ -2460,18 +2507,13 @@ private:
         }
         aggregates_[&call] = {found->second.begin(), found->second.end()};
         if (options_.capture_semantics && options_.capture_memory_effects) {
-            auto record = std::make_shared<SemanticExternalCall>();
-            record->environment = true;
-            record->function = "x86.cpuid";
-            record->contract = "cpuid(eax, ecx): the CPU's identification for that leaf and subleaf";
-            record->arguments = {{"eax", snapshot(leaf)}, {"ecx", snapshot(subleaf)}};
-            record->result = snapshot(found->second[0]);
-            for (unsigned i = 0; i < 4; ++i) record->clobbered.emplace_back(registers[i], snapshot(found->second[i]));
-            SemanticMemoryAccess event;
-            event.instruction = pc_of(call);
-            event.step = out_.steps;
-            event.call = record;
-            out_.memory_accesses.push_back(std::move(event));
+            SemanticExternalCall record;
+            record.function = "x86.cpuid";
+            record.contract = "cpuid(eax, ecx): the CPU's identification for that leaf and subleaf";
+            record.arguments = {{"eax", snapshot(leaf)}, {"ecx", snapshot(subleaf)}};
+            record.result = snapshot(found->second[0]);
+            for (unsigned i = 0; i < 4; ++i) record.clobbered.emplace_back(registers[i], snapshot(found->second[i]));
+            record_environment(call, std::move(record));
         }
     }
 
@@ -2490,18 +2532,13 @@ private:
         set_bits(&call, arena().known(value));
         expressions_[&call] = value;
         if (options_.capture_semantics && options_.capture_memory_effects) {
-            auto record = std::make_shared<SemanticExternalCall>();
-            record->environment = true;
-            record->function = "x86.xgetbv";
-            record->contract = "xgetbv(ecx): edx:eax, the extended control register ecx selects";
-            record->arguments = {{"ecx", snapshot(selector)}};
-            record->result = snapshot(value);
-            record->clobbered = {{"value", snapshot(value)}};
-            SemanticMemoryAccess event;
-            event.instruction = pc_of(call);
-            event.step = out_.steps;
-            event.call = record;
-            out_.memory_accesses.push_back(std::move(event));
+            SemanticExternalCall record;
+            record.function = "x86.xgetbv";
+            record.contract = "xgetbv(ecx): edx:eax, the extended control register ecx selects";
+            record.arguments = {{"ecx", snapshot(selector)}};
+            record.result = snapshot(value);
+            record.clobbered = {{"value", snapshot(value)}};
+            record_environment(call, std::move(record));
         }
     }
 
@@ -2525,20 +2562,23 @@ private:
         set_bits(&call, arena().known(value));
         expressions_[&call] = value;
         if (options_.capture_semantics && options_.capture_memory_effects) {
-            auto record = std::make_shared<SemanticExternalCall>();
-            record->environment = true;
-            record->function = selector ? "x86.tsc_aux" : "x86.rdtsc";
-            record->contract = selector ? "IA32_TSC_AUX as rdtscp reads it" : "the time-stamp counter, read at this point";
-            record->result = snapshot(value);
-            record->clobbered = {{"value", snapshot(value)}};
-            SemanticMemoryAccess event;
-            event.instruction = pc_of(call);
-            event.step = out_.steps;
-            event.call = record;
-            out_.memory_accesses.push_back(std::move(event));
+            SemanticExternalCall record;
+            record.function = selector ? "x86.tsc_aux" : "x86.rdtsc";
+            record.contract = selector ? "IA32_TSC_AUX as rdtscp reads it" : "the time-stamp counter, read at this point";
+            record.result = snapshot(value);
+            record.clobbered = {{"value", snapshot(value)}};
+            record_environment(call, std::move(record));
         }
     }
 
+    // Size of the finite value set resolve() enumerates to sharpen a value's
+    // known bits. Independent of EvalOptions::max_read_addresses: it only
+    // refines bit facts, it never chooses among alternatives.
+    static constexpr unsigned resolve_finite_values = 16;
+
+    // The concrete value of `value`, if the path determines it: directly, or
+    // through the known bits of its expression under the path's facts (which
+    // are recorded for the value either way).
     Val resolve(const llvm::Value *value) {
         if (auto concrete = get(value)) return concrete;
 #if TAROO_HAS_BITWRIGHT
@@ -2546,7 +2586,7 @@ private:
         if (!e) return std::nullopt;
         auto known = arena().known_with_indices(e, memory_.symbolic_indices_);
         if (!known.isConstant() && e.width() <= 64)
-            if (auto values = arena().finite(e, 16); values && !values->empty()) {
+            if (auto values = arena().finite(e, resolve_finite_values); values && !values->empty()) {
                 auto bounded = llvm::KnownBits::makeConstant(llvm::APInt(64, values->front()).trunc(e.width()));
                 for (auto value : *values)
                     bounded = bounded.intersectWith(llvm::KnownBits::makeConstant(llvm::APInt(64, value).trunc(e.width())));
@@ -2563,8 +2603,7 @@ private:
         if (auto concrete = resolve(value)) return concrete;
 #if TAROO_HAS_BITWRIGHT
         if (options_.normalize_expressions) {
-            unsigned defined_work = 1024, freeze_work = 1024;
-            if (division_nonpoison(value, defined_work) && division_safe_freezes(value, freeze_work)) {
+            if (defined_machine_value(value)) {
                 auto normalized = specialize(normalize(
                     specialize(arena().simplify(expression(value)))));
                 if (normalized)
@@ -2586,11 +2625,9 @@ private:
         const auto *value = call.getArgOperand(1);
         const auto raw = expression(value);
         const auto at = choice->second;
-        unsigned defined_work = 1024, freeze_work = 1024;
         const auto known = bits(value);
         auto candidates = raw ? arena().finite(specialize(raw), options_.max_read_addresses) : std::nullopt;
-        if (!raw || raw.width() != 64 || !snapshot(raw).exact() ||
-            !division_nonpoison(value, defined_work) || !division_safe_freezes(value, freeze_work) ||
+        if (!raw || raw.width() != 64 || !snapshot(raw).exact() || !defined_machine_value(value) ||
             (at & known.Zero.getZExtValue()) ||
             (at & known.One.getZExtValue()) != known.One.getZExtValue() ||
             (candidates && !std::ranges::binary_search(*candidates, at))) {
@@ -2913,9 +2950,7 @@ private:
 #if TAROO_HAS_BITWRIGHT
                 bw::Expr normalized_condition;
                 if (!cond && options_.normalize_expressions) {
-                    unsigned defined_work = 1024, freeze_work = 1024;
-                    if (division_nonpoison(branch->getCondition(), defined_work) &&
-                        division_safe_freezes(branch->getCondition(), freeze_work)) {
+                    if (defined_machine_value(branch->getCondition())) {
                         normalized_condition = normalize(
                             specialize(arena().simplify(expression(branch->getCondition()))),
                             // Supplied choices are explicitly guarded replay
@@ -2969,10 +3004,8 @@ private:
                         if (options_.capture_semantics) {
                             out_.guards.push_back(snapshot(take ? condition : ~condition));
                         }
-                        unsigned defined_work = 1024, freeze_work = 1024;
                         if (condition && snapshot(condition).exact() &&
-                            division_nonpoison(branch->getCondition(), defined_work) &&
-                            division_safe_freezes(branch->getCondition(), freeze_work)) {
+                            defined_machine_value(branch->getCondition())) {
                             record_checked_predicate(branch->getCondition(), condition, take ? 1 : 0);
                             memory_.symbolic_bindings_.emplace_back(condition.raw(), take ? 1 : 0);
                             if (normalized_condition)
@@ -3077,7 +3110,7 @@ private:
     Result<void> visit_call(const llvm::CallInst &call) {
         if (const auto *intrinsic = llvm::dyn_cast<llvm::MemIntrinsic>(&call)) {
             const auto length = get(intrinsic->getLength());
-            if (!length || length->ugt(1048576) || intrinsic->isVolatile()) {
+            if (!length || length->ugt(max_local_bytes) || intrinsic->isVolatile()) {
                 unsupported(call, "unbounded or volatile compiler memory intrinsic");
                 return {};
             }
@@ -3251,11 +3284,10 @@ private:
             case llvm::Intrinsic::donothing: return {};
             default: break;
             }
-            // Anything else the lift emitted (fshl, uadd.with.overflow, ...).
+            // Any other intrinsic the lift emitted: its result is unknown.
             if (options_.capture_semantics && call.mayHaveSideEffects())
                 out_.semantic_gaps.push_back("unmodeled intrinsic effects: " + name.str());
             set(&call, std::nullopt);
-            if (!call.getType()->isVoidTy()) return {};
             return {};
         }
         // Wide runtime accesses use an LLVM alloca as a transport buffer.
@@ -3557,9 +3589,7 @@ private:
         if (auto candidates = arena().finite(index, options_.max_read_addresses))
             addresses = std::move(*candidates);
         if (addresses.empty() && options_.normalize_expressions) {
-            unsigned defined_work = 1024, freeze_work = 1024;
-            if (division_nonpoison(call.getArgOperand(1), defined_work) &&
-                division_safe_freezes(call.getArgOperand(1), freeze_work)) {
+            if (defined_machine_value(call.getArgOperand(1))) {
                 index = specialize(normalize(index));
                 if (auto candidates = arena().finite(index, options_.max_read_addresses))
                     addresses = std::move(*candidates);
@@ -3722,12 +3752,12 @@ private:
         if (const auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
             // Somewhere of its own, below the State, sized by the allocation.
             const auto allocation = alloca->getAllocationSize(fn_.getDataLayout());
-            if (!allocation || allocation->isScalable() || allocation->getFixedValue() > 1048576) {
+            if (!allocation || allocation->isScalable() || allocation->getFixedValue() > max_local_bytes) {
                 unsupported(inst, "unbounded compiler-local allocation");
                 return {};
             }
             const std::uint64_t size = allocation->getFixedValue();
-            next_alloca_ -= size + 16;
+            next_alloca_ -= size + alloca_gap;
             allocations_[alloca] = size;
             set(alloca, llvm::APInt(64, next_alloca_));
             return {};
@@ -3972,7 +4002,16 @@ private:
     // Members of struct-typed results (cpuid) by index, for extractvalue.
     llvm::DenseMap<const llvm::Value *, std::vector<bw::Expr>> aggregates_;
 #endif
-    std::uint64_t next_alloca_ = 0xdead'0000'0000;
+    // Compiler-local allocations live in `locals_`, their own address space,
+    // carved downward from here. The value only has to keep them apart from
+    // each other; it matches the default State base to read well in traces.
+    static constexpr std::uint64_t alloca_top = 0xdead'0000'0000;
+    // Unused bytes between consecutive allocations.
+    static constexpr std::uint64_t alloca_gap = 16;
+    // Largest alloca or compiler memory intrinsic (memset/memcpy) modelled
+    // byte by byte. Lifted handlers use small transport buffers only.
+    static constexpr std::uint64_t max_local_bytes = 1u << 20;
+    std::uint64_t next_alloca_ = alloca_top;
     EvalResult out_;
     DispatchProvenance provenance_;
     std::unordered_map<std::uint64_t, bw::Expr> specialized_;

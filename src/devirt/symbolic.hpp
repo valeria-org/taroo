@@ -1,18 +1,39 @@
 #pragma once
+
+// The symbolic side of the evaluator (implementation detail, bitwright builds
+// only). SymbolicArena owns the bitwright Context and Engine in which every
+// symbolic value of a ByteStore lineage lives, plus the analyses the
+// evaluator runs over those expressions and their memo caches:
+//   - simplify / specialize: canonical forms, and substitution of a path's
+//     facts (bindings to constants, bit masks) into an expression;
+//   - finite / finite_function: bounded value sets, and proofs that one word
+//     is a function of another (used by the CFG join);
+//   - known / known_with_indices: structural known bits;
+//   - constrain_address: the bit facts implied by choosing one address;
+//   - dependent_bits, remainder_values, reciprocal_quotient: certificates for
+//     the magic-number division and remainder idioms compilers emit.
+// Bitwright expressions are immutable handles into this arena; no handle
+// refers into a lifted handler's LLVM IR, so expressions outlive the
+// LLVMContext each handler was lifted into.
+
 #include <set>
 
-// Implementation detail of the evaluator. Bitwright expressions are immutable
-// handles into this arena; no handle refers into a lifted handler's LLVM IR.
 #if TAROO_HAS_BITWRIGHT
 #include <bitwright.hpp>
 #include <llvm/ADT/APInt.h>
 #include <llvm/Support/KnownBits.h>
-#include <map>
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
-#include <algorithm>
+#include <utility>
+#include <vector>
 
 namespace taroo::devirt {
 namespace bw = bitwright;
@@ -763,104 +784,85 @@ struct SymbolicArena {
         return result;
     }
 
-    llvm::KnownBits known(bw::Expr root) {
-        if (auto it = structural_known_cache.find(root.raw()); it != structural_known_cache.end())
-            return it->second;
-        auto ordinary = [&](bw::Expr e) {
-            const auto f = bw::facts(e);
-            llvm::KnownBits result(e.width());
-            result.Zero = integer(f.known_zero);
-            result.One = integer(f.known_one);
-            return result;
-        };
-        // A recursive wrapper chain can exhaust the Windows native stack
-        // before reaching its old 1024-depth cutoff. Use bounded postorder;
-        // arithmetic still remains a leaf, and cutoffs retain ordinary facts.
-        unsigned remaining = 2000;
-        std::map<std::uint64_t, llvm::KnownBits> local;
-        std::vector<std::pair<bw::Expr, bool>> pending{{root,false}};
-        while (!pending.empty()) {
-        auto [e, expanded] = pending.back(); pending.pop_back();
-        if (!expanded) {
-            if (local.contains(e.raw())) continue;
-            if (auto it = structural_known_cache.find(e.raw()); it != structural_known_cache.end()) {
-                local.emplace(e.raw(),it->second);
-                continue;
-            }
-            auto result = ordinary(e);
-            local.emplace(e.raw(),result);
-            if (result.isConstant() || !remaining) continue;
-            --remaining;
-            const auto n = e.node();
-            bool descend = n.kind == bw::Kind::Zext || n.kind == bw::Kind::Sext ||
-                n.kind == bw::Kind::Extract || n.kind == bw::Kind::Concat || n.kind == bw::Kind::Compare;
-            if (n.kind == bw::Kind::Unary) descend = static_cast<bw::UnOp>(n.op) == bw::UnOp::Not;
-            if (n.kind == bw::Kind::Binary) {
-                const auto op = static_cast<bw::BinOp>(n.op);
-                descend = op == bw::BinOp::And || op == bw::BinOp::Or || op == bw::BinOp::Xor;
-            }
-            if (!descend) continue;
-            pending.emplace_back(e,true);
-            for (auto child : n.children) pending.emplace_back(child,false);
-            continue;
-        }
-        auto result = local.at(e.raw());
-        const auto n = e.node();
-        using K = llvm::KnownBits;
-        auto child = [&](unsigned i) { return local.at(n.children[i].raw()); };
-        std::optional<K> additional;
+    // Facts bitwright's own analysis gives a single node.
+    static llvm::KnownBits ordinary_known(bw::Expr e) {
+        const auto f = bw::facts(e);
+        llvm::KnownBits result(e.width());
+        result.Zero = integer(f.known_zero);
+        result.One = integer(f.known_one);
+        return result;
+    }
+
+    // known() descends only through bitwise wrappers: not/and/or/xor,
+    // extensions, extract, concat and comparisons. Unrelated arithmetic stays
+    // a leaf with bitwright's ordinary facts; in particular an AND's
+    // decrement operand does not trigger an arithmetic walk.
+    static bool known_descends(const bw::Node &n) {
+        if (n.kind == bw::Kind::Unary) return static_cast<bw::UnOp>(n.op) == bw::UnOp::Not;
         if (n.kind == bw::Kind::Binary) {
             const auto op = static_cast<bw::BinOp>(n.op);
-            // Only propagate through bitwise wrappers. Unrelated arithmetic
-            // remains a leaf with bitwright's ordinary facts; in particular
-            // an AND's decrement operand does not trigger an arithmetic walk.
-            if (op == bw::BinOp::And || op == bw::BinOp::Or || op == bw::BinOp::Xor) {
-                const auto a = child(0), b = child(1);
-                if (op == bw::BinOp::And) {
-                    additional = a & b;
-                    for (unsigned side = 0; side < 2; ++side) {
-                        const auto x = n.children[side], decrement = n.children[1 - side];
-                        const auto d = decrement.node();
-                        bool same = false;
-                        if (d.kind == bw::Kind::Binary && decrement.width() == x.width()) {
-                            const auto dop = static_cast<bw::BinOp>(d.op);
-                            if (dop == bw::BinOp::Sub && d.children[0] == x) {
-                                auto c = d.children[1].value();
-                                same = c && integer(*c).isOne();
-                            } else if (dop == bw::BinOp::Add) {
-                                for (unsigned term = 0; term < 2; ++term)
-                                    if (d.children[term] == x)
-                                        if (auto c = d.children[1 - term].value())
-                                            same |= integer(*c).isAllOnes();
-                            }
-                        }
-                        if (!same) continue;
-                        // If x's low t bits are zero, subtraction borrows
-                        // through them and complements bit t. AND with x
-                        // therefore clears one further bit, even when x=0.
-                        // Do not equate operands across truncation/extension:
-                        // the decrement must have x's exact bitvector width.
-                        const auto &facts = side == 0 ? a : b;
-                        const unsigned zeros = std::min<unsigned>(x.width(),
-                            facts.Zero.countr_one() + 1);
-                        additional->Zero |= llvm::APInt::getLowBitsSet(x.width(), zeros);
-                    }
-                } else if (op == bw::BinOp::Or) additional = a | b;
-                else additional = a ^ b;
+            return op == bw::BinOp::And || op == bw::BinOp::Or || op == bw::BinOp::Xor;
+        }
+        return n.kind == bw::Kind::Zext || n.kind == bw::Kind::Sext || n.kind == bw::Kind::Extract ||
+               n.kind == bw::Kind::Concat || n.kind == bw::Kind::Compare;
+    }
+
+    // Whether `decrement` is x - 1 (or x + -1) at x's exact bitvector width.
+    // Operands are never equated across truncation or extension.
+    static bool is_decrement_of(bw::Expr decrement, bw::Expr x) {
+        const auto d = decrement.node();
+        if (d.kind != bw::Kind::Binary || decrement.width() != x.width()) return false;
+        const auto op = static_cast<bw::BinOp>(d.op);
+        if (op == bw::BinOp::Sub && d.children[0] == x) {
+            auto c = d.children[1].value();
+            return c && integer(*c).isOne();
+        }
+        bool same = false;
+        if (op == bw::BinOp::Add)
+            for (unsigned term = 0; term < 2; ++term)
+                if (d.children[term] == x)
+                    if (auto c = d.children[1 - term].value())
+                        same |= integer(*c).isAllOnes();
+        return same;
+    }
+
+    // The facts a node known_descends() into derives from its children's
+    // facts, which `local` already holds.
+    static std::optional<llvm::KnownBits> known_combine(bw::Expr e,
+                                                        const std::map<std::uint64_t, llvm::KnownBits> &local) {
+        using K = llvm::KnownBits;
+        const auto n = e.node();
+        auto child = [&](unsigned i) { return local.at(n.children[i].raw()); };
+        if (n.kind == bw::Kind::Binary) {
+            const auto op = static_cast<bw::BinOp>(n.op);
+            if (op != bw::BinOp::And && op != bw::BinOp::Or && op != bw::BinOp::Xor) return std::nullopt;
+            const auto a = child(0), b = child(1);
+            if (op == bw::BinOp::Or) return a | b;
+            if (op == bw::BinOp::Xor) return a ^ b;
+            auto result = a & b;
+            // x & (x - 1) clears x's lowest set bit: if x's low t bits are
+            // zero, the subtraction borrows through them and complements
+            // bit t, so the AND clears one further bit, even when x = 0.
+            for (unsigned side = 0; side < 2; ++side) {
+                const auto x = n.children[side];
+                if (!is_decrement_of(n.children[1 - side], x)) continue;
+                const auto &facts = side == 0 ? a : b;
+                const unsigned zeros = std::min<unsigned>(x.width(), facts.Zero.countr_one() + 1);
+                result.Zero |= llvm::APInt::getLowBitsSet(x.width(), zeros);
             }
-        } else if (n.kind == bw::Kind::Unary) {
-            if (static_cast<bw::UnOp>(n.op) == bw::UnOp::Not) {
-                additional = child(0);
-                std::swap(additional->Zero, additional->One);
-            }
-        } else if (n.kind == bw::Kind::Zext || n.kind == bw::Kind::Sext || n.kind == bw::Kind::Extract) {
-            const auto a = child(0);
-            if (n.kind == bw::Kind::Zext) additional = a.zext(n.width);
-            else if (n.kind == bw::Kind::Sext) additional = a.sext(n.width);
-            else additional = a.extractBits(n.width, n.lo);
-        } else if (n.kind == bw::Kind::Concat) {
-            additional = child(0).concat(child(1));
-        } else if (n.kind == bw::Kind::Compare) {
+            return result;
+        }
+        if (n.kind == bw::Kind::Unary) {
+            if (static_cast<bw::UnOp>(n.op) != bw::UnOp::Not) return std::nullopt;
+            auto result = child(0);
+            std::swap(result.Zero, result.One);
+            return result;
+        }
+        if (n.kind == bw::Kind::Zext) return child(0).zext(n.width);
+        if (n.kind == bw::Kind::Sext) return child(0).sext(n.width);
+        if (n.kind == bw::Kind::Extract) return child(0).extractBits(n.width, n.lo);
+        if (n.kind == bw::Kind::Concat) return child(0).concat(child(1));
+        if (n.kind == bw::Kind::Compare) {
             const auto a = child(0), b = child(1);
             std::optional<bool> comparison;
             switch (static_cast<bw::CmpOp>(n.op)) {
@@ -875,13 +877,49 @@ struct SymbolicArena {
             case bw::CmpOp::Sgt: comparison = K::sgt(a, b); break;
             case bw::CmpOp::Sge: comparison = K::sge(a, b); break;
             }
-            if (comparison) additional = K::makeConstant(llvm::APInt(1, *comparison));
+            if (comparison) return K::makeConstant(llvm::APInt(1, *comparison));
         }
-        if (additional) result = result.unionWith(*additional);
-        // A cutoff can hide a nested clear-bit operation. Keep its weaker
-        // facts sound, but allow a later root query to use a fresh budget.
-        local.at(e.raw()) = result;
-        if (remaining) structural_known_cache.emplace(e.raw(), result);
+        return std::nullopt;
+    }
+
+    // Nodes one known() query may expand. The walk is an explicit postorder,
+    // not recursion: a deep wrapper chain would otherwise exhaust the Windows
+    // native stack. Nodes past the bound keep their ordinary facts.
+    static constexpr unsigned known_expansion_limit = 2000;
+
+    // Structural known bits of `root`: bitwright's facts, sharpened through
+    // bitwise wrappers. True for every input, so results are cached by ID.
+    llvm::KnownBits known(bw::Expr root) {
+        if (auto it = structural_known_cache.find(root.raw()); it != structural_known_cache.end())
+            return it->second;
+        unsigned remaining = known_expansion_limit;
+        std::map<std::uint64_t, llvm::KnownBits> local;
+        std::vector<std::pair<bw::Expr, bool>> pending{{root, false}};
+        while (!pending.empty()) {
+            auto [e, expanded] = pending.back();
+            pending.pop_back();
+            if (!expanded) {
+                if (local.contains(e.raw())) continue;
+                if (auto it = structural_known_cache.find(e.raw()); it != structural_known_cache.end()) {
+                    local.emplace(e.raw(), it->second);
+                    continue;
+                }
+                auto result = ordinary_known(e);
+                local.emplace(e.raw(), result);
+                if (result.isConstant() || !remaining) continue;
+                --remaining;
+                const auto n = e.node();
+                if (!known_descends(n)) continue;
+                pending.emplace_back(e, true);
+                for (auto child : n.children) pending.emplace_back(child, false);
+                continue;
+            }
+            auto result = local.at(e.raw());
+            if (const auto additional = known_combine(e, local)) result = result.unionWith(*additional);
+            // A cutoff can hide a nested clear-bit operation. Keep its weaker
+            // facts sound, but allow a later root query to use a fresh budget.
+            local.at(e.raw()) = result;
+            if (remaining) structural_known_cache.emplace(e.raw(), result);
         }
         return local.at(root.raw());
     }
