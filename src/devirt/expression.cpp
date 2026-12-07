@@ -1,3 +1,11 @@
+// SemanticExpression, the public handle on an evaluator expression: a shared
+// SymbolicArena plus a node ID. Besides inspection (width, text, inputs,
+// exactness) and concrete evaluation, it serializes the expression DAG as JSON
+// (schema "taroo.bitvector.v1"): every reachable node once, by ID, followed by
+// the inputs and their declared known bits. SemanticExpressionJsonWriter
+// (a bounded cache of serialized DAGs) and SemanticExpressionJsonTable
+// (references into one shared table) avoid writing a shared DAG repeatedly.
+
 #include "taroo/devirt/expression.hpp"
 #include "symbolic.hpp"
 #include <llvm/Support/JSON.h>
@@ -197,9 +205,7 @@ Result<llvm::APInt> SemanticExpression::evaluate(const std::map<std::uint64_t, l
             const auto &value = found->second;
             if (!(value & input.known.Zero).isZero() || (value & input.known.One) != input.known.One)
                 return make_error(ErrorCode::InvalidArgument, "semantic input violates known-bit precondition");
-            environment.emplace_back(arena_->context.wrap(input.id), bw::Value::from_limbs(
-                static_cast<std::uint16_t>(input.width),
-                {value.getRawData(), value.getRawData() + value.getNumWords()}));
+            environment.emplace_back(arena_->context.wrap(input.id), SymbolicArena::value_of(value));
         }
         return SymbolicArena::integer(arena_->context.eval(arena_->context.wrap(id_), environment));
     } catch (const bw::Error &error) { return make_error(ErrorCode::Unsupported, error.what()); }
@@ -220,10 +226,14 @@ void SemanticExpression::write_json(llvm::json::OStream &json) const {
 #if TAROO_HAS_BITWRIGHT
     const auto expressions = nodes(arena_->context.wrap(id_));
     const auto inputs = inputs_of(expressions, *arena_);
+    // The analyses run before the JSON object opens, and the callbacks below
+    // only read immutable nodes, so a bitwright error never unwinds through
+    // llvm::json::OStream frames or leaves a half-written object.
+    const bool is_exact = exact();
     json.object([&] {
         json.attribute("schema", "taroo.bitvector.v1");
         json.attribute("root", id_);
-        json.attribute("exact", exact());
+        json.attribute("exact", is_exact);
         json.attributeArray("nodes", [&] {
             for (auto expr : expressions) json.object([&] {
                 const auto node = expr.node();
@@ -251,8 +261,11 @@ void SemanticExpression::write_json(llvm::json::OStream &json) const {
                 json.attribute("opaque", input.opaque);
                 if (input.address) json.attribute("address", std::format("{:#x}", *input.address));
                 if (input.call) json.attribute("call", *input.call);
-                json.attribute("known_zero", arena_->constant(input.known.Zero).value()->hex());
-                json.attribute("known_one", arena_->constant(input.known.One).value()->hex());
+                // Plain values, not arena constants: serialization must never
+                // allocate nodes (a full arena would throw through LLVM's
+                // JSON callbacks).
+                json.attribute("known_zero", SymbolicArena::value_of(input.known.Zero).hex());
+                json.attribute("known_one", SymbolicArena::value_of(input.known.One).hex());
             });
         });
     });
@@ -307,14 +320,18 @@ void SemanticExpressionJsonWriter::write(const SemanticExpression &value, llvm::
 #if TAROO_HAS_BITWRIGHT
     // Only walk immutable dependencies. Limit both distinct nodes and visits;
     // large/shared guards keep streaming without a second full serialization.
+    // Small DAGs (path guards, register values) are the ones worth caching.
+    constexpr unsigned max_cached_visits = 192;
+    constexpr std::size_t max_cached_nodes = 64;
+    constexpr std::size_t max_fragment_bytes = 128u << 10;
     std::vector<bw::Expr> work{value.arena_->context.wrap(value.id_)};
     std::vector<std::uint64_t> seen;
     unsigned visits = 0;
     while (!work.empty()) {
         const auto node = work.back(); work.pop_back();
-        if (++visits > 192) { value.write_json(json); return; }
+        if (++visits > max_cached_visits) { value.write_json(json); return; }
         if (std::ranges::find(seen, node.raw()) != seen.end()) continue;
-        if (seen.size() == 64) { value.write_json(json); return; }
+        if (seen.size() == max_cached_nodes) { value.write_json(json); return; }
         seen.push_back(node.raw());
         const auto children = node.children();
         work.insert(work.end(), children.begin(), children.end());
@@ -332,7 +349,7 @@ void SemanticExpressionJsonWriter::write(const SemanticExpression &value, llvm::
         }
         std::uint64_t current_pos() const override { return text.size(); }
         std::size_t limit_;
-    } stream(std::min<std::size_t>(128u << 10, cache.max_bytes - cache.bytes));
+    } stream(std::min<std::size_t>(max_fragment_bytes, cache.max_bytes - cache.bytes));
     llvm::json::OStream fragment(stream);
     value.write_json(fragment);
     if (!stream.overflow) {

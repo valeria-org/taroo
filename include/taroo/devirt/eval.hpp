@@ -14,24 +14,36 @@
 // guest's input remains symbolic, including through indexed stack reads.
 // A branch the evaluator cannot decide is therefore a branch on *guest* data, which is
 // exactly the guest's own conditional -- a result, not a failure.
+//
+// The main pieces:
+//   - ByteStore: guest memory and the CPU State as layered byte tables, plus
+//     the path's facts. Copying one is a cheap snapshot.
+//   - evaluate(): runs one lifted region over a ByteStore and returns an
+//     EvalResult: why it stopped (EvalStop), the next guest PC, and what the
+//     path read, wrote and assumed.
+//   - EvalOptions: replay choices for the forks a previous run stopped at,
+//     budgets, and what to capture.
+//   - The ByteStoreJoin* and *AllocationDiagnostic structs only observe work
+//     the evaluator and the CFG join already do; they never change results.
 
 #include "taroo/core/error.hpp"
 #include "taroo/devirt/expression.hpp"
+#include "taroo/devirt/paged_byte_map.hpp"
 #include "taroo/image/image.hpp"
 #include "taroo/lift/state.hpp"
 #include <llvm/Support/KnownBits.h>
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
-#include <flat_map>
-#include "taroo/devirt/paged_byte_map.hpp"
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
-#include <array>
-#include <functional>
 
 namespace llvm {
 class Function;
@@ -76,17 +88,21 @@ struct EvalAllocationDiagnostic {
     void mark_failed() noexcept;
 };
 
-// Optional read-only observations of computations widening already performs.
-// Raw expressions are specialized by the existing path facts, before simplify.
-// A missing finite set means that the existing analysis found no bounded set;
-// Observers never rerun finite analysis; raw/normalized/effective sets report
+// Optional read-only observations of computations widening already performs
+// (ByteStore::widen_with with a ByteStoreJoinWatch). Raw expressions are
+// specialized by the existing path facts, before simplification. A missing
+// finite set means the existing analysis found no bounded set: observers
+// never rerun finite analysis, and the raw/normalized/effective sets report
 // only the computations recovery performed, with explicit evaluation flags.
+//
+// One byte of a watched word, as one side of the join held it.
 struct ByteStoreJoinByte {
     std::optional<std::uint64_t> value;
     unsigned known_zero = 0, known_one = 0, offset = 0;
     std::string source;
     SemanticExpression expression;
 };
+// Another word the watch asked about, as both sides held it before the join.
 struct ByteStoreJoinRelatedWord {
     std::uint64_t address = 0;
     llvm::KnownBits left{64}, right{64};
@@ -94,6 +110,7 @@ struct ByteStoreJoinRelatedWord {
     std::vector<std::uint64_t> left_joined_values, right_joined_values;
     std::size_t left_joined_values_count = 0, right_joined_values_count = 0;
 };
+// What the join saw and decided for one watched word.
 struct ByteStoreJoinObservation {
     std::uint64_t address = 0;
     llvm::KnownBits left{64}, right{64}, joined{64};
@@ -112,6 +129,7 @@ struct ByteStoreJoinObservation {
     bool drop_bindings = false, left_expression_dropped = false, finite_domain_dropped = false;
     std::string_view decision;
 };
+// Which word to observe during a join, and where to report it.
 struct ByteStoreJoinWatch {
     std::uint64_t address = 0;
     unsigned bytes = 8; // callers bound to 1..64 and reject wrapping ranges
@@ -173,9 +191,11 @@ public:
     using ConcreteBytes = detail::PagedByteMap<std::uint8_t>;
     explicit ByteStore(const image::BinaryImage *image = nullptr);
 
-    // The little-endian value of `bytes` bytes at `address`, if every one of
-    // them is known.
+    // The little-endian value of `bytes` (1..8) bytes at `address`, if every
+    // one of them is known.
     std::optional<std::uint64_t> read(std::uint64_t address, unsigned bytes) const;
+    // Stores the low `bytes` (at most 8) bytes of `value`, little-endian, and
+    // drops every other fact about those bytes. Wider data uses write_bits.
     void write(std::uint64_t address, unsigned bytes, std::uint64_t value);
     // Marks the range unknown, remembering where the guest's data came
     // from. The provenance is a description, not an IR pointer: a store
@@ -189,12 +209,13 @@ public:
     void write_bits(std::uint64_t address, const llvm::KnownBits &value,
                     std::string_view source = {});
 
-    bool known(std::uint64_t address) const;
     const image::BinaryImage *image() const noexcept { return image_; }
     // Does not initialize an arena or materialize an expression.
     std::uint64_t symbolic_node_count() const noexcept;
     // Where the data at `address` came from, empty if it is not unknown.
     std::string_view source(std::uint64_t address) const;
+    // The bytes written with a concrete value, over the image. Bytes the
+    // image supplies and nothing overwrote are not included.
     const ConcreteBytes &written() const noexcept { return written_; }
     // Monotone widening for a revisited program location: preserve bit facts
     // and bounded whole-word alternatives (default sixteen), then bit facts.
@@ -232,6 +253,9 @@ private:
     friend class Evaluator;
     friend struct GuestFailureDiagnosticBuilder;
     void invalidate_imports(std::uint64_t address, unsigned bytes);
+    // Drops the symbolic facts a write over the range invalidates: the
+    // bytes' expression slices and the joined domains of the touched words.
+    void drop_symbolic_facts(std::uint64_t address, unsigned bytes);
     // Slots still containing their initial loader binding. A later write,
     // including an unknown write, must not acquire import-pointer identity.
     std::set<std::uint64_t> loader_imports_;
@@ -249,7 +273,9 @@ private:
     // the containing word, so subset checks never mistake a correlated
     // expression for a Cartesian finite-value domain.
     std::map<std::uint64_t, std::vector<std::uint64_t>> joined_words_;
+    // Finite value sets of index expressions (expression ID to its values).
     std::map<std::uint64_t, std::vector<std::uint64_t>> symbolic_indices_;
+    // Path facts "expression == constant", by expression ID, in path order.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> symbolic_bindings_;
     // Equalities whose original LLVM expressions were proved exact and nonpoison.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> symbolic_checked_predicates_;
@@ -260,12 +286,19 @@ private:
     // Written with something the evaluator could not name: an index into
     // `sources_`, plus one so that zero means "no description".
     detail::PagedByteMap<std::uint32_t> unknown_;
+    // Known (zero, one) bit masks of bytes whose value is not fully known.
     detail::PagedByteMap<std::pair<std::uint8_t, std::uint8_t>> partial_;
     // Snapshots share immutable provenance strings, not byte-to-source maps.
     // Pool appends retain source() views and never change an existing index.
     struct SourcePool;
     std::shared_ptr<SourcePool> sources_;
     const image::BinaryImage *image_ = nullptr;
+    // Time-stamp reads (rdtsc/rdtscp) this path has made so far, across every
+    // handler evaluated on it. Part of each read's identity, so a handler that
+    // runs again later on the path reads a fresh input, while a replay from
+    // the same snapshot meets the same one. Not a memory fact: it takes no
+    // part in any comparison or in the join's change detection.
+    std::uint64_t timestamp_reads_ = 0;
 };
 
 enum class EvalStop : std::uint8_t {
@@ -277,7 +310,10 @@ enum class EvalStop : std::uint8_t {
     Fault,       // the region's fault path
     Unknown,     // an address or a dispatch target that is not determined
     Unsupported, // an instruction the evaluator does not model
-    Budget,
+    Budget,      // a budget ran out: EvalOptions::max_steps here (e.g. a loop
+                 // the path never leaves), or a caller's path, evaluation or
+                 // cache budget (explore reuses it for its own limits). Also
+                 // the default `stop` value while evaluation is still running.
 };
 
 std::string_view to_string(EvalStop stop) noexcept;
@@ -292,11 +328,13 @@ struct EvalWrite {
     std::uint64_t order = 0;               // the step that made it
 };
 
+// A read or write whose address was one of a finite set (a table or stack index).
 struct EvalIndexedRead {
     unsigned bytes = 0;
     // A conservative set: bit facts need not retain correlations between
     // address bits. These are alternatives, not a sequence of actual reads.
     std::vector<std::uint64_t> addresses;
+    // The index into `addresses` an EvalOptions::indexed_choices entry chose.
     std::optional<unsigned> selected;
 };
 
@@ -304,6 +342,7 @@ struct EvalIndexedRead {
 // never multiple writes. Uses the same bounded address-choice replay as reads.
 using EvalIndexedWrite = EvalIndexedRead;
 
+// One input read the dispatch target depends on (EvalResult::dispatch_sources).
 struct EvalReadOrigin {
     std::uint64_t address = 0;
     unsigned bytes = 0;
@@ -315,17 +354,14 @@ struct EvalReadOrigin {
     std::vector<std::pair<std::uint64_t, unsigned>> address_image_reads;
 };
 
+// One write, of a register or guest memory, as an expression over the
+// path's inputs (EvalResult::semantic_writes).
 struct SemanticWrite {
     std::uint64_t address = 0;
     unsigned bytes = 0;
     SemanticExpression value;
 };
 
-// Actual guest-memory operations, in execution order. Unlike final byte
-// effects, these retain unused reads and overwritten writes. State-structure
-// loads/stores are evaluator register accesses, not guest-memory operations.
-// Native PC identifies the originating instruction; source volatility cannot
-// be inferred from an ordinary native load and must be established separately.
 // A call to an import the evaluator modeled under a library contract
 // (EvalOptions::model_external_calls): the Win64 call the guest made, kept
 // as a call. Its result and the volatile registers it leaves are fresh call
@@ -346,6 +382,11 @@ struct SemanticExternalCall {
     bool environment = false;
 };
 
+// Actual guest-memory operations, in execution order. Unlike final byte
+// effects, these retain unused reads and overwritten writes. State-structure
+// loads/stores are evaluator register accesses, not guest-memory operations.
+// Native PC identifies the originating instruction; source volatility cannot
+// be inferred from an ordinary native load and must be established separately.
 struct SemanticMemoryAccess {
     bool write = false;
     std::uint64_t address = 0;
@@ -358,6 +399,9 @@ struct SemanticMemoryAccess {
     std::shared_ptr<const SemanticExternalCall> call;
 };
 
+// One dynamic visit of a traced conditional branch
+// (EvalOptions::trace_branch_addresses): whether its condition was decided,
+// supplied by a replay choice, and which arm it took.
 struct ConditionalBranchTrace {
     std::uint64_t instruction = 0, visit = 0, step = 0;
     std::optional<bool> resolved, supplied, taken;
@@ -474,14 +518,19 @@ struct EvalOptions {
     // Diagnostic only. Includes concrete visits and ignored supplied choices.
     // Condition expressions are included when capture_semantics is enabled.
     std::set<std::uint64_t> trace_branch_addresses;
+    // Replay choices by native instruction address: the target an indirect
+    // dispatch takes, and the address a scalar guest-memory access uses,
+    // where the run cannot determine them. Each use adds an equality guard.
     std::map<std::uint64_t, std::uint64_t> dispatch_choices_at;
     std::map<std::uint64_t, std::uint64_t> memory_choices_at;
     std::uint64_t max_steps = 1u << 20;
     // Bound finite indexed reads, writes, and indirect dispatches. Reads may
     // join values; writes and dispatches require one selected address.
     unsigned max_read_addresses = 16;
-    // Stop at an indexed read/write or dispatch until a candidate index is supplied. The chosen
-    // address equality is retained across handlers and memory snapshots.
+    // Stop at an indexed read/write or dispatch until a candidate index is
+    // supplied (indexed_choices). Despite the name it also covers indexed
+    // writes and indirect dispatches. The chosen address equality is
+    // retained across handlers and memory snapshots.
     // Requires bitwright; candidate feasibility is not proved.
     bool fork_indexed_reads = false;
     // Normalize a difficult computed target through pure LLVM arithmetic.
@@ -506,11 +555,16 @@ struct EvalOptions {
     // address instead of stopping (EvalStop::Import). Assumes the callee
     // touches only the memory its contract names and returns normally.
     bool model_external_calls = false;
+    // Requires bitwright. Record guards, semantic writes and register
+    // expressions in EvalResult, so a caller can compose the path's effects.
     bool capture_semantics = false;
     // With capture_semantics, include scalar register expression snapshots in
     // EvalResult. Block replay only needs guards, writes and ordered accesses.
     // Concrete register outputs and return-time constant processing always run.
     bool capture_register_expressions = true;
+    // The candidate to take at the first indexed fork (an index into
+    // EvalResult::read_choices of the run that stopped there), then at the
+    // second, and so on: the indexed counterpart of branch_choices.
     std::vector<unsigned> indexed_choices;
     // Where to put the State in the evaluator's address space; it only has
     // to be somewhere the guest does not use.
