@@ -431,10 +431,11 @@ private:
     // 64-bit value can be a guest address. Only a may_exit block function
     // uses %fault; others are called with null.
     //
-    // The cache by name is per translate_function call: build() erases the
-    // block functions once they are inlined. Blocks can share a start
-    // address (a REP instruction's guard and body), so the name also covers
-    // the fragments and the targets.
+    // The cache is by name in the module: build() erases the block functions
+    // it inlined, but a failed translation leaves its block functions behind
+    // (internal, unused), and later calls into the same module reuse them.
+    // Blocks can share a start address (a REP instruction's guard and body),
+    // so the name also covers the fragments and the targets.
     Result<BlockFunction> block_function(const sem::Block &block) {
         sem::Terminator term = block.terminator();
         std::vector<archsem::CfgTarget> targets;

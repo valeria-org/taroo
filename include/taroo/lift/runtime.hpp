@@ -42,7 +42,8 @@
 //        exception handlers: the handler address control resumes at if the
 //        callee raised, else 0
 //   void __taroo_opaque(ptr state, ptr mem, ptr name, ptr args, ptr results)
-//        (called from typed `__taroo_op.<name>.<signature>` wrappers)
+//        (called from typed `__taroo_op.<name>.<signature>[.<contract>]`
+//        wrappers; contract letters s/n/p/w, see opaque_wrapper)
 //        args/results: arrays of i64 limbs, each operand ceil(bits/64) limbs,
 //        in operand order. `state` is null unless the intrinsic's
 //        descriptor lists register effects; in whole-function lifts it is
