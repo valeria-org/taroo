@@ -189,7 +189,7 @@ Tests: `tests/lift/translator_test.cpp`, `tests/lift/function_test.cpp`, `tests/
 | Whole-program state-passing lift (`lift_program`) | [include/taroo/analysis/program_module.hpp](include/taroo/analysis/program_module.hpp), [src/analysis/program_module.cpp](src/analysis/program_module.cpp) |
 | Stack-pointer lattice analysis (`StackPointerAnalysis`) | [include/taroo/analysis/stack_pointer.hpp](include/taroo/analysis/stack_pointer.hpp), [src/analysis/stack_pointer.cpp](src/analysis/stack_pointer.cpp) |
 | Non-escaping stack frame promotion + rejection telemetry (`promote_stack`, `StackPromotionStats`) | [include/taroo/analysis/stack_promotion.hpp](include/taroo/analysis/stack_promotion.hpp), [src/analysis/stack_promotion.cpp](src/analysis/stack_promotion.cpp) |
-| Signature & ABI recovery (local scan, interprocedural fixpoint, ABI fitting) | [include/taroo/analysis/signature.hpp](include/taroo/analysis/signature.hpp), `src/analysis/signature/{signature_internal.hpp,local_scan.cpp,interprocedural.cpp,abi_fit.cpp}` |
+| Signature & ABI recovery (local scan, interprocedural fixpoint, ABI fitting) | [include/taroo/analysis/signature.hpp](include/taroo/analysis/signature.hpp), `src/analysis/signature/{signature_internal.hpp,scanner_internal.hpp,local_scan.cpp,scanner_uses.cpp,interprocedural.cpp,abi_fit.cpp}` |
 | Whole-program facts, xrefs, strings, and runtime helpers (`analyze`) | [include/taroo/analysis/facts.hpp](include/taroo/analysis/facts.hpp), [src/analysis/facts.cpp](src/analysis/facts.cpp) |
 | Clean native-signature IR lowering (native entries, `@image` global, memory lowering) | [include/taroo/analysis/clean.hpp](include/taroo/analysis/clean.hpp), `src/analysis/clean/{clean_internal.hpp,native_entries.cpp,image_global.cpp,memory_lowering.cpp}` |
 | Fail-closed scalar SSA-to-C23 backend (`emit_c`) | [include/taroo/analysis/emit_c.hpp](include/taroo/analysis/emit_c.hpp), [src/analysis/emit_c.cpp](src/analysis/emit_c.cpp) |
@@ -208,7 +208,7 @@ Built when `TAROO_BUILD_DEVIRT=ON` (default). See [docs/DEVIRT.md](docs/DEVIRT.m
 | --- | --- | --- |
 | 1. Region recovery | `Region`, `recover_region`, `recover_call_region`, `RegionFragmentCache` | [include/taroo/devirt/region.hpp](include/taroo/devirt/region.hpp), [src/devirt/region.cpp](src/devirt/region.cpp) |
 | 2. Region lifting | `lift_region`, `RegionLiftOptions`, `fold_image_reads` | [include/taroo/devirt/lift.hpp](include/taroo/devirt/lift.hpp), [src/devirt/lift.cpp](src/devirt/lift.cpp) |
-| 3. Partial / symbolic evaluation | `ByteStore`, `evaluate`, `EvalResult`, `PagedByteMap`, `SemanticExpression` | `include/taroo/devirt/{eval,paged_byte_map,expression}.hpp`, `src/devirt/eval/{eval_internal.hpp,byte_store.cpp,widen.cpp,external_models.cpp,evaluator.cpp}`, `src/devirt/{expression,normalize,prove_constants}.cpp` |
+| 3. Partial / symbolic evaluation | `ByteStore`, `evaluate`, `EvalResult`, `PagedByteMap`, `SemanticExpression` | `include/taroo/devirt/{eval,paged_byte_map,expression}.hpp`, `src/devirt/eval/{eval_internal.hpp,byte_store.cpp,widen.cpp,external_models.cpp,definedness.cpp,symbolic_ops.cpp,instructions.cpp,evaluator.cpp}`, `src/devirt/{expression,normalize,prove_constants}.cpp` |
 | 4. Exploration & guest CFG | `explore_paths`, `NativeHandlerCache`, `recover_guest_cfg`, `GuestCfg` | `include/taroo/devirt/{explore,guest_cfg}.hpp`, `src/devirt/{explore,guest_cfg}.cpp` |
 | 5. Block semantics, summaries, export | `recover_block_semantics`, `summarize_walk`, `guest_cfg_{dot,json,summary}` | `include/taroo/devirt/{block_semantics,summary,export}.hpp`, `src/devirt/{block_semantics,summary,export}.cpp` |
 
@@ -262,7 +262,7 @@ Build conventions:
 - **No RTTI, contained exceptions (`cmake/TarooOptions.cmake`)**: compiles with `-fno-rtti` / `/GR-` to match LLVM 21; exceptions are caught at the `sem` and Z3 boundaries so every public API returns `taroo::Result<T>`.
 - **No C++20 module scanning (`CMakeLists.txt`)**: sets `CMAKE_CXX_SCAN_FOR_MODULES OFF` to skip redundant `clang-scan-deps` passes.
 - **Static CRT on Windows**: every C++ and Cargo target links `/MT` with `_ITERATOR_DEBUG_LEVEL=0` (`+crt-static` for Rust) to match prebuilt LLVM 21.
-- **Unified CLI (`tools/taroo-cli/`)**: single `taroo` binary split across `main.cpp`, `args.{hpp,cpp}`, and `commands/{inspect,discover,lift,test,devirt}.cpp`.
+- **Unified CLI (`tools/taroo-cli/`)**: single `taroo` binary split across `main.cpp`, `args.{hpp,cpp}`, and `commands/{inspect,discover,lift,test,devirt_region,devirt_eval,devirt_cfg}.cpp`.
 
 ---
 

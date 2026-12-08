@@ -250,7 +250,7 @@ taroo ir-to-c <input.ll> -o <output.c>
 
 ---
 
-## 4. Devirtualize (`commands/devirt.cpp`, `TAROO_BUILD_DEVIRT=ON`)
+## 4. Devirtualize (`commands/devirt_{region,eval,cfg}.cpp`, `TAROO_BUILD_DEVIRT=ON`)
 
 See [DEVIRT.md](DEVIRT.md) for conceptual background and workflow examples.
 

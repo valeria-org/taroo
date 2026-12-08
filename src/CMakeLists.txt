@@ -71,6 +71,7 @@ add_library(taroo_analysis STATIC
     analysis/program_module.cpp
     analysis/facts.cpp
     analysis/signature/local_scan.cpp
+    analysis/signature/scanner_uses.cpp
     analysis/signature/interprocedural.cpp
     analysis/signature/abi_fit.cpp
     analysis/stack_pointer.cpp
@@ -93,6 +94,9 @@ if(TAROO_BUILD_DEVIRT)
         devirt/region.cpp
         devirt/lift.cpp
         devirt/eval/byte_store.cpp
+        devirt/eval/definedness.cpp
+        devirt/eval/symbolic_ops.cpp
+        devirt/eval/instructions.cpp
         devirt/eval/widen.cpp
         devirt/eval/external_models.cpp
         devirt/eval/evaluator.cpp

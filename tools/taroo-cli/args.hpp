@@ -72,6 +72,10 @@ std::optional<T> parse_decimal(std::string_view text) {
     return value;
 }
 
+// Parses a decimal unsigned integer constrained to [low, high].
+bool parse_bounded_unsigned(std::string_view opt_name, std::string_view text, unsigned low,
+                            unsigned high, unsigned &out, std::string &error);
+
 // Appends one or more hex-encoded bytes ("48" or "4801d8") to `out`.
 bool append_bytes(std::string_view token, std::vector<std::uint8_t> &out);
 

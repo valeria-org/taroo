@@ -77,10 +77,12 @@ unoptimized region IR directly over a layered, copy-on-write byte store
 - **`external_models.cpp`** — Opt-in Win64 library contracts (`memset`,
   `memcpy`, `memmove`, `memcmp`, string/TLS helpers) and `cpuid`/`rdtsc`
   models.
-- **`evaluator.cpp`** — IR instruction interpreter tracking concrete `APInt`s,
-  `llvm::KnownBits`, exact `bitwright` bit-vector / IEEE-754 expressions, and
-  optional Z3-proved constants (`prove_constants.cpp`). Operations that could
-  produce LLVM poison yield fresh opaque symbols rather than unsound formulas.
+- **`definedness.cpp` / `symbolic_ops.cpp` / `instructions.cpp` / `evaluator.cpp`** —
+  IR interpreter split by concern: LLVM poison/definedness & known-bits
+  transfer (`definedness.cpp`), `bitwright` symbolic expressions, IEEE-754 FP
+  math & optional Z3 constant proofs (`symbolic_ops.cpp`), local-alloca / call /
+  instruction visitors (`instructions.cpp`), and the block-stepping loop
+  (`evaluator.cpp`).
 
 When the evaluator reaches a branch or finite indexed access that depends on
 symbolic guest data, it stops cleanly (`EvalStop::DataBranch` /

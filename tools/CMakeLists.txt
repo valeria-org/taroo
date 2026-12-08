@@ -12,7 +12,10 @@ target_link_libraries(taroo-cli PRIVATE
     taroo::sem taroo::lift taroo::expr taroo::testing taroo::discover taroo::analysis taroo::llvm)
 
 if(TAROO_BUILD_DEVIRT)
-    target_sources(taroo-cli PRIVATE taroo-cli/commands/devirt.cpp)
+    target_sources(taroo-cli PRIVATE
+        taroo-cli/commands/devirt_region.cpp
+        taroo-cli/commands/devirt_eval.cpp
+        taroo-cli/commands/devirt_cfg.cpp)
     target_link_libraries(taroo-cli PRIVATE taroo::devirt)
     target_compile_definitions(taroo-cli PRIVATE TAROO_HAS_DEVIRT=1)
 else()

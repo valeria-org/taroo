@@ -25,7 +25,7 @@ flowchart TD
 
 ### 2. Three-phase signature & ABI recovery (`src/analysis/signature/`)
 Split into three modular source files:
-1. **`local_scan.cpp`** — Inspects which ABI registers and stack slots each function reads before writing (candidate inputs) and defines before return (candidate outputs, distinguishing int vs float registers, vector vs scalar spills, and saved callee-saved pairs).
+1. **`local_scan.cpp` + `scanner_uses.cpp`** — Inspects which ABI registers and stack slots each function reads before writing (candidate inputs) and defines before return (candidate outputs, distinguishing int vs float registers, vector vs scalar spills, and saved callee-saved pairs).
 2. **`interprocedural.cpp`** — Iterates across the call graph until fixed point: propagating argument widths/kinds from callers, return usage back into callees, and tail-call constraints.
 3. **`abi_fit.cpp`** — Fits the recovered parameters/returns to `arch::Abi` (Win64, SysV64, AAPCS64), formats readable prototypes (`i32 sample_add(i64 rcx, i64 rdx)`), and verifies ABI conformance.
 

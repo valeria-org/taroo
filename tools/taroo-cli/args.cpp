@@ -124,6 +124,17 @@ std::optional<std::uint64_t> parse_u64(std::string_view text, bool allow_hex) {
     return value;
 }
 
+bool parse_bounded_unsigned(std::string_view opt_name, std::string_view text, unsigned low,
+                            unsigned high, unsigned &out, std::string &error) {
+    auto value = parse_decimal<unsigned>(text);
+    if (!value || *value < low || *value > high) {
+        error = std::format("{} requires a decimal integer in {}..{}", opt_name, low, high);
+        return false;
+    }
+    out = *value;
+    return true;
+}
+
 bool append_bytes(std::string_view token, std::vector<std::uint8_t> &out) {
     if (token.empty() || token.size() % 2 != 0) return false;
     for (std::size_t i = 0; i < token.size(); i += 2) {

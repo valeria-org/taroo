@@ -6,7 +6,10 @@
 //   - byte_store.cpp: ByteStore tables, provenance pool, block-entry rebasing
 //   - widen.cpp: monotone CFG join (ByteStore::widen_with)
 //   - external_models.cpp: Win64 library contracts and environment instructions
-//   - evaluator.cpp: IR execution, known-bits, bitwright/FP semantics, entry points
+//   - definedness.cpp: poison/definedness, known-bits transfer, resolution
+//   - symbolic_ops.cpp: bitwright expression building, normalization, FP math
+//   - instructions.cpp: local allocas, call dispatch, instruction visitors
+//   - evaluator.cpp: Evaluator::run/step loop, diagnostics, public entry points
 
 #pragma once
 
