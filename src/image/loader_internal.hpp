@@ -6,7 +6,6 @@
 
 #include "taroo/image/loader.hpp"
 
-#include <llvm/Object/COFF.h>
 #include <llvm/Object/ELFObjectFile.h>
 #include <llvm/Object/MachO.h>
 #include <llvm/Support/Error.h>
@@ -31,16 +30,19 @@ struct LoadInput {
     const LoadOptions &options;
 };
 
-Result<BinaryImage> load_coff(const llvm::object::COFFObjectFile &obj, const LoadInput &in);
+Result<BinaryImage> load_pe(const LoadInput &in);
 Result<BinaryImage> load_elf(const llvm::object::ELF64LEObjectFile &obj, const LoadInput &in);
 Result<BinaryImage> load_macho(const llvm::object::MachOObjectFile &obj, const LoadInput &in);
 
 // Symbol-table symbols (defined, named, not format-specific) plus function
-// seeds for the functions among them.
-void add_object_symbols(const llvm::object::ObjectFile &obj, ImageBuilder &builder);
+// seeds for the functions among them. `file` is used to pre-validate untrusted
+// table headers against the buffer size before iterating LLVM's object view.
+void add_object_symbols(const llvm::object::ObjectFile &obj, std::span<const std::uint8_t> file,
+                        ImageBuilder &builder);
 
 // Function seeds and LSDA unwind handlers from .eh_frame / __eh_frame FDEs.
-void add_unwind_seeds(const llvm::object::ObjectFile &obj, ImageBuilder &builder);
+void add_unwind_seeds(const llvm::object::ObjectFile &obj, std::span<const std::uint8_t> file,
+                      ImageBuilder &builder);
 
 // The taroo architecture for an LLVM triple architecture, if supported.
 std::optional<Arch> arch_from_triple(llvm::Triple::ArchType arch);

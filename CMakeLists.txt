@@ -19,6 +19,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(TAROO_BUILD_TESTS "Build taroo tests" ON)
 option(TAROO_BUILD_EXAMPLES "Build runnable beginner examples" ON)
 option(TAROO_BUILD_DEVIRT "Build VM devirtualization library and tools" ON)
+option(TAROO_BUILD_FUZZERS "Build libFuzzer harnesses for image loaders (Clang only)" OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(TarooOptions)
@@ -38,4 +39,8 @@ endif()
 
 if(TAROO_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(TAROO_BUILD_FUZZERS)
+    add_subdirectory(tests/image/fuzz)
 endif()
