@@ -1,5 +1,5 @@
 #include "taroo/devirt/eval.hpp"
-#include "../src/devirt/replay_inputs.hpp"
+#include "../../src/devirt/replay_inputs.hpp"
 #include <llvm/IR/LLVMContext.h>
 #include <gtest/gtest.h>
 

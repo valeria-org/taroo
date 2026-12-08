@@ -218,63 +218,63 @@ list(APPEND _fixtures "${_fixture_dir}/sample-fat.dylib")
 add_custom_target(taroo_fixtures DEPENDS ${_fixtures})
 
 add_executable(taroo-tests
-    sem_lifter_test.cpp
-    llvm_smoke_test.cpp
-    image_test.cpp
-    loader_test.cpp
-    bitwright_test.cpp
-    arch_test.cpp
-    translator_test.cpp
-    function_test.cpp
-    discover_test.cpp
-    analysis_test.cpp
-    analysis_difftest_test.cpp
-    mba_intrinsics_test.cpp
-    carry_loop_test.cpp
-    native_test.cpp)
+    core/llvm_smoke_test.cpp
+    core/bitwright_test.cpp
+    core/arch_test.cpp
+    core/sem_lifter_test.cpp
+    image/image_test.cpp
+    image/loader_test.cpp
+    lift/translator_test.cpp
+    lift/function_test.cpp
+    discover/discover_test.cpp
+    analysis/analysis_test.cpp
+    analysis/analysis_difftest_test.cpp
+    analysis/mba_intrinsics_test.cpp
+    analysis/carry_loop_test.cpp
+    analysis/native_test.cpp)
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
     taroo::analysis taroo::bitwright GTest::gtest_main)
 if(TAROO_BUILD_DEVIRT)
     target_sources(taroo-tests PRIVATE
-        native_call_region_test.cpp
-        devirt_test.cpp
-        devirt_exactness_test.cpp
-        devirt_runtime_failure_test.cpp
-        devirt_indexed_store_test.cpp
-        devirt_region_fragment_test.cpp
-        devirt_region_cache_test.cpp
-        devirt_raw_fragments_test.cpp
-        devirt_source_pool_test.cpp
-        devirt_bytestore_read_test.cpp
-        devirt_paged_byte_map_test.cpp
-        devirt_register_capture_test.cpp
-        devirt_replay_materialization_test.cpp
-        devirt_provenance_test.cpp
-        devirt_worklist_scheduling_test.cpp
-        devirt_join_finite_test.cpp
-        devirt_finite_word_limit_test.cpp
-        devirt_rva_context_test.cpp
-        devirt_balanced_choice_test.cpp
-        devirt_stored_domain_test.cpp
-        devirt_specialization_shield_test.cpp
-        devirt_specialization_reachability_test.cpp
-        devirt_branch_equality_test.cpp
-        devirt_join_word_root_test.cpp
-        devirt_float_gap_test.cpp
-        devirt_context_cap_test.cpp
-        devirt_dispatch_choice_test.cpp
-        devirt_ir_comparison_test.cpp
-        devirt_memory_intrinsic_test.cpp
-        devirt_branch_fact_test.cpp
-        devirt_indexed_block_test.cpp
-        devirt_reciprocal_numerator_test.cpp
-        devirt_minmax_test.cpp
-        devirt_count_zero_test.cpp
-        devirt_quotient_fit_test.cpp
-        devirt_signed_division_test.cpp
-        devirt_instruction_fetch_test.cpp
-        devirt_runtime_features_test.cpp)
+        devirt/native_call_region_test.cpp
+        devirt/devirt_test.cpp
+        devirt/devirt_exactness_test.cpp
+        devirt/devirt_runtime_failure_test.cpp
+        devirt/devirt_indexed_store_test.cpp
+        devirt/devirt_region_fragment_test.cpp
+        devirt/devirt_region_cache_test.cpp
+        devirt/devirt_raw_fragments_test.cpp
+        devirt/devirt_source_pool_test.cpp
+        devirt/devirt_bytestore_read_test.cpp
+        devirt/devirt_paged_byte_map_test.cpp
+        devirt/devirt_register_capture_test.cpp
+        devirt/devirt_replay_materialization_test.cpp
+        devirt/devirt_provenance_test.cpp
+        devirt/devirt_worklist_scheduling_test.cpp
+        devirt/devirt_join_finite_test.cpp
+        devirt/devirt_finite_word_limit_test.cpp
+        devirt/devirt_rva_context_test.cpp
+        devirt/devirt_balanced_choice_test.cpp
+        devirt/devirt_stored_domain_test.cpp
+        devirt/devirt_specialization_shield_test.cpp
+        devirt/devirt_specialization_reachability_test.cpp
+        devirt/devirt_branch_equality_test.cpp
+        devirt/devirt_join_word_root_test.cpp
+        devirt/devirt_float_gap_test.cpp
+        devirt/devirt_context_cap_test.cpp
+        devirt/devirt_dispatch_choice_test.cpp
+        devirt/devirt_ir_comparison_test.cpp
+        devirt/devirt_memory_intrinsic_test.cpp
+        devirt/devirt_branch_fact_test.cpp
+        devirt/devirt_indexed_block_test.cpp
+        devirt/devirt_reciprocal_numerator_test.cpp
+        devirt/devirt_minmax_test.cpp
+        devirt/devirt_count_zero_test.cpp
+        devirt/devirt_quotient_fit_test.cpp
+        devirt/devirt_signed_division_test.cpp
+        devirt/devirt_instruction_fetch_test.cpp
+        devirt/devirt_runtime_features_test.cpp)
     target_link_libraries(taroo-tests PRIVATE taroo::devirt)
 endif()
 string(JOIN ";" _lld_dirs_joined ${_lld_dirs})
@@ -288,7 +288,13 @@ include(GoogleTest)
 gtest_discover_tests(taroo-tests DISCOVERY_MODE PRE_TEST)
 
 add_test(NAME cli.version COMMAND taroo-cli version)
+add_test(NAME cli.help COMMAND taroo-cli --help)
+set_tests_properties(cli.help PROPERTIES PASS_REGULAR_EXPRESSION "disasm")
 add_test(NAME cli.disasm.x64 COMMAND taroo-cli disasm x86-64 48 01 d8)
 set_tests_properties(cli.disasm.x64 PROPERTIES PASS_REGULAR_EXPRESSION "write_reg.*rax")
 add_test(NAME cli.disasm.arm64 COMMAND taroo-cli disasm aarch64 200002ab)
 set_tests_properties(cli.disasm.arm64 PROPERTIES PASS_REGULAR_EXPRESSION "flag")
+add_test(NAME cli.disasm.bitfacts COMMAND taroo-cli disasm --bit-facts --drop-flags x86-64 31 c0)
+set_tests_properties(cli.disasm.bitfacts PROPERTIES
+    PASS_REGULAR_EXPRESSION "bit-facts:"
+    FAIL_REGULAR_EXPRESSION "unavailable")

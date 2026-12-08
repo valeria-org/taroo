@@ -1,5 +1,5 @@
 #include "taroo/devirt/eval.hpp"
-#include "../src/devirt/symbolic.hpp"
+#include "../../src/devirt/symbolic.hpp"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>

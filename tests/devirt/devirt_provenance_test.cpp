@@ -1,4 +1,4 @@
-#include "../src/devirt/provenance.hpp"
+#include "../../src/devirt/provenance.hpp"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>

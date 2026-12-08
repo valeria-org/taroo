@@ -1,5 +1,5 @@
 #include "taroo/devirt/eval.hpp"
-#include "../src/devirt/symbolic.hpp"
+#include "../../src/devirt/symbolic.hpp"
 #include <gtest/gtest.h>
 
 using namespace taroo;
