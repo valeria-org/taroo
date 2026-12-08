@@ -1,4 +1,13 @@
+// Exception-handler discovery: parses the language-specific data that unwind
+// entries name, to find code only the unwinder reaches (see exceptions.hpp).
+// One Parser per image handles every scheme: PE SEH scope tables, MSVC C++
+// FuncInfo (FH3 and the compressed FH4), and Itanium LSDA call-site tables.
+// The record layouts follow MSVC's ehdata.h / ehdata4.h and the Itanium C++
+// ABI LSDA format.
+
 #include "taroo/discover/exceptions.hpp"
+
+#include "taroo/image/image.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -33,6 +42,48 @@ std::string_view to_string(HandlerScheme scheme) noexcept {
 }
 
 namespace {
+
+// DWARF EH pointer encoding (DW_EH_PE_*) bits above the value format: how
+// the value is applied, and whether it addresses the pointer instead.
+constexpr std::uint8_t kEhApplicationMask = 0x70;
+constexpr std::uint8_t kEhAbsolute = 0x00;   // DW_EH_PE_absptr
+constexpr std::uint8_t kEhPcRelative = 0x10; // DW_EH_PE_pcrel
+constexpr std::uint8_t kEhIndirect = 0x80;   // DW_EH_PE_indirect
+constexpr std::uint8_t kEhOmit = 0xff;       // DW_EH_PE_omit: the field is absent
+
+// Sanity limits on counts read from (possibly hostile) handler data: a table
+// claiming more entries than this is taken as not being one.
+constexpr std::uint32_t kMaxScopes = 1024;       // SEH scopes, catches per try
+constexpr std::uint32_t kMaxStates = 100000;     // unwind states, try blocks
+constexpr std::uint32_t kMaxIpEntries = 1000000; // IP-to-state entries
+
+// FuncInfo (FH3) magic numbers: 0x19930520..0x19930522 in the low 29 bits.
+constexpr std::uint32_t kFH3MagicMask = 0x1fffffff;
+constexpr std::uint32_t kFH3MagicFirst = 0x19930520;
+constexpr std::uint32_t kFH3MagicLast = 0x19930522;
+// FH3 record sizes on x64 (every field 4 bytes).
+constexpr std::uint64_t kFH3UnwindEntrySize = 8;   // UnwindMapEntry {toState, action}
+constexpr std::uint64_t kFH3UnwindActionOffset = 4; // UnwindMapEntry::action
+constexpr std::uint64_t kFH3TryBlockSize = 20;     // TryBlockMapEntry
+constexpr std::uint64_t kFH3HandlerTypeSize = 20;  // HandlerType
+constexpr std::uint64_t kFH3HandlerOffset = 12;    // HandlerType::dispOfHandler
+
+// FuncInfo4 (FH4) header bits.
+constexpr std::uint8_t kFH4IsSeparated = 0x02; // per-segment IP-to-state maps
+constexpr std::uint8_t kFH4HasBBT = 0x04;      // BBT flags field present
+constexpr std::uint8_t kFH4HasUnwindMap = 0x08;
+constexpr std::uint8_t kFH4HasTryMap = 0x10;
+constexpr std::uint8_t kFH4UnknownFlag = 0x80; // a header this parser does not know
+// HandlerType4 flag bits.
+constexpr std::uint8_t kFH4HandlerHasAdjectives = 0x01;
+constexpr std::uint8_t kFH4HandlerHasType = 0x02;
+constexpr std::uint8_t kFH4HandlerHasCatchObject = 0x04;
+constexpr std::uint8_t kFH4HandlerContinuationIsRva = 0x08;
+constexpr unsigned kFH4HandlerContinuationShift = 4; // continuation count in bits 4-5
+// UnwindMapEntry4 type (low two bits): 0 is a no-op entry, 3 has no object.
+constexpr std::uint32_t kFH4UnwindTypeMask = 3;
+constexpr std::uint32_t kFH4UnwindNoOp = 0;
+constexpr std::uint32_t kFH4UnwindNoObject = 3;
 
 // Sequential little-endian reads from the image; `ok` drops on any unmapped
 // byte and stays down.
@@ -86,24 +137,35 @@ public:
         return value >> length;
     }
 
-    // DWARF EH pointer encoding (DW_EH_PE_*): absolute or pc-relative.
+    // A DWARF EH pointer (DW_EH_PE_*): the low nibble is the value format,
+    // the high bits how it applies (absolute or pc-relative only).
     std::uint64_t encoded(std::uint8_t encoding) {
         std::uint64_t field = at_;
         std::uint64_t value = 0;
         switch (encoding & 0x0f) {
-        case 0x00: value = take<std::uint64_t>(); break;
-        case 0x01: value = uleb(); break;
-        case 0x02: value = take<std::uint16_t>(); break;
-        case 0x03: value = u32(); break;
-        case 0x04: value = take<std::uint64_t>(); break;
-        case 0x09: value = static_cast<std::uint64_t>(sleb()); break;
+        case 0x00: value = take<std::uint64_t>(); break; // absptr (64-bit targets)
+        case 0x01: value = uleb(); break;                // uleb128
+        case 0x02: value = take<std::uint16_t>(); break; // udata2
+        case 0x03: value = u32(); break;                 // udata4
+        case 0x04: value = take<std::uint64_t>(); break; // udata8
+        case 0x09: value = static_cast<std::uint64_t>(sleb()); break; // sleb128
         case 0x0a: value = static_cast<std::uint64_t>(static_cast<std::int16_t>(take<std::uint16_t>())); break;
         case 0x0b: value = static_cast<std::uint64_t>(static_cast<std::int64_t>(i32())); break;
-        case 0x0c: value = take<std::uint64_t>(); break;
+        case 0x0c: value = take<std::uint64_t>(); break; // sdata8
         default: return fail();
         }
-        if ((encoding & 0x70) == 0x10) value += field;
-        if ((encoding & 0x80) && ok_) value = image_.read_pointer(value).value_or(0);
+        switch (encoding & kEhApplicationMask) {
+        case kEhAbsolute: break;
+        case kEhPcRelative: value += field; break;
+        // textrel / datarel / funcrel / aligned: not supported, and reading
+        // them as absolute would invent addresses.
+        default: return fail();
+        }
+        if ((encoding & kEhIndirect) && ok_) {
+            auto pointer = image_.read_pointer(value);
+            if (!pointer) return fail();
+            value = *pointer;
+        }
         return value;
     }
 
@@ -149,6 +211,8 @@ std::optional<HandlerScheme> scheme_named(std::string_view name) {
     return std::nullopt;
 }
 
+// Interprets the handler data of unwind entries, appending what each names
+// to `out`. Each parser returns whether the data had the expected shape.
 class Parser {
 public:
     Parser(const image::BinaryImage &image, std::vector<ExceptionHandler> &out)
@@ -159,7 +223,7 @@ public:
     bool seh(const image::UnwindHandler &entry, bool strict) {
         Cursor c(image_, entry.data);
         std::uint32_t count = c.u32();
-        if (!c.ok() || count == 0 || count > 1024) return false;
+        if (!c.ok() || count == 0 || count > kMaxScopes) return false;
         struct Scope {
             std::uint32_t begin, end, handler, target;
         };
@@ -205,21 +269,26 @@ public:
         if (!rva) return false;
         // Funclets name their parent's FuncInfo: interpret it once, for the
         // parent (the first entry in address order).
-        if (!seen_.insert(*rva).second) return true;
+        if (seen_.contains(*rva)) return true;
         Cursor c(image_, base_ + *rva);
-        std::uint32_t magic = c.u32() & 0x1fffffff;
-        if (magic < 0x19930520 || magic > 0x19930522) return false;
+        std::uint32_t magic = c.u32() & kFH3MagicMask;
+        if (magic < kFH3MagicFirst || magic > kFH3MagicLast) return false;
         std::int32_t max_state = c.i32();
         std::uint32_t unwind_map = c.u32();
         std::uint32_t try_count = c.u32();
         std::uint32_t try_map = c.u32();
         std::uint32_t ip_count = c.u32();
         std::uint32_t ip_map = c.u32();
-        if (!c.ok() || max_state < 0 || max_state > 100000 || try_count > 100000 || ip_count > 1000000)
+        if (!c.ok() || max_state < 0 || std::uint32_t(max_state) > kMaxStates || try_count > kMaxStates ||
+            ip_count > kMaxIpEntries)
             return false;
+        // Only a valid FuncInfo is remembered: unnamed SEH scope tables are
+        // tried as FH3 first, and their first dword (the scope count) must
+        // not make later tables with the same count look already parsed.
+        seen_.insert(*rva);
 
         for (std::int32_t s = 0; s < max_state && unwind_map != 0; ++s) {
-            auto action = image_.read_value<std::int32_t>(base_ + unwind_map + 8ull * s + 4);
+            auto action = image_.read_value<std::int32_t>(base_ + unwind_map + kFH3UnwindEntrySize * s + kFH3UnwindActionOffset);
             if (action && *action != 0 && executable(static_cast<std::uint32_t>(*action)))
                 push(entry, HandlerScheme::CxxFH3, HandlerKind::Cleanup,
                      base_ + static_cast<std::uint32_t>(*action), {});
@@ -235,15 +304,15 @@ public:
         }
 
         for (std::uint32_t t = 0; t < try_count; ++t) {
-            Cursor tc(image_, base_ + try_map + 20ull * t);
+            Cursor tc(image_, base_ + try_map + kFH3TryBlockSize * t);
             std::int32_t low = tc.i32(), high = tc.i32();
             tc.i32(); // catchHigh
             std::uint32_t catches = tc.u32();
             std::uint32_t handlers = tc.u32();
-            if (!tc.ok() || catches > 1024) continue;
+            if (!tc.ok() || catches > kMaxScopes) continue;
             auto range = try_range(entry, states, low, high);
             for (std::uint32_t k = 0; k < catches; ++k) {
-                auto handler = image_.read_value<std::uint32_t>(base_ + handlers + 20ull * k + 12);
+                auto handler = image_.read_value<std::uint32_t>(base_ + handlers + kFH3HandlerTypeSize * k + kFH3HandlerOffset);
                 if (handler && executable(*handler))
                     push(entry, HandlerScheme::CxxFH3, HandlerKind::Catch, base_ + *handler, range);
             }
@@ -257,21 +326,21 @@ public:
         if (!rva) return false;
         Cursor c(image_, base_ + *rva);
         std::uint8_t header = c.u8();
-        bool separated = header & 0x02;
-        if (header & 0x04) c.fh4_unsigned(); // BBT flags
-        std::int32_t unwind_map = (header & 0x08) ? c.i32() : 0;
-        std::int32_t try_map = (header & 0x10) ? c.i32() : 0;
+        bool separated = header & kFH4IsSeparated;
+        if (header & kFH4HasBBT) c.fh4_unsigned(); // BBT flags
+        std::int32_t unwind_map = (header & kFH4HasUnwindMap) ? c.i32() : 0;
+        std::int32_t try_map = (header & kFH4HasTryMap) ? c.i32() : 0;
         std::int32_t ip_map = c.i32();
-        if (!c.ok() || (header & 0x80)) return false;
+        if (!c.ok() || (header & kFH4UnknownFlag)) return false;
 
         if (unwind_map != 0) {
             Cursor u(image_, base_ + static_cast<std::uint32_t>(unwind_map));
             std::uint32_t count = u.fh4_unsigned();
-            for (std::uint32_t i = 0; i < count && i < 100000 && u.ok(); ++i) {
-                std::uint32_t type = u.fh4_unsigned() & 3;
-                if (type == 0) continue;
+            for (std::uint32_t i = 0; i < count && i < kMaxStates && u.ok(); ++i) {
+                std::uint32_t type = u.fh4_unsigned() & kFH4UnwindTypeMask;
+                if (type == kFH4UnwindNoOp) continue;
                 std::int32_t action = u.i32();
-                if (type != 3) u.fh4_unsigned(); // object offset
+                if (type != kFH4UnwindNoObject) u.fh4_unsigned(); // object offset
                 if (u.ok() && action != 0 && executable(static_cast<std::uint32_t>(action)))
                     push(entry, HandlerScheme::CxxFH4, HandlerKind::Cleanup,
                          base_ + static_cast<std::uint32_t>(action), {});
@@ -285,7 +354,7 @@ public:
             Cursor ip(image_, base_ + static_cast<std::uint32_t>(ip_map));
             std::uint32_t count = ip.fh4_unsigned();
             std::uint64_t at = entry.begin;
-            for (std::uint32_t i = 0; i < count && i < 1000000 && ip.ok(); ++i) {
+            for (std::uint32_t i = 0; i < count && i < kMaxIpEntries && ip.ok(); ++i) {
                 at += ip.fh4_unsigned();
                 std::int32_t state = static_cast<std::int32_t>(ip.fh4_unsigned()) - 1;
                 states.emplace_back(at, state);
@@ -295,7 +364,7 @@ public:
         if (try_map != 0) {
             Cursor t(image_, base_ + static_cast<std::uint32_t>(try_map));
             std::uint32_t count = t.fh4_unsigned();
-            for (std::uint32_t i = 0; i < count && i < 100000 && t.ok(); ++i) {
+            for (std::uint32_t i = 0; i < count && i < kMaxStates && t.ok(); ++i) {
                 auto low = static_cast<std::int32_t>(t.fh4_unsigned());
                 auto high = static_cast<std::int32_t>(t.fh4_unsigned());
                 t.fh4_unsigned(); // catchHigh
@@ -304,19 +373,19 @@ public:
                 auto range = try_range(entry, states, low, high);
                 Cursor h(image_, base_ + static_cast<std::uint32_t>(handlers));
                 std::uint32_t catches = h.fh4_unsigned();
-                for (std::uint32_t k = 0; k < catches && k < 1024 && h.ok(); ++k) {
+                for (std::uint32_t k = 0; k < catches && k < kMaxScopes && h.ok(); ++k) {
                     std::uint8_t flags = h.u8();
-                    if (flags & 0x01) h.fh4_unsigned(); // adjectives
-                    if (flags & 0x02) h.i32();          // type descriptor
-                    if (flags & 0x04) h.fh4_unsigned(); // catch object
+                    if (flags & kFH4HandlerHasAdjectives) h.fh4_unsigned();
+                    if (flags & kFH4HandlerHasType) h.i32(); // type descriptor RVA
+                    if (flags & kFH4HandlerHasCatchObject) h.fh4_unsigned();
                     std::int32_t funclet = h.i32();
                     if (!h.ok()) break;
                     if (executable(static_cast<std::uint32_t>(funclet)))
                         push(entry, HandlerScheme::CxxFH4, HandlerKind::Catch,
                              base_ + static_cast<std::uint32_t>(funclet), range);
                     // Continuations: RVAs, or offsets from the function start.
-                    for (unsigned n = 0; n < ((flags >> 4) & 3u); ++n) {
-                        std::uint64_t target = (flags & 0x08)
+                    for (unsigned n = 0; n < ((flags >> kFH4HandlerContinuationShift) & 3u); ++n) {
+                        std::uint64_t target = (flags & kFH4HandlerContinuationIsRva)
                                                    ? base_ + static_cast<std::uint32_t>(h.i32())
                                                    : entry.begin + h.fh4_unsigned();
                         if (h.ok() && image_.is_executable(target))
@@ -334,9 +403,9 @@ public:
         Cursor c(image_, entry.data);
         std::uint8_t lp_encoding = c.u8();
         std::uint64_t lp_start = entry.begin;
-        if (lp_encoding != 0xff) lp_start = c.encoded(lp_encoding);
+        if (lp_encoding != kEhOmit) lp_start = c.encoded(lp_encoding);
         std::uint8_t ttype_encoding = c.u8();
-        if (ttype_encoding != 0xff) c.uleb();
+        if (ttype_encoding != kEhOmit) c.uleb(); // type table offset
         std::uint8_t cs_encoding = c.u8();
         std::uint64_t cs_end = c.uleb();
         cs_end += c.at();
@@ -422,16 +491,15 @@ std::vector<ExceptionHandler> exception_handlers(const image::BinaryImage &image
         case HandlerScheme::Seh: parser.seh(entry, false); break;
         case HandlerScheme::CxxFH3: parser.fh3(entry); break;
         case HandlerScheme::CxxFH4: parser.fh4(entry); break;
-        default: break;
+        case HandlerScheme::Lsda: break; // never named on PE
         }
     }
     // One record per (function, kind, target, range).
-    std::ranges::sort(out, {}, [](const ExceptionHandler &h) {
+    auto key = [](const ExceptionHandler &h) {
         return std::tuple(h.function, h.target, h.kind, h.try_begin, h.try_end);
-    });
-    auto dup = std::ranges::unique(out, {}, [](const ExceptionHandler &h) {
-        return std::tuple(h.function, h.target, h.kind, h.try_begin, h.try_end);
-    });
+    };
+    std::ranges::sort(out, {}, key);
+    auto dup = std::ranges::unique(out, {}, key);
     out.erase(dup.begin(), dup.end());
     return out;
 }

@@ -9,11 +9,13 @@
 //     catch continuations (FH4 records them; FH3 funclets return them);
 //   - ELF / Mach-O LSDA call-site tables: landing pads.
 
-#include "taroo/image/image.hpp"
-
 #include <cstdint>
 #include <string_view>
 #include <vector>
+
+namespace taroo::image {
+class BinaryImage;
+}
 
 namespace taroo::discover {
 

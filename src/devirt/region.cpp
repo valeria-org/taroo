@@ -1,4 +1,20 @@
+// Recovering a handler's native extent (stage 1 of devirtualization).
+//
+// recover_region walks native code from a handler entry, decoding one
+// instruction at a time with the archsem lifter and following every
+// statically known successor -- both arms of a conditional branch, and in
+// obfuscated mode a `call` as a jump -- until it reaches a computed transfer
+// (the VM's dispatch), a trap, or a budget limit. The result is a Region:
+// steps keyed by address plus the reason the walk stopped at each exit.
+// RegionFragmentCache lets repeated walks reuse lifted fragments and their
+// decoded control, validated against the current instruction bytes.
+// recover_call_region unions regions across direct-call continuations.
+// lift.cpp turns a Region into LLVM IR.
+
 #include "taroo/devirt/region.hpp"
+
+#include "taroo/image/image.hpp"
+#include "taroo/sem/lifter.hpp"
 
 #include <algorithm>
 #include <format>

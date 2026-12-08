@@ -1,6 +1,15 @@
 #pragma once
 
+// Which input reads fed a handler's dispatch target (EvalOptions::
+// trace_dispatch_dependencies). The evaluator reports each instruction it
+// runs to DispatchProvenance, which keeps, per value and per memory byte, the
+// set of initial reads it depends on. identify_bytecode_dispatch
+// (guest_cfg.cpp) uses the result (EvalResult::dispatch_sources) to tell the
+// bytecode byte from the dispatch table.
+
 #include "taroo/devirt/eval.hpp"
+#include "taroo/image/image.hpp"
+#include "taroo/lift/runtime.hpp"
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
@@ -84,34 +93,29 @@ public:
         } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
             if (auto at = resolve(store->getPointerOperand()); at && store->getValueOperand()->getType()->isIntegerTy())
                 write(*at, (store->getValueOperand()->getType()->getIntegerBitWidth() + 7) / 8, is_local(store->getPointerOperand()));
-        } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-            if (auto *fn = call->getCalledFunction()) {
-                if (fn->getName() == "__taroo_read" || fn->getName() == "__taroo_write") {
-                    const auto at = resolve(call->getArgOperand(1)), buffer = resolve(call->getArgOperand(2)),
-                               count = resolve(call->getArgOperand(3));
-                    if (at && buffer && count && *count <= 64 && is_local(call->getArgOperand(2))) {
-                        const auto bytes = static_cast<unsigned>(*count);
-                        if (fn->getName() == "__taroo_read") {
-                            read(*at, bytes);
-                            write(*buffer, bytes, true);
-                        } else {
-                            read(*buffer, bytes, true);
-                            write(*at, bytes);
-                        }
+        } else if (auto access = lift::runtime::match_memory_access(inst)) {
+            if (access->is_bytes()) {
+                const auto at = resolve(access->address), buffer = resolve(access->buffer),
+                           count = resolve(access->length);
+                if (at && buffer && count && *count <= 64 && is_local(access->buffer)) {
+                    const auto bytes = static_cast<unsigned>(*count);
+                    if (access->is_read()) {
+                        read(*at, bytes);
+                        write(*buffer, bytes, true);
+                    } else {
+                        read(*buffer, bytes, true);
+                        write(*at, bytes);
                     }
                 }
-                const bool reading = fn->getName().starts_with("__taroo_read_");
-                const bool writing = fn->getName().starts_with("__taroo_write_");
-                if (reading || writing) {
-                    const auto type = reading ? call->getType() : call->getArgOperand(2)->getType();
-                    const auto bytes = (type->getIntegerBitWidth() + 7) / 8;
-                    if (auto at = resolve(call->getArgOperand(1))) {
-                        if (reading) read(*at, bytes); else write(*at, bytes);
-                    } else if (reading && !result.indexed_reads.empty()) {
-                        const auto &indexed = result.indexed_reads.back();
-                        if (indexed.selected) read(indexed.addresses[*indexed.selected], bytes);
-                        else for (auto at : indexed.addresses) read(at, bytes);
-                    }
+            } else {
+                const auto bytes = static_cast<unsigned>(*access->bytes);
+                if (auto at = resolve(access->address)) {
+                    if (access->is_read()) read(*at, bytes);
+                    else write(*at, bytes);
+                } else if (access->is_read() && !result.indexed_reads.empty()) {
+                    const auto &indexed = result.indexed_reads.back();
+                    if (indexed.selected) read(indexed.addresses[*indexed.selected], bytes);
+                    else for (auto at : indexed.addresses) read(at, bytes);
                 }
             }
         }

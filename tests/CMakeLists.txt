@@ -1,3 +1,8 @@
+# taroo's test suite:
+#  - cross-compiled C/asm fixtures (ELF, PE, Mach-O; x86-64 and arm64) built
+#    with clang and lld into ${_fixture_dir};
+#  - one GoogleTest binary, taroo-tests, over the libraries in src/;
+#  - CLI smoke tests.
 include(FetchContent)
 
 set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
@@ -33,20 +38,35 @@ endforeach()
 list(REMOVE_DUPLICATES _lld_dirs)
 list(TRANSFORM _lld_dirs PREPEND "-B" OUTPUT_VARIABLE _fixture_link)
 list(PREPEND _fixture_link -fuse-ld=lld)
-set(_fixture_src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample.c")
 set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 file(MAKE_DIRECTORY "${_fixture_dir}")
 set(_fixtures)
-function(taroo_fixture output triple)
+# Cross-compile tests/fixtures/<source> at -O<opt> for <triple> into
+# ${_fixture_dir}/<output> and append it to _fixtures. Remaining arguments
+# are extra clang flags (link mode, exports, libraries); files in
+# _fixture_deps, when set, are extra dependencies (import libraries).
+function(taroo_fixture_from output triple opt source)
     set(out "${_fixture_dir}/${output}")
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O1 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${_fixture_src}"
-        DEPENDS "${_fixture_src}"
+        COMMAND "${TAROO_CLANG}" --target=${triple} -O${opt} -nostdlib ${_fixture_link} ${ARGN}
+                -o "${out}" "${src}"
+        DEPENDS "${src}" ${_fixture_deps}
         COMMENT "Building fixture ${output}"
         VERBATIM)
     set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
 endfunction()
+# Shorthands. Macros, so taroo_fixture_from's PARENT_SCOPE update of
+# _fixtures reaches this directory scope.
+macro(taroo_fixture output triple)                 # sample.c at -O1
+    taroo_fixture_from(${output} ${triple} 1 sample.c ${ARGN})
+endmacro()
+macro(taroo_program_fixture output triple)         # program.c at -O2
+    taroo_fixture_from(${output} ${triple} 2 program.c ${ARGN})
+endmacro()
+macro(taroo_eh_fixture output triple source)       # any source at -O2
+    taroo_fixture_from(${output} ${triple} 2 ${source} ${ARGN})
+endmacro()
 taroo_fixture(sample-x64.so x86_64-linux-gnu -fPIC -shared)
 taroo_fixture(sample-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_fixture(sample-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
@@ -54,63 +74,52 @@ taroo_fixture(sample-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noentry)
 taroo_fixture(sample-x64.dylib x86_64-apple-macos11 -shared -Wl,-undefined,dynamic_lookup)
 taroo_fixture(sample-a64.dylib arm64-apple-macos11 -shared -Wl,-undefined,dynamic_lookup)
 # program.c: switch tables, function pointers, noreturn, recursion (-O2).
-function(taroo_program_fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/program.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
-endfunction()
 taroo_program_fixture(program-x64.so x86_64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_program_fixture(program-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
 taroo_program_fixture(program-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noentry)
-# imports.c: IAT tail call (links kernel32.lib from the Windows SDK).
-if(WIN32)
-    add_custom_command(OUTPUT "${_fixture_dir}/imports-x64.dll"
-        COMMAND "${TAROO_CLANG}" --target=x86_64-pc-windows-msvc -O2 -nostdlib ${_fixture_link} -shared
-                -Wl,-noentry -o "${_fixture_dir}/imports-x64.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c" -lkernel32
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/imports.c"
-        COMMENT "Building fixture imports-x64.dll"
-        VERBATIM)
-    list(APPEND _fixtures "${_fixture_dir}/imports-x64.dll")
-endif()
 # callbacks.c: function pointers in registers (dispatcher).
 foreach(fixture IN ITEMS "callbacks-x64.so;x86_64-linux-gnu;-fPIC;-shared"
                          "callbacks-x64.dll;x86_64-pc-windows-msvc;-shared;-Wl,-noentry")
     list(POP_FRONT fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/callbacks.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    list(APPEND _fixtures "${out}")
+    taroo_fixture_from(${output} ${triple} 2 callbacks.c ${fixture})
 endforeach()
-# seh.c / cxx_eh.cpp: handlers only unwind data reaches (x86-64). The PE
-# builds import __C_specific_handler / __CxxFrameHandler3 from the SDK's
-# vcruntime.
-function(taroo_eh_fixture output triple source)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${ARGN}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${source}"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    set(_fixtures ${_fixtures} "${out}" PARENT_SCOPE)
-endfunction()
-taroo_eh_fixture(cxx_eh-x64.so x86_64-linux-gnu cxx_eh.cpp -fPIC -shared)
+# PE fixtures that import from system DLLs (imports.c, seh.c, cxx_eh.cpp,
+# args.c) link the Windows SDK's import libraries on Windows. Elsewhere they
+# link stubs llvm-dlltool builds from tests/fixtures/implib/*.def, which is
+# enough: off Windows these fixtures are only analyzed, never run.
+set(_pe_import_libs)
+set(_pe_import_deps)
 if(WIN32)
-    taroo_eh_fixture(seh-x64.dll x86_64-pc-windows-msvc seh.c -shared -Wl,-noentry -lvcruntime)
-    taroo_eh_fixture(cxx_eh-x64.dll x86_64-pc-windows-msvc cxx_eh.cpp -shared -Wl,-noentry
-                     -lvcruntime -lmsvcrt -lucrt)
+    set(_pe_cxx_libs -lvcruntime -lmsvcrt -lucrt)
+else()
+    find_program(TAROO_DLLTOOL llvm-dlltool HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}" REQUIRED)
+    set(_implib_dir "${CMAKE_CURRENT_BINARY_DIR}/implib")
+    file(MAKE_DIRECTORY "${_implib_dir}")
+    foreach(lib IN ITEMS kernel32 vcruntime)
+        set(def "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/implib/${lib}.def")
+        add_custom_command(OUTPUT "${_implib_dir}/${lib}.lib"
+            COMMAND "${TAROO_DLLTOOL}" -m i386:x86-64 -d "${def}" -l "${_implib_dir}/${lib}.lib"
+            DEPENDS "${def}"
+            COMMENT "Building import stubs ${lib}.lib"
+            VERBATIM)
+        list(APPEND _pe_import_deps "${_implib_dir}/${lib}.lib")
+    endforeach()
+    set(_pe_import_libs "-L${_implib_dir}")
+    set(_pe_cxx_libs -lvcruntime)
 endif()
+# imports.c: IAT calls and tail calls.
+# seh.c / cxx_eh.cpp: handlers only unwind data reaches (x86-64); the PE
+# builds import __C_specific_handler / __CxxFrameHandler3.
+taroo_eh_fixture(cxx_eh-x64.so x86_64-linux-gnu cxx_eh.cpp -fPIC -shared)
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(imports-x64.dll x86_64-pc-windows-msvc imports.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32)
+taroo_eh_fixture(seh-x64.dll x86_64-pc-windows-msvc seh.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lvcruntime)
+taroo_eh_fixture(cxx_eh-x64.dll x86_64-pc-windows-msvc cxx_eh.cpp -shared -Wl,-noentry
+                 ${_pe_import_libs} ${_pe_cxx_libs})
+set(_fixture_deps)
 # floats.c: FP arguments and results (signature recovery).
 taroo_eh_fixture(floats-x64.so x86_64-linux-gnu floats.c -fPIC -shared)
 taroo_eh_fixture(floats-x64.dll x86_64-pc-windows-msvc floats.c -shared -Wl,-noentry)
@@ -119,9 +128,10 @@ taroo_eh_fixture(types-x64.so x86_64-linux-gnu types.c -fPIC -shared)
 taroo_eh_fixture(types-x64.dll x86_64-pc-windows-msvc types.c -shared -Wl,-noentry)
 # args.c: stack parameters, variadics, import prototypes from call sites.
 taroo_eh_fixture(args-x64.so x86_64-linux-gnu args.c -fPIC -shared)
-if(WIN32)
-    taroo_eh_fixture(args-x64.dll x86_64-pc-windows-msvc args.c -shared -Wl,-noentry -lkernel32)
-endif()
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(args-x64.dll x86_64-pc-windows-msvc args.c -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32)
+set(_fixture_deps)
 # stale_bound.s: a jump-table bound invalidated by an edge found later.
 taroo_eh_fixture(stale_bound-x64.dll x86_64-pc-windows-msvc stale_bound.s -shared -Wl,-noentry
                  -Wl,-export:stale)
@@ -161,15 +171,44 @@ taroo_eh_fixture(flatten-x64.dll x86_64-pc-windows-msvc flatten.c -shared -Wl,-n
 foreach(fixture IN ITEMS "strings-x64.so;x86_64-linux-gnu;-fPIC;-shared"
                          "strings-x64.dll;x86_64-pc-windows-msvc;-shared;-Wl,-noentry")
     list(POP_FRONT fixture output triple)
-    set(out "${_fixture_dir}/${output}")
-    add_custom_command(OUTPUT "${out}"
-        COMMAND "${TAROO_CLANG}" --target=${triple} -O2 -nostdlib ${_fixture_link} ${fixture}
-                -o "${out}" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings.c"
-        COMMENT "Building fixture ${output}"
-        VERBATIM)
-    list(APPEND _fixtures "${out}")
+    taroo_fixture_from(${output} ${triple} 2 strings.c ${fixture})
 endforeach()
+# Devirt runtime feature fixtures (external calls, TEB/TLS, FP, #DE fault exits).
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(extcalls-x64.dll x86_64-pc-windows-msvc extcalls.c -fno-builtin -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32 ${_pe_cxx_libs})
+set(_fixture_deps)
+taroo_eh_fixture(thread_env-x64.dll x86_64-pc-windows-msvc thread_env.c -fno-builtin -shared -Wl,-noentry)
+taroo_eh_fixture(devirt_fp-x64.dll x86_64-pc-windows-msvc devirt_fp.c -fno-builtin -fno-math-errno -shared -Wl,-noentry)
+taroo_eh_fixture(fault_exits-x64.dll x86_64-pc-windows-msvc fault_exits.c -shared -Wl,-noentry)
+# sample.c packed with RELR, and copies of the ELF builds without section
+# headers: the loader then reads relocations from the dynamic table.
+taroo_fixture(sample-x64-relr.so x86_64-linux-gnu -fPIC -shared -Wl,-z,pack-relative-relocs)
+# Without llvm-objcopy, ElfWithoutSections skips itself.
+find_program(TAROO_OBJCOPY llvm-objcopy HINTS "${LLVM_TOOLS_BINARY_DIR}" "${_clang_dir}")
+if(TAROO_OBJCOPY)
+    foreach(elf IN ITEMS sample-x64 sample-a64 sample-x64-relr)
+        add_custom_command(OUTPUT "${_fixture_dir}/${elf}-nosections.so"
+            COMMAND "${TAROO_OBJCOPY}" --strip-sections "${_fixture_dir}/${elf}.so"
+                    "${_fixture_dir}/${elf}-nosections.so"
+            DEPENDS "${_fixture_dir}/${elf}.so"
+            COMMENT "Building fixture ${elf}-nosections.so"
+            VERBATIM)
+        list(APPEND _fixtures "${_fixture_dir}/${elf}-nosections.so")
+    endforeach()
+endif()
+# mingw_static.c: GNU toolchain symbol table shapes, only when MinGW GCC is
+# installed (Loader.MingwStaticFunctionsAreSymbols skips otherwise).
+find_program(TAROO_MINGW_GCC x86_64-w64-mingw32-gcc)
+if(TAROO_MINGW_GCC)
+    add_custom_command(OUTPUT "${_fixture_dir}/mingw_static-x64.dll"
+        COMMAND "${TAROO_MINGW_GCC}" -O1 -shared -nostdlib -o "${_fixture_dir}/mingw_static-x64.dll"
+                "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mingw_static.c"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mingw_static.c"
+        COMMENT "Building fixture mingw_static-x64.dll"
+        VERBATIM)
+    list(APPEND _fixtures "${_fixture_dir}/mingw_static-x64.dll")
+endif()
 add_custom_command(OUTPUT "${_fixture_dir}/sample-fat.dylib"
     COMMAND "${TAROO_LIPO}" -create "${_fixture_dir}/sample-x64.dylib"
             "${_fixture_dir}/sample-a64.dylib" -output "${_fixture_dir}/sample-fat.dylib"
@@ -179,138 +218,84 @@ list(APPEND _fixtures "${_fixture_dir}/sample-fat.dylib")
 add_custom_target(taroo_fixtures DEPENDS ${_fixtures})
 
 add_executable(taroo-tests
-    sem_lifter_test.cpp
-    llvm_smoke_test.cpp
-    image_test.cpp
-    loader_test.cpp
-    bitwright_test.cpp
-    arch_test.cpp
-    translator_test.cpp
-    function_test.cpp
-    discover_test.cpp
-    analysis_test.cpp
-    mba_intrinsics_test.cpp
-    native_call_region_test.cpp
-    native_test.cpp
-    devirt_test.cpp
-    devirt_exactness_test.cpp
-    devirt_runtime_failure_test.cpp
-    devirt_indexed_store_test.cpp
-    devirt_state_profile_test.cpp
-    devirt_region_fragment_test.cpp
-    devirt_region_cache_test.cpp
-    devirt_raw_fragments_test.cpp
-    devirt_source_pool_test.cpp
-    devirt_bytestore_read_test.cpp
-    devirt_paged_byte_map_test.cpp
-    devirt_register_capture_test.cpp
-    devirt_replay_materialization_test.cpp
-    devirt_provenance_test.cpp
-    devirt_expression_table_test.cpp
-    devirt_json_memo_test.cpp
-    devirt_prepared_cache_test.cpp
-    devirt_worklist_scheduling_test.cpp
-    devirt_failure_diagnostics_test.cpp
-    devirt_join_diagnostics_test.cpp
-    devirt_join_finite_test.cpp
-    devirt_join_allocation_test.cpp
-    devirt_join_allocation_profile_test.cpp
-    devirt_finite_word_limit_test.cpp
-    devirt_rva_context_test.cpp
-    devirt_balanced_choice_test.cpp
-    devirt_stored_domain_test.cpp
-    devirt_handler_allocation_profile_test.cpp
-    devirt_specialization_shield_test.cpp
-    devirt_specialization_reachability_test.cpp
-    devirt_branch_equality_test.cpp
-    devirt_join_word_root_test.cpp
-    devirt_float_gap_test.cpp
-    devirt_context_cap_test.cpp
-    devirt_dispatch_choice_test.cpp
-    devirt_ir_comparison_test.cpp
-    devirt_memory_intrinsic_test.cpp
-    carry_loop_test.cpp
-    devirt_branch_fact_test.cpp
-    devirt_indexed_block_test.cpp
-    devirt_reciprocal_numerator_test.cpp
-    devirt_minmax_test.cpp
-    devirt_count_zero_test.cpp
-    devirt_quotient_fit_test.cpp
-    devirt_signed_division_test.cpp
-    devirt_instruction_fetch_test.cpp)
+    core/llvm_smoke_test.cpp
+    core/bitwright_test.cpp
+    core/arch_test.cpp
+    core/sem_lifter_test.cpp
+    image/image_test.cpp
+    image/loader_test.cpp
+    lift/translator_test.cpp
+    lift/function_test.cpp
+    discover/discover_test.cpp
+    discover/jump_tables_test.cpp
+    analysis/analysis_test.cpp
+    analysis/analysis_difftest_test.cpp
+    analysis/mba_intrinsics_test.cpp
+    analysis/carry_loop_test.cpp
+    analysis/native_test.cpp)
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
-    taroo::analysis taroo::devirt taroo::bitwright GTest::gtest_main)
-if(TARGET taroo-cli-hash)
-    target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
-    target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
+    taroo::analysis taroo::bitwright GTest::gtest_main)
+if(TAROO_BUILD_DEVIRT)
+    target_sources(taroo-tests PRIVATE
+        devirt/native_call_region_test.cpp
+        devirt/devirt_test.cpp
+        devirt/devirt_exactness_test.cpp
+        devirt/devirt_runtime_failure_test.cpp
+        devirt/devirt_indexed_store_test.cpp
+        devirt/devirt_region_fragment_test.cpp
+        devirt/devirt_region_cache_test.cpp
+        devirt/devirt_raw_fragments_test.cpp
+        devirt/devirt_source_pool_test.cpp
+        devirt/devirt_bytestore_read_test.cpp
+        devirt/devirt_paged_byte_map_test.cpp
+        devirt/devirt_register_capture_test.cpp
+        devirt/devirt_replay_materialization_test.cpp
+        devirt/devirt_provenance_test.cpp
+        devirt/devirt_worklist_scheduling_test.cpp
+        devirt/devirt_join_finite_test.cpp
+        devirt/devirt_finite_word_limit_test.cpp
+        devirt/devirt_rva_context_test.cpp
+        devirt/devirt_balanced_choice_test.cpp
+        devirt/devirt_stored_domain_test.cpp
+        devirt/devirt_specialization_shield_test.cpp
+        devirt/devirt_specialization_reachability_test.cpp
+        devirt/devirt_branch_equality_test.cpp
+        devirt/devirt_join_word_root_test.cpp
+        devirt/devirt_float_gap_test.cpp
+        devirt/devirt_context_cap_test.cpp
+        devirt/devirt_dispatch_choice_test.cpp
+        devirt/devirt_ir_comparison_test.cpp
+        devirt/devirt_memory_intrinsic_test.cpp
+        devirt/devirt_branch_fact_test.cpp
+        devirt/devirt_indexed_block_test.cpp
+        devirt/devirt_reciprocal_numerator_test.cpp
+        devirt/devirt_minmax_test.cpp
+        devirt/devirt_count_zero_test.cpp
+        devirt/devirt_quotient_fit_test.cpp
+        devirt/devirt_signed_division_test.cpp
+        devirt/devirt_instruction_fetch_test.cpp
+        devirt/devirt_runtime_features_test.cpp)
+    target_link_libraries(taroo-tests PRIVATE taroo::devirt)
 endif()
-target_compile_definitions(taroo-tests PRIVATE TAROO_FIXTURE_DIR="${_fixture_dir}")
+string(JOIN ";" _lld_dirs_joined ${_lld_dirs})
+target_compile_definitions(taroo-tests PRIVATE
+    TAROO_FIXTURE_DIR="${_fixture_dir}"
+    TAROO_CLANG_PATH="${TAROO_CLANG}"
+    TAROO_LLD_DIRS="${_lld_dirs_joined}")
 add_dependencies(taroo-tests taroo_fixtures)
 
 include(GoogleTest)
 gtest_discover_tests(taroo-tests DISCOVERY_MODE PRE_TEST)
 
 add_test(NAME cli.version COMMAND taroo-cli version)
+add_test(NAME cli.help COMMAND taroo-cli --help)
+set_tests_properties(cli.help PROPERTIES PASS_REGULAR_EXPRESSION "disasm")
 add_test(NAME cli.disasm.x64 COMMAND taroo-cli disasm x86-64 48 01 d8)
 set_tests_properties(cli.disasm.x64 PROPERTIES PASS_REGULAR_EXPRESSION "write_reg.*rax")
 add_test(NAME cli.disasm.arm64 COMMAND taroo-cli disasm aarch64 200002ab)
 set_tests_properties(cli.disasm.arm64 PROPERTIES PASS_REGULAR_EXPRESSION "flag")
-
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME devirt.shared_expression_table COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/shared_expression_table_test.py")
-    add_test(NAME devirt.vmcfg_shared_expressions COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_shared_expressions_cli_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --vm-memory "$<TARGET_FILE:taroo-vm-memory>"
-        --fixture "${_fixture_dir}/sample-x64.dll")
-    add_test(NAME devirt.vmcfg_prepared_cache COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_prepared_cache_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --fixture "${_fixture_dir}/sample-x64.dll")
-    add_test(NAME devirt.vmcfg_entry_stack COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_entry_stack_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/vmcfg-entry-stack")
-    if(WIN32)
-        add_test(NAME devirt.external_calls COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/external_calls_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/external-calls")
-        add_test(NAME devirt.thread_environment COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/thread_environment_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/thread-environment")
-        add_test(NAME devirt.floating_point COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/floating_point_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/floating-point")
-        add_test(NAME devirt.fault_exits COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/fault_exits_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/fault-exits")
-    endif()
-    add_test(NAME devirt.block_variant_selection COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_variant_selection_test.py")
-    add_test(NAME devirt.block_guard_facts COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_guard_facts_test.py"
-        --clang "${TAROO_CLANG}" --work "${CMAKE_CURRENT_BINARY_DIR}/block-guard-facts")
-    add_test(NAME devirt.failure_categories COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/failure_categories_test.py")
-    add_test(NAME devirt.block_lowering COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_lowering_test.py"
-        --clang "${TAROO_CLANG}" --work "${CMAKE_CURRENT_BINARY_DIR}/block-lowering"
-        --ir-to-c "$<TARGET_FILE:taroo-ir-to-c>" --irclean "$<TARGET_FILE:taroo-irclean>"
-        --bitwright "${TAROO_WITH_BITWRIGHT}")
-    if(TARGET taroo-cli)
-        add_test(NAME devirt.live_replay COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/live_replay_test.py"
-            --taroo "$<TARGET_FILE:taroo-cli>" --clang "${TAROO_CLANG}"
-            --work "${CMAKE_CURRENT_BINARY_DIR}/live-replay")
-    endif()
-    # The scripts link with `clang -fuse-ld=lld`; put the lld drivers on PATH.
-    get_property(_python_tests DIRECTORY PROPERTY TESTS)
-    list(FILTER _python_tests INCLUDE REGEX "^devirt\\.")
-    list(TRANSFORM _lld_dirs PREPEND "PATH=path_list_prepend:" OUTPUT_VARIABLE _lld_path)
-    set_tests_properties(${_python_tests} PROPERTIES ENVIRONMENT_MODIFICATION "${_lld_path}")
-endif()
+add_test(NAME cli.disasm.bitfacts COMMAND taroo-cli disasm --bit-facts --drop-flags x86-64 31 c0)
+set_tests_properties(cli.disasm.bitfacts PROPERTIES
+    PASS_REGULAR_EXPRESSION "bit-facts:"
+    FAIL_REGULAR_EXPRESSION "unavailable")

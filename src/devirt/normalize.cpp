@@ -1,3 +1,11 @@
+// Simplifying a symbolic expression by a round trip through LLVM.
+//
+// normalize_expression_llvm emits a pure bitwright expression DAG as one LLVM
+// function over its input symbols, runs the O3 pipeline on it, and lowers
+// the single resulting block back into bitwright. Anything the round trip
+// cannot express (a limit, an unsupported instruction, more than one block)
+// leaves the expression unchanged. Results are memoized per arena.
+
 #include "symbolic.hpp"
 #if TAROO_HAS_BITWRIGHT
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -10,10 +18,21 @@
 
 namespace taroo::devirt {
 namespace {
+
+// Normalized results kept per arena. Long call-chain captures reuse many
+// more than 1024 immutable roots, but the cache must stay bounded.
+constexpr std::size_t kMaxNormalizedCacheEntries = 65536;
+
 struct RoundTrip {
     // Some obfuscated functions carry DAGs slightly above 262K nodes. Retain
     // a finite work bound while allowing those roots to reach scalarization.
     static constexpr std::size_t max_nodes = 524288;
+    // Widest value translated either way (an AVX-512 register).
+    static constexpr unsigned max_width = 512;
+    // Recursion depth bound for emit/lower, which walk operands natively.
+    static constexpr unsigned max_depth = 512;
+    // O3 runs: scalarizing packed lanes exposes identities only to a second.
+    static constexpr unsigned o3_rounds = 2;
     SymbolicArena &arena;
     llvm::LLVMContext context;
     llvm::Module module{"pure_expression", context};
@@ -23,7 +42,7 @@ struct RoundTrip {
 
     llvm::Value *emit(bw::Expr e, unsigned depth = 0) {
         if (auto it = emitted.find(e.raw()); it != emitted.end()) return it->second;
-        if (depth > 512 || emitted.size() > max_nodes || e.width() > 512) return nullptr;
+        if (depth > max_depth || emitted.size() > max_nodes || e.width() > max_width) return nullptr;
         auto node = e.node();
         std::vector<llvm::Value *> a;
         for (auto child : node.children) {
@@ -107,9 +126,9 @@ struct RoundTrip {
 
     bw::Expr lower(llvm::Value *v, unsigned depth = 0) {
         if (auto it=lowered.find(v); it!=lowered.end()) return it->second;
-        if (depth > 512 || lowered.size() > max_nodes || !v->getType()->isIntegerTy()) return {};
+        if (depth > max_depth || lowered.size() > max_nodes || !v->getType()->isIntegerTy()) return {};
         const auto width=static_cast<std::uint16_t>(v->getType()->getIntegerBitWidth());
-        if (width > 512) return {};
+        if (width > max_width) return {};
         if (auto *constant=llvm::dyn_cast<llvm::ConstantInt>(v)) return arena.constant(constant->getValue());
         auto *inst=llvm::dyn_cast<llvm::Instruction>(v);
         if (!inst) return {}; // poison, undef, and new inputs never become leaves
@@ -210,7 +229,7 @@ struct RoundTrip {
             auto [e,expanded]=work.back(); work.pop_back();
             if (expanded) { order.push_back(e); continue; }
             if (!seen.insert(e.raw()).second) continue;
-            if (seen.size()>max_nodes || e.width()>512) return root;
+            if (seen.size()>max_nodes || e.width()>max_width) return root;
             if (e.kind()==bw::Kind::Symbol) leaves.emplace(e.raw(),e);
             work.emplace_back(e,true);
             for (auto child:e.children()) work.emplace_back(child,false);
@@ -241,7 +260,7 @@ struct RoundTrip {
         // Scalarizing packed lanes can expose identities only after the first
         // pipeline has completed. Construct each pipeline afresh: the module
         // inliner consumes its nested pass manager during a run.
-        for (unsigned round=0;round<2;++round) {
+        for (unsigned round=0;round<o3_rounds;++round) {
             auto passes=pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
             passes.run(module,mam);
         }
@@ -269,7 +288,7 @@ bw::Expr normalize_expression_llvm(SymbolicArena &arena,bw::Expr value) {
     // Long call-chain captures reuse many more than 1024 immutable roots.
     // Keep the cache bounded, but avoid re-running O3 for every saved register
     // after ordinary address normalization has filled the initial entries.
-    if (arena.llvm_normalized.size()<65536) arena.llvm_normalized.emplace(value.raw(),result);
+    if (arena.llvm_normalized.size()<kMaxNormalizedCacheEntries) arena.llvm_normalized.emplace(value.raw(),result);
     return result;
 }
 } // namespace taroo::devirt

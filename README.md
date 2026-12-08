@@ -1,337 +1,268 @@
 # taroo
 
 > [!IMPORTANT]
-> **Status: Proof of Concept.** `taroo` is a research project exploring how far [Architectura](https://github.com/valeria-org/architectura)'s machine-code semantics can drive LLVM 21 for binary lifting, deobfuscation, and static devirtualization. It is not a maintained or production-ready product; expect rough edges, unmodeled corner cases, and breaking changes. Many subsystems also carry extensive structured export and diagnostic metadata intended for downstream verification/tooling, which can make parts of the implementation verbose or dense to read.
+> **Status: experimental / learning-focused.** taroo is a hands-on experimental
+> binary lifting, recompilation, and devirtualization engine built to be read
+> and learned from. Expect evolving APIs and unmodeled ISA corners as
+> Architectura grows.
 
-`taroo` is a C++23 static binary analysis, lifting, deobfuscation, and devirtualization framework for **x86-64** and **AArch64** machine code. It consumes formal typed RTL instruction semantics from [**Architectura**](https://github.com/valeria-org/architectura) (`archsem-capi`), algebraic bit-vector rewriting and translation validation from [**bitwright**](https://github.com/valeria-org/bitwright) (`bitwright-ffi`), and optimization/codegen infrastructure from **LLVM 21**.
+taroo turns **x86-64** and **AArch64** machine code (PE32+, ELF64, Mach-O, or
+raw bytes) into LLVM 21 IR, recovers stack frames and calling conventions,
+rewrites functions into clean native-signature IR (or C23), and can
+symbolically devirtualize obfuscated VM handlers. It is written in C++23 and
+built on three core projects:
 
----
+- **[Architectura](https://github.com/valeria-org/architectura)**
+  (`archsem-capi`, v0.2.0, C ABI 4.12): decodes each instruction into a typed
+  register-transfer graph (RTL), computes per-instruction bit facts, and ships
+  a reference interpreter (`archsem::Machine`) that taroo difftests against.
+- **[bitwright](https://github.com/valeria-org/bitwright)** (`bitwright-ffi`,
+  C ABI 2): simplifies bit-vector expressions, including mixed
+  boolean-arithmetic (MBA) obfuscation, and verifies rewrites.
+- **LLVM 21**: the IR, optimization pipeline, ELF/Mach-O object readers, and
+  ORC `LLJIT` execution engine.
 
 ## Contents
 
-- [Overview & Pipelines](#overview--pipelines)
-- [Capabilities](#capabilities)
-- [Dependencies & Toolchain](#dependencies--toolchain)
-- [Building & Testing](#building--testing)
-  - [Windows (`clang-cl` + `lld-link`)](#windows-clang-cl--lld-link)
-  - [Linux & macOS](#linux--macos)
-  - [CMake Configuration Options](#cmake-configuration-options)
-  - [Running the Test Suite](#running-the-test-suite)
-- [Quickstart & Common Workflows](#quickstart--common-workflows)
-  - [1. Instruction Disassembly, RTL Inspection & Simplification](#1-instruction-disassembly-rtl-inspection--simplification)
-  - [2. Whole-Program Discovery, Analysis & Clean Native Lifting](#2-whole-program-discovery-analysis--clean-native-lifting)
-  - [3. Differential Testing Against Reference Semantics](#3-differential-testing-against-reference-semantics)
-  - [4. Static Devirtualization, Lowering & Formal Verification](#4-static-devirtualization-lowering--formal-verification)
-- [Tools Inventory](#tools-inventory)
-- [C++ Library Overview](#c-library-overview)
-- [Repository Layout & Documentation](#repository-layout--documentation)
+- [Pipeline at a glance](#pipeline-at-a-glance)
+- [Quickstart (5 minutes)](#quickstart-5-minutes)
+- [Dependencies](#dependencies)
+- [Building](#building)
+- [Build options](#build-options)
+- [Using taroo from C++ (`taroo::Pipeline`)](#using-taroo-from-c-taroopipeline)
+- [Runnable beginner examples](#runnable-beginner-examples)
+- [Running the tests and fuzzers](#running-the-tests-and-fuzzers)
+- [Repository layout](#repository-layout)
+- [Further reading](#further-reading)
 
 ---
 
-## Overview & Pipelines
+## Pipeline at a glance
 
-`taroo` is organized around two complementary static pipelines sharing a common image loader, register model, and semantics translation layer:
+Each stage is a small static library under `src/` with public headers under
+`include/taroo/` (see [ARCHITECTURE.md](ARCHITECTURE.md) for the full tour):
 
-1. **Whole-Program Binary Lifting (`taroo::discover` → `taroo::lift` → `taroo::analysis`)**
-   Loads PE32+, ELF64, Mach-O (including fat/universal binaries), or raw buffers; discovers functions, jump tables, and exception/unwind handlers with CFG closure checks; translates instructions to state-passing LLVM 21 IR; infers stack frames, cross-references, and calling-convention prototypes (`Win64`, `SysV64`, `AAPCS64`); and lowers eligible functions into **clean, native-signature LLVM IR** without `State` structs or guest-memory tokens—capable of recompiling and executing Win64 programs natively.
-2. **Bounded Native-Region Recovery & Static Devirtualization (`taroo::devirt` + `tools/*.py`)**
-   Recovers bounded static native CFGs up to computed transfers across obfuscated `call`/`ret` chains and opaque predicates; lifts handlers or regions with optional concrete bookkeeping registers and private stack windows; and symbolically evaluates the IR over a copy-on-write byte-addressed store (`ByteStore`) backed by `bitwright` bit-vector/IEEE-754 expression DAGs. Higher-level drivers reconstruct bytecode-dispatched guest CFGs, extract exact per-block transfer DAGs, lower them to runtime-checked LLVM IR or Clang C23, and discharge whole-function return, loop-induction, and Windows x64 ABI memory proofs via `bitwright tv`.
-
-```mermaid
-flowchart TD
-    Bin["Binary Image<br/>(PE32+ / ELF64 / Mach-O / Raw)"] --> Loader["taroo::image<br/>Segments, Symbols, Relocs, Imports, Unwind"]
-    Archsem["Architectura (archsem-capi)<br/>Instruction Decode & Typed RTL"] --> Sem["taroo::sem & taroo::arch<br/>Register File & Error-Safe RTL Facade"]
-
-    Loader --> Disc["taroo::discover<br/>Worklist CFG, Jump Tables, SEH/FH3/FH4/LSDA"]
-    Sem --> Disc
-    Disc --> Lift["taroo::lift<br/>State-Passing LLVM 21 IR + Runtime Callbacks"]
-    Lift --> Facts["taroo::analysis<br/>SP Lattice, Stack Promotion, Win64/SysV/AAPCS64 ABI"]
-    Facts --> Clean["Clean Native LLVM IR<br/>Native Wrappers, @image Globals, MBA Simplification"]
-
-    Loader --> Region["taroo::devirt::recover_region<br/>Bounded Static Native CFG"]
-    Sem --> Region
-    Region --> RegLift["taroo::devirt::lift_region<br/>Handler Cache, Stack Window, Carry-Loop & MBA Folding"]
-    RegLift --> Eval["taroo::devirt::evaluate<br/>ByteStore + KnownBits + bitwright DAGs + Z3 Constants"]
-    Eval --> GuestCFG["Guest CFG & Block Semantics<br/>taroo-vmcfg / taroo-vm-memory"]
-    GuestCFG --> Lower["Checked LLVM IR / C23 & SMT Proofs<br/>lower_block_semantics.py / taroo-irclean / prove_*.py"]
-
-    Lift -. "ORC LLJIT" .-> Diff["taroo::testing<br/>Instruction, Function & Clean-IR Difftests"]
-    Clean -. "ORC LLJIT" .-> Diff
-```
+1. **Load (`taroo::image`)**: parse PE32+ (self-contained), ELF64, Mach-O (thin
+   or universal), or raw bytes into an immutable, LLVM-free `BinaryImage`.
+2. **Decode (`taroo::sem`, `taroo::arch`)**: lift instructions into Architectura
+   RTL fragments and bit-level known/demanded facts, mapped onto a canonical
+   `RegisterFile` and centralized `Abi` tables.
+3. **Discover (`taroo::discover`)**: recover function CFGs in parallel,
+   resolve jump tables, decode SEH / C++ / Itanium unwind handlers, and infer
+   `noreturn` functions.
+4. **Lift (`taroo::lift`)**: translate RTL fragments and CFGs into
+   state-passing LLVM IR (`ptr @sub(ptr noalias %state, ptr %mem)`).
+5. **Analyze & Clean (`taroo::analysis`)**: run stack-pointer analysis,
+   non-escaping stack promotion, interprocedural ABI/signature recovery, and
+   `lift_clean` to emit native-signature LLVM IR (plus optional C23 via
+   `emit_c`).
+6. **Devirtualize (`taroo::devirt`, optional)**: recover obfuscated/VM handler
+   regions, partially/symbolically evaluate them over a byte-addressed
+   `ByteStore`, and recover guest CFGs and block transfer functions.
+7. **Verify (`taroo::testing`)**: ORC JIT differential tests comparing lifted
+   instructions, functions, clean IR, and randomized generated C programs
+   against `archsem::Machine`.
 
 ---
 
-## Capabilities
+## Quickstart (5 minutes)
 
-| Subsystem | Highlights | Key Headers |
-| --- | --- | --- |
-| **Image Loading** | LLVM-free `BinaryImage` populated via `llvm::object` for **PE32+** (`x86-64`, `ARM64`, `ARM64EC`, `ARM64X`; separate ILT name vs. IAT slot tracking, delay-load imports, chained `.pdata` function chunks, GuardCF, TLS callbacks), **ELF64** (`PT_LOAD`, PLT/GOT resolution, `.init_array`, `.eh_frame`), **Mach-O** (64-bit thin & universal slices, exports trie, dyld rebase/chained fixups, `LC_FUNCTION_STARTS`), and **Raw** buffers. | `include/taroo/image/` |
-| **Architectures & Semantics** | **x86-64** (GPRs, flags, `zmm0..31`, AVX-512 `k0..7`, x87, MMX, AMX tiles, segment bases, control/system regs) and **AArch64** (`x0..30`, `sp`, `xzr`, NZCV, 2048-bit SVE `v0..31` & predicates, SME `za`/`zt0`, Apple AMX) with exact subregister merge vs. zero-extension rules. | `include/taroo/arch/`<br>`include/taroo/sem/` |
-| **Function Discovery** | Parallel multi-wave worklist over entry/export/symbol/unwind/CFG seeds; SEH, `__CxxFrameHandler3`, `__CxxFrameHandler4`, and Itanium DWARF LSDA handler extraction; dominator-guarded backward slicing for jump tables and pointer-table tail calls with a soundness closure check that prunes stale bounds; tail-jump scope refinement; interprocedural `noreturn` fixpoint. | `include/taroo/discover/` |
-| **State-Passing Lifting** | Total, poison-guarded translation of `archsem` RTL into `%taroo.state.<arch>` LLVM IR (`ptr @sub_<hex>(ptr noalias %state, ptr %mem)`), attaching per-instruction `!taroo.pc` provenance and `inaccessiblemem` alias contracts so LLVM SROA promotes registers across guest memory calls. | `include/taroo/lift/` |
-| **ABI & Clean Native IR** | SCCP-style stack-pointer lattice (`SpValue`), escape-checked stack frame promotion (`promote_stack`), optimistic greatest-fixpoint callee-saved tracking, 32-round interprocedural prototype recovery (`Win64`, `SysV64`, `Aapcs64`), runtime helper recognition (`__chkstk`, CFG dispatch, delay-load thunks), and `lift_clean` generation of native-signature functions with host TEB (`gs:[0x30]`) seeding, `@image` globals, and Win64 foreign-call inline-assembly thunks. | `include/taroo/analysis/` |
-| **Arithmetic Deobfuscation** | Opaque-leaf SSA lowering into `bitwright`'s linear/polynomial MBA and equality-saturation engine (`simplify_mba`), bounded single-input predicate synthesis (`simplify_predicates`), exact 64-bit `xor`/`and` carry-loop collapse (`simplify_carry_loops`), two-round LLVM `-O3` expression normalization, and optional universal Z3 `QF_BV` constant proving. | `include/taroo/expr/`<br>`include/taroo/analysis/mba.hpp` |
-| **Static Devirtualization** | Bounded native-CFG region recovery across obfuscated `call`/`ret` trampolines; SHA-256-bound bitcode handler caches (`NativeHandlerCache`); copy-on-write 64-byte paged symbolic memory (`PagedByteMap` / `ByteStore`); poison-checked `bitwright` DAGs (including IEEE-754 `F16`/`BF16`/`F32`/`F64`/`F128` and certified magic-multiplier remainder bounds); monotone state widening with cross-word functional preservation; bytecode-dispatch detection; worklist guest CFG recovery; exact block-semantics extraction; and Win64 library/TEB/TLS environment modeling. | `include/taroo/devirt/` |
-| **Verification & Proofs** | In-process LLVM ORC `LLJIT` differential testing of instructions and functions against `archsem::Machine`, differential testing of `lift_clean` against state-passing IR (`clean_difftest`), independent pure-Python block-DAG execution with exact rational IEEE-754 arithmetic, C23 emission, and bidirectional SMT equivalence / loop-induction / ABI-memory proofs via `bitwright tv`. | `include/taroo/testing/`<br>`tools/*.py` |
-
----
-
-## Dependencies & Toolchain
-
-| Dependency | Required | Version / ABI | Role & Resolution |
-| --- | --- | --- | --- |
-| **CMake** | Yes | `>= 3.28` | Build configuration (`Ninja` recommended; presets in `CMakePresets.json`). |
-| **C++23 Compiler** | Yes | Clang 21 (`clang-cl` + `lld-link` on Windows) | Must support C++23 (`<expected>`, `<print>`, `<format>`) and 128-bit integers (`__int128`, used in `src/testing/jit_runtime.cpp`; pure `cl.exe` is not supported for tests). |
-| **LLVM** | Yes | **`21.x`** (exact major version `21`) | Core IR, optimization pipelines, `llvm::object` binary parsers, MC, and ORC `LLJIT`. On Windows, must be a static `/MT`, no-RTTI Release build (`_ITERATOR_DEBUG_LEVEL=0`), accompanied by Visual Studio's Windows SDK and **DIA SDK** (`diaguids.lib`). Building tests also requires `clang`, `lld` (`ld.lld`, `lld-link`, `ld64.lld`), `llvm-lipo`, `opt`, and (on Windows) `llvm-lib` in LLVM's tool directory; `clang` and `lld` may instead come from `PATH` (on most Linux distributions `lld` is a separate package). |
-| **[Architectura](https://github.com/valeria-org/architectura)** | Yes | C ABI `4.9` (or later `4.x`), pinned commit `de926f9730f9...` (v0.1.0+) | Instruction decoding, typed RTL semantics, and reference interpreter (`archsem-capi`; compiles `.asem` semantics at build time via `build.rs`). Fetched via CMake `FetchContent` and built with Cargo unless `-DARCHSEM_DIR=<path>` is provided. |
-| **Rust + Cargo** | Yes | `>= 1.100` with `bitwright`, else `>= 1.88` | Compiles the `archsem-capi` and `bitwright-ffi` Rust `staticlib` crates (`+crt-static` on Windows). |
-| **[bitwright](https://github.com/valeria-org/bitwright)** | Optional (`ON` by default) | `v0.32.36`, C ABI `2` | Bit-vector simplification, MBA deobfuscation, symbolic expression arena, and translation validation (`bitwright-ffi`). Controlled by `-DTAROO_WITH_BITWRIGHT=ON/OFF` or local `-DBITWRIGHT_DIR=<path>`. Offline proof scripts in `tools/` also invoke the standalone `bitwright` CLI (`bitwright tv`). |
-| **Z3** | Optional (`OFF` by default) | C++ API (`z3++.h` + `z3`/`libz3`) | Universal `QF_BV` constant proving in `src/devirt/prove_constants.cpp` (`-DTAROO_WITH_Z3=ON`). |
-| **GoogleTest** | Test-only | `v1.17.0` | Fetched automatically by CMake when `TAROO_BUILD_TESTS=ON`. |
-| **Python 3** | Test / Tools | `>= 3.9` (**standard library only**) | Runs the 13 `devirt.*` integration tests and all 15 verification/lowering/corpus scripts in `tools/`. Zero third-party PyPI packages are required. |
-
----
-
-## Building & Testing
-
-### Windows (`clang-cl` + `lld-link`)
-
-Ensure `clang-cl`, `lld-link`, `ninja`, `cargo`, `git`, and an LLVM 21 static (`/MT`, no-RTTI) installation are on `PATH` (or pass `-DLLVM_DIR=<llvm-prefix>/lib/cmake/llvm`). Visual Studio's MSVC STL, Windows SDK, and DIA SDK must be installed (`cmake/TarooLLVM.cmake` locates `diaguids.lib` automatically via `vswhere`).
-
-> [!NOTE]
-> Even the `debug` preset links against the static release CRT (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`, `/MT`, `_ITERATOR_DEBUG_LEVEL=0`) and disables RTTI (`/GR-`) so all C++ targets, GoogleTest, and Rust `staticlib` crates match prebuilt Release LLVM 21 libraries.
-
-```powershell
-# Configure, build, and test (RelWithDebInfo)
-cmake --preset release
-cmake --build --preset release
-ctest --preset release
-
-# Or configure and build Debug
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
-```
-
-Built executables are placed in `build/<preset>/tools/` (`taroo.exe`, `taroo-vmcfg.exe`, `taroo-vm-memory.exe`, `taroo-irclean.exe`, `taroo-ir-to-c.exe`, `taroo-vmpcheck.exe`).
-
-### Linux & macOS
-
-`CMakePresets.json` defines Windows `clang-cl` presets; on Linux or macOS, configure directly with Clang 21 and Ninja:
+Everything lives behind one unified `taroo` CLI (`build/<preset>/tools/taroo`):
 
 ```bash
-cmake -B build/release -G Ninja \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_COMPILER=clang \
-  -DCMAKE_CXX_COMPILER=clang++ \
-  -DLLVM_DIR=/path/to/llvm-21/lib/cmake/llvm
+T=build/linux-release/tools/taroo   # on Windows: build\release\tools\taroo.exe
 
-cmake --build build/release
-ctest --test-dir build/release --output-on-failure
+# Check linked versions and run an LLVM self-test
+$T version
+
+# Decode one x86-64 instruction into RTL + Architectura bit facts
+$T disasm --bit-facts --drop-flags x86-64 31 c0   # xor eax, eax
+$T disasm x86-64 48 01 d8                         # add rax, rbx
+$T lift   x86-64 48 01 d8                         # state-passing LLVM IR
+
+# Simplify an MBA expression with bitwright
+$T simplify --width 64 --deobfuscate "(x ^ y) + 2 * (x & y)"
+
+# Inspect, discover, analyze, and recompile a binary in one step
+$T info target.so --all
+$T discover target.so --list
+$T analyze target.so --dot callgraph.dot
+$T recompile target.so -o clean.ll                # clean native LLVM IR
+$T recompile target.so --c -o clean.c             # scalar C23 output
+
+# Differential-test against Architectura's reference machine
+$T difftest x86-64 --random 10000 --states 4
+$T cleantest target.so
+$T analysis-difftest --seed 1 --cases 4
 ```
 
-*(Optional on POSIX: install OpenSSL development headers so `taroo` links `OpenSSL::Crypto` for streaming SHA-256 frontier hashes on inputs `>= 512 MiB`.)*
+Every subcommand accepts `--help` (or `taroo help <command>`) and supports both
+`--flag value` and `--flag=value`. See [docs/CLI.md](docs/CLI.md) for the
+complete reference.
 
-### CMake Configuration Options
+---
 
-| Variable | Default | Description |
+## Dependencies
+
+| Dependency | Version | Notes |
 | --- | --- | --- |
-| `TAROO_BUILD_TESTS` | `ON` | Build `taroo-tests`, cross-compiled binary fixtures (`taroo_fixtures`), and register CTest suites. |
-| `TAROO_WITH_BITWRIGHT` | `ON` | Fetch/link `bitwright-ffi` (`TAROO_HAS_BITWRIGHT=1`). Set `OFF` to build without MBA simplification or symbolic DAG evaluation (`Rust >= 1.88`). |
-| `TAROO_WITH_Z3` | `OFF` | Link Z3 (`TAROO_HAS_Z3=1`) to enable `--prove-constants` in `taroo vmeval` and `prove_expression_constants`. |
-| `ARCHSEM_DIR` | `""` | Path to a local `architectura` checkout (skips `FetchContent` network clone; verifies ABI `4.9+`). |
-| `BITWRIGHT_DIR` | `""` | Path to a local `bitwright` checkout (skips `FetchContent` network clone; verifies ABI `2`). |
-| `LLVM_DIR` | *(auto)* | Path to LLVM 21's `lib/cmake/llvm` directory if not discoverable via `PATH`. |
-| `TAROO_CARGO_PROFILE` | `"release"` | Cargo `--profile` used when compiling `archsem-capi` and `bitwright-ffi` (`"dev"` outputs to `debug/`). |
-| `TAROO_Z3_INCLUDE_DIR` / `TAROO_Z3_LIBRARY` | *(auto)* | Explicit path to `z3++.h` and `z3`/`libz3` when `TAROO_WITH_Z3=ON`. |
-| `TAROO_DIAGUIDS_LIB` | *(auto)* | Windows override for `DIA SDK/lib/amd64/diaguids.lib` if `vswhere` detection cannot locate Visual Studio. |
-| `TAROO_LD_LLD` / `TAROO_LLD_LINK` / `TAROO_LD64_LLD` | *(auto)* | Explicit paths to lld's ELF, COFF, and Mach-O drivers used to link test fixtures (searched in LLVM's tool directory, next to `clang`, then `PATH`). |
+| CMake | 3.28+ | Uses the Ninja generator (configured by `CMakePresets.json`). |
+| Ninja | recent | |
+| Clang / LLD | 21 | `clang-cl` + `lld-link` on Windows; `clang`/`clang++` + `lld` on Linux. Tests also cross-compile fixtures with `clang` and LLD. |
+| LLVM | 21.x | Development package (`LLVM_DIR`). Tests also use `llvm-lipo`, `llvm-objcopy`, and off Windows `llvm-dlltool`. |
+| Rust & Cargo | 1.100+ | Builds `archsem-capi` and `bitwright-ffi`. |
+| Git | any | CMake fetches Architectura, bitwright, and GoogleTest via `FetchContent`. |
+| Z3 | optional | Solver-checked constant proofs (`-DTAROO_WITH_Z3=ON`). Without it, 4 solver tests skip. |
+| MinGW GCC | optional | `x86_64-w64-mingw32-gcc` builds 1 optional loader fixture; skips when absent. |
 
-### Running the Test Suite
-
-When `TAROO_BUILD_TESTS=ON`, CMake cross-compiles 35 binary test fixtures (`.so`, `.dll`, `.dylib`, and universal `sample-fat.dylib`) via `clang -fuse-ld=lld` and `llvm-lipo`, builds the 60-file GoogleTest suite (`taroo-tests`), and registers CLI smoke tests plus Python `devirt.*` integration tests:
-
-```powershell
-# Run the full test suite
-ctest --preset release
-
-# Run only CLI smoke tests
-ctest --preset release -R "^cli\."
-
-# Run Python devirtualization & lowering integration tests
-ctest --preset release -R "^devirt\."
-
-# Run ORC JIT reference-machine & clean-IR differential test suites
-ctest --preset release -R "Translator\.|FunctionFixtures\.|CleanDifftest\."
-```
+CMake pins Architectura at v0.2.0 (`2cec6a58`, C ABI 4.12) and bitwright at
+`v0.32.37` (C ABI 2). To build against local checkouts, pass
+`-DARCHSEM_DIR=<path>` or `-DBITWRIGHT_DIR=<path>`.
 
 ---
 
-## Quickstart & Common Workflows
+## Building
 
-### 1. Instruction Disassembly, RTL Inspection & Simplification
+### Windows (`clang-cl` + static `/MT`, no-RTTI LLVM 21)
 
-```powershell
-# Verify LLVM 21, archsem ABI, and bitwright linkage
-build/release/tools/taroo version
-
-# Decode raw x86-64 or AArch64 bytes into Architectura typed RTL
-build/release/tools/taroo disasm x86-64 48 01 d8
-build/release/tools/taroo disasm aarch64 200002ab
-
-# Lift a single instruction to standalone state-passing LLVM 21 IR
-build/release/tools/taroo lift x86-64 48 01 d8
-
-# Simplify an algebraic or Mixed Boolean-Arithmetic (MBA) expression via bitwright
-build/release/tools/taroo simplify --width 64 --deobfuscate "(x ^ y) + 2 * (x & y)"
-
-# Inspect a PE, ELF, or Mach-O image (segments, imports, exports, unwind & discovery seeds)
-build/release/tools/taroo info C:/Windows/System32/notepad.exe --all
-```
-
-### 2. Whole-Program Discovery, Analysis & Clean Native Lifting
+From a Visual Studio Developer PowerShell with `clang-cl`, `lld-link`, `ninja`,
+`cargo`, and `git` on `PATH` (pass `-DLLVM_DIR=<llvm>/lib/cmake/llvm` if LLVM
+is not auto-discovered):
 
 ```powershell
-# Discover functions, jump tables, and exception handlers (and evaluate stripped recall)
-build/release/tools/taroo discover target.dll --list
-build/release/tools/taroo discover target.dll --stripped
-
-# Recover stack frames, calling conventions, prototypes, string xrefs, and Graphviz call graph
-build/release/tools/taroo analyze target.dll --json=facts.json --dot=callgraph.dot
-
-# Lift the whole binary to state-passing LLVM IR (or bitcode with -o=program.bc)
-build/release/tools/taroo lift-program target.dll --promote-stack -o=state.ll
-
-# Lift the binary to clean, native-signature LLVM IR (with MBA deobfuscation & @image globals)
-build/release/tools/taroo lift-clean target.dll -o=clean.ll
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
 ```
 
-### 3. Differential Testing Against Reference Semantics
+`release` builds `RelWithDebInfo` (matching the static `/MT`,
+`_ITERATOR_DEBUG_LEVEL=0`, no-RTTI LLVM 21 build). The `debug` preset keeps the
+same CRT settings with debug info and lower optimization.
 
-`taroo` includes built-in ORC `LLJIT` differential harnesses to validate lifted IR without trusting static inspection alone:
+### Linux (`clang-21` + LLD)
 
-```powershell
-# Fuzz 10,000 random x86-64 encodings in LLVM ORC JIT against archsem's reference machine
-build/release/tools/taroo difftest x86-64 --random 10000 --states 4
-
-# Differential-test discovered functions in a binary against archsem's reference machine
-build/release/tools/taroo fndifftest target.dll --opt --abi --limit=200
-
-# Differential-test clean native-signature IR against the state-passing lift
-build/release/tools/taroo cleantest target.dll
+```bash
+sudo apt install cmake ninja-build git clang-21 lld-21 llvm-21-dev
+# Ensure rustc/cargo >= 1.100 (or pass -DTAROO_RUST_TOOLCHAIN=1.100.0)
+cmake --preset linux-release
+cmake --build --preset linux-release
+ctest --preset linux-release --output-on-failure
 ```
 
-### 4. Static Devirtualization, Lowering & Formal Verification
-
-For virtualized functions (e.g., bytecode-dispatched VM handlers) or heavily obfuscated native regions:
-
-```powershell
-# 1. Inspect a bounded native handler region and lift it with concrete bookkeeping registers
-build/release/tools/taroo vmregion protected.dll 0x140012340
-build/release/tools/taroo vmlift protected.dll 0x140012340 --set=rsp=0x7ffe0008 --fold-carry-loops
-
-# 2. Walk or explore VM handlers symbolically over ByteStore + bitwright DAGs
-build/release/tools/taroo vmeval protected.dll ExportedVmFn --set=rsp=0x7ffe0008 --chain=64 --summary --program
-
-# 3. Recover the complete guest CFG and exact per-block bit-vector/FP DAG semantics
-build/release/tools/taroo-vmcfg protected.dll ExportedVmFn out/fn --memory-semantics --shared-expressions
-
-# 4. Independently validate CFG invariants and execute the block DAG in pure Python
-python tools/check_guest_cfg.py out/fn.cfg.json
-python tools/check_block_semantics.py out/fn --random 500 --randomize-registers
-
-# 5. Lower block DAGs to checked & return-projected LLVM IR, clean MBA/predicates, and emit C23
-python tools/lower_block_semantics.py out/fn out/checked.ll --also-project out/projected.ll
-opt -passes="function(mem2reg),default<O2>" -vectorize-loops=false -vectorize-slp=false -S out/projected.ll -o out/folded.ll
-build/release/tools/taroo-irclean out/folded.ll out/clean.ll --unary
-build/release/tools/taroo-ir-to-c out/clean.ll out/clean.c
-
-# 6. Formally prove recovery contracts & bidirectional return equivalence against reference IR
-python tools/prove_block_program.py out/fn reference.ll out/proof `
-  --recovered-ir out/clean.ll --llvm-bin C:/llvm-21/bin --bitwright C:/bin/bitwright.exe --max-steps 64
-```
-
-See [docs/DEVIRT_AND_PROOFS.md](docs/DEVIRT_AND_PROOFS.md) for the complete devirtualization, interactive frontier/resume stepping, corpus sweeping, loop-induction, and Windows x64 ABI memory proof workflows.
+If Clang is installed as unversioned `clang`/`clang++`, pass
+`-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++`.
 
 ---
 
-## Tools Inventory
+## Build options
 
-### C++ Executables (`tools/`)
-
-| Binary | Source | Purpose |
+| Option | Default | Effect |
 | --- | --- | --- |
-| `taroo` | `tools/taroo-cli/main.cpp` | Primary CLI driver with **20 subcommands** covering disassembly, image inspection, single-instruction/function/whole-program/clean lifting, ABI analysis, ORC JIT differential testing, and native-region/VM lifting & symbolic evaluation (`vmregion`, `vmlift`, `vmeval`). |
-| `taroo-vmcfg` | `tools/vmcfg.cpp` | Worklist abstract-interpretation (and trace-projection) driver that recovers bytecode-dispatched guest CFGs (`.cfg.json`, `.cfg.dot`) and exact per-block DAG semantics (`.blocks.meta.json`, `.blocks.jsonl`). |
-| `taroo-vm-memory` | `tools/vm_memory.cpp` | Replays native VM handlers from saved block-entry facts to attach complete execution-ordered native memory traces and optional symbolic caller-visible memory slots for ABI barrier proofs. |
-| `taroo-irclean` | `tools/irclean.cpp` | Post-processes lowered LLVM IR with `-O2`, verified `simplify_mba` rounds, SMT-checked `simplify_predicates` (`.proofs.json`), and fail-closed `--unary` signature wrapping. |
-| `taroo-ir-to-c` | `tools/ir_to_c.cpp` | Fail-closed Clang C23 backend for scalar integer SSA (`1..128`-bit integers via `_BitInt(128)`, parallel-copy `phi` lowering, funnel shifts, `goto` CFG). |
-| `taroo-vmpcheck` | `tools/vmpcheck.cpp` | Standalone integration checker evaluating lifted VM handlers on concrete inputs against C++ reference oracles without loading or executing the protected DLL. |
-
-### Python Verification, Lowering & Proof Scripts (`tools/*.py`)
-
-| Script | Role |
-| --- | --- |
-| `lower_block_semantics.py` | Fail-closed compiler from `.cfg.json` + `.blocks.jsonl` to runtime-checked or return-projected LLVM IR (`.ll` + `.ll.json`). |
-| `check_block_semantics.py` | Pure-Python independent block-DAG interpreter (with exact IEEE-754 via `ieee754.py`) and differential oracle tester. |
-| `check_guest_cfg.py` | Validates guest CFG structural invariants, SCC loop counts, and trace-coverage inclusion. |
-| `check_lowered_semantics.py` | Compiles/loads lowered `.dll`/`.so` exports via `ctypes` and tests them against reference oracles without touching the protected binary. |
-| `check_light_cases.py` | Batch compiler and dense-grid + random differential validator across `sweep_vmcorpus.py` outputs. |
-| `prove_block_program.py` | Proves bounded recovery contracts and bidirectional whole-function equivalence via `bitwright tv` (assisted by `proof_normalize.py`). |
-| `prove_loop_steps.py` | Compositional single-step inductive equivalence and bounded-termination prover for `(accumulator, counter)` loops. |
-| `complete_loop_proof.py` | Composes prior checked-DAG proofs with `prove_loop_steps.py` loop induction by transitivity. |
-| `audit_memory_effects.py` | Inventories ordered guest memory accesses against mapped image sections vs. `outside-image`. |
-| `prove_abi_memory.py` | Upgrades return proofs to full Windows x64 ABI + observable-memory certificates (assisted by `abi_memory.py` and PE/PDB RSDS binding). |
-| `sweep_vmcorpus.py` | Parallel, CPU/wall-bounded cold-process recovery and LLVM lowering census across protected DLL exports. |
-| `report_vmcorpus.py` | Generates searchable dark-mode HTML dashboards (`index.html`), `summary.json`, and `cases.csv` from a corpus sweep. |
-
-Full CLI flags, defaults, and examples are documented in [docs/CLI.md](docs/CLI.md) and [docs/DEVIRT_AND_PROOFS.md](docs/DEVIRT_AND_PROOFS.md).
+| `TAROO_BUILD_TESTS` | `ON` | Build `taroo-tests`, cross-compiled fixtures, and CTest checks. |
+| `TAROO_BUILD_EXAMPLES` | `ON` | Build the runnable beginner examples in `examples/`. |
+| `TAROO_BUILD_DEVIRT` | `ON` | Build `taroo_devirt`, devirt tests, and `vm*` CLI subcommands. Set `OFF` for a leaner core lifter/recompiler build. |
+| `TAROO_BUILD_FUZZERS` | `OFF` | Build Clang + ASan libFuzzer harnesses (`fuzz_elf`, `fuzz_coff`, `fuzz_macho`) for `src/image/`. |
+| `TAROO_WITH_BITWRIGHT` | `ON` | Link bitwright for MBA simplification and symbolic devirt evaluation. |
+| `TAROO_WITH_Z3` | `OFF` | Link Z3 for solver-checked constant proofs (`taroo vmeval --prove-constants`). |
+| `TAROO_RUST_TOOLCHAIN` | empty | Override rustup toolchain for Cargo builds (e.g. `1.100.0`). |
+| `TAROO_CARGO_PROFILE` | `release` | Cargo build profile for `archsem-capi` and `bitwright-ffi`. |
+| `ARCHSEM_DIR` / `BITWRIGHT_DIR` | empty | Use local checkouts instead of `FetchContent`. |
+| `LLVM_DIR` | auto | Path to LLVM 21's `lib/cmake/llvm`. |
 
 ---
 
-## C++ Library Overview
+## Using taroo from C++ (`taroo::Pipeline`)
 
-All public headers live under `include/taroo/` and expose C++23 `taroo::Result<T>` (`std::expected<T, taroo::Error>`) at subsystem boundaries so exceptions never cross LLVM frames:
+Every public API returns `taroo::Result<T>` (`std::expected<T, taroo::Error>`),
+so no exception crosses into caller code or LLVM. For most workflows,
+`taroo::Pipeline` (in `<taroo/pipeline.hpp>`) owns every stage in the right
+lifetime order and satisfies prerequisites automatically:
 
 ```cpp
-#include "taroo/analysis/clean.hpp"
-#include "taroo/analysis/facts.hpp"
-#include "taroo/analysis/program_module.hpp"
-#include "taroo/discover/program.hpp"
-#include "taroo/image/loader.hpp"
+#include "taroo/pipeline.hpp"
 
-#include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/Module.h>
+#include <print>
 
-auto image = taroo::image::load_file("sample.dll");
-auto program = taroo::discover::discover_program(*image);
+int main() {
+    auto pipe = taroo::recompile_file("sample.dll");
+    if (!pipe) {
+        std::println(stderr, "error: {}", pipe.error().message);
+        return 1;
+    }
 
-llvm::LLVMContext ctx;
-auto analysis_ir = taroo::analysis::lift_program(
-    ctx, *program, {.optimize = true, .analysis_markers = true});
-auto facts = taroo::analysis::analyze(*program, *analysis_ir->module);
-auto clean = taroo::analysis::lift_clean(ctx, *program, facts);
-// clean->module holds verified, native-signature LLVM 21 IR
+    // Inspect recovered signatures or emit clean LLVM IR / C23:
+    auto ir = pipe->emit_ir();
+    if (ir) std::print("{}", *ir);
+}
+```
+
+Lower-level stage headers (`taroo/image/loader.hpp`, `taroo/sem/lifter.hpp`,
+`taroo/discover/program.hpp`, `taroo/lift/translator.hpp`,
+`taroo/analysis/clean.hpp`, `taroo/devirt/guest_cfg.hpp`) remain directly
+usable when you want fine-grained control. Link against the `taroo::*` CMake
+targets in `src/CMakeLists.txt`.
+
+---
+
+## Runnable beginner examples
+
+Built into `build/<preset>/examples/` when `TAROO_BUILD_EXAMPLES=ON` (and
+verified as CTest smoke tests):
+
+| Example | What it demonstrates |
+| --- | --- |
+| [01_lift_instruction.cpp](examples/01_lift_instruction.cpp) | Decode a single x86-64 instruction with Architectura, inspect its RTL and bit facts, and lift it to optimized LLVM IR. |
+| [02_inspect_and_discover.cpp](examples/02_inspect_and_discover.cpp) | Load a binary into `BinaryImage`, print segments/exports/imports, run `discover_program`, and list recovered function signatures. |
+| [03_recompile_and_jit.cpp](examples/03_recompile_and_jit.cpp) | Recompile a binary with `taroo::Pipeline`, move the clean LLVM module into an ORC `LLJIT`, and call the recompiled native function directly (`sample_add(19, 23) = 42`). |
+| [04_devirt_region.cpp](examples/04_devirt_region.cpp) | Recover an obfuscated handler region, recover a guest CFG, and print its summary and Graphviz DOT output (`TAROO_BUILD_DEVIRT=ON`). |
+
+---
+
+## Running the tests and fuzzers
+
+```bash
+ctest --preset release --output-on-failure
+ctest --preset release -R "^JumpTables|^Loader"      # jump-table matrix + loader tests
+ctest --preset release -R "AnalysisDifftest"         # randomized C differential tests
+ctest --preset release -R "^Example\.|^cli\."        # examples + CLI smoke tests
+```
+
+To build and run the libFuzzer + ASan harnesses for the ELF, PE, and Mach-O
+loaders (Clang required):
+
+```bash
+cmake -B build/fuzz -G Ninja -DTAROO_BUILD_FUZZERS=ON -DTAROO_BUILD_TESTS=OFF -DTAROO_BUILD_EXAMPLES=OFF
+cmake --build build/fuzz --target fuzz_elf fuzz_coff fuzz_macho
+./build/fuzz/tests/image/fuzz/fuzz_elf corpus_elf/ -max_total_time=600
 ```
 
 ---
 
-## Repository Layout & Documentation
+## Repository layout
 
 ```text
 taroo/
-├── cmake/                  # Modular CMake rules (LLVM 21, Cargo, Architectura, bitwright, Z3, flags)
+├── cmake/            CMake modules (LLVM, Cargo, Architectura, bitwright, Z3, flags)
 ├── docs/
-│   ├── CLI.md              # Complete reference for all 6 C++ executables & 20 taroo subcommands
-│   └── DEVIRT_AND_PROOFS.md# Guide to VM/region recovery, Python lowering, SMT proofs & JSON schemas
-├── include/taroo/          # Public C++23 headers (core, image, arch, sem, expr, lift, discover, analysis, devirt, testing)
-├── src/                    # Implementation of the 10 static taroo::* libraries
-├── tools/                  # C++ CLI drivers (taroo-cli, vmcfg, irclean, ir_to_c, ...) & 15 Python tools
-├── tests/                  # 60 GTest C++ suites, 13 Python integration tests & cross-compiled C/C++/ASM fixtures
-├── ARCHITECTURE.md         # Deep-dive subsystem internals, library DAG, pass ordering & soundness contracts
-└── README.md               # Project overview, build instructions & quickstart workflows
+│   ├── CLI.md        complete reference for the unified `taroo` CLI
+│   └── DEVIRT.md     VM region lifting, symbolic evaluation, and guest-CFG recovery
+├── examples/         4 standalone beginner C++23 walkthroughs (01..04)
+├── include/taroo/    public headers, one directory per library (+ pipeline.hpp)
+├── src/              libraries: core, image, arch, sem, expr, lift, discover,
+│                     analysis, devirt (optional), testing
+├── tools/taroo-cli/  unified `taroo` CLI split by command group under commands/
+├── tests/            GoogleTest suite grouped by subsystem (core, image, lift,
+│                     discover, analysis, devirt) + image/fuzz/ + fixtures/
+├── ARCHITECTURE.md   stage-by-stage walkthrough of the codebase
+└── CMakePresets.json Windows (`debug`, `release`) and Linux (`linux-debug`, `linux-release`)
 ```
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Library dependency graph, internal data structures, exact IR conventions (`State`, `__taroo_*` callbacks, `!taroo.pc`), pass ordering, symbolic evaluator internals, and semantic pitfalls.
-- **[docs/CLI.md](docs/CLI.md)** — Exhaustive command-line reference for `taroo`, `taroo-vmcfg`, `taroo-vm-memory`, `taroo-irclean`, `taroo-ir-to-c`, and `taroo-vmpcheck`, including debug environment variables.
-- **[docs/DEVIRT_AND_PROOFS.md](docs/DEVIRT_AND_PROOFS.md)** — End-to-end static devirtualization workflow, coverage/soundness hierarchy, Python lowering/proof scripts reference, and JSON artifact schemas.
+---
+
+## Further reading
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — stage-by-stage map of every library,
+  data structure, and file.
+- [docs/CLI.md](docs/CLI.md) — every `taroo` subcommand, flag, and default.
+- [docs/DEVIRT.md](docs/DEVIRT.md) — how VM handler recovery, symbolic
+  evaluation, and guest-CFG construction work.

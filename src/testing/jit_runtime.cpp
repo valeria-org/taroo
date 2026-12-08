@@ -1,6 +1,13 @@
+// The host side of taroo's runtime ABI for JIT-compiled lifted code (see
+// jit_runtime.hpp): the __taroo_* callbacks over a JitMemory, the
+// deterministic cpuid/xgetbv model both difftest sides share, and the C
+// runtime and compiler-rt routines the JIT must be handed explicitly.
+
 #include "taroo/testing/jit_runtime.hpp"
 
 #include "taroo/lift/runtime.hpp"
+
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +36,8 @@ void JitMemory::attach(const image::BinaryImage &backing) {
 }
 
 namespace {
+
+// ─── runtime callbacks (the __taroo_* symbols) ──────────────────────────────
 
 JitMemory &memory(void *mem) { return *static_cast<JitMemory *>(mem); }
 
@@ -111,7 +120,7 @@ void rt_opaque(void *, void *mem, const char *name, const void *args, void *resu
         return;
     }
     // Limb counts of the modelled signatures: cpuid(i32, i32) -> 4 x i32,
-    // xgetbv(i32) -> i64.
+    // xgetbv(i32) -> i64, aarch64.fp.round.controls(i32) -> i3.
     std::size_t arg_count = op == "x86.cpuid" ? 2 : 1;
     std::size_t result_count = op == "x86.cpuid" ? 4 : 1;
     emulate_opaque(op, std::span(static_cast<const std::uint64_t *>(args), arg_count),
@@ -124,6 +133,8 @@ std::uint64_t rt_unwind(void *, std::uint64_t) { return 0; }
 std::uint64_t rt_environment(void *, std::uint32_t, std::uint32_t, std::uint64_t fallback) {
     return fallback;
 }
+
+// ─── compiler-rt and libc replacements ──────────────────────────────────────
 
 // compiler-rt's 128-bit division, which the JIT links against for i128
 // udiv/urem (x86 DIV/IDIV r64). Long division on halves: `/` on __int128
@@ -154,23 +165,32 @@ u128 rt_umodti3(u128 n, u128 d) {
     udivmod128(n, d, &r);
     return r;
 }
+// The sign is applied in unsigned arithmetic: INT128_MIN / 1 has quotient
+// magnitude 2^127, and negating that as an s128 would overflow.
 s128 rt_divti3(s128 n, s128 d) {
     u128 q = udivmod128(magnitude(n), magnitude(d), nullptr);
-    return (n < 0) != (d < 0) ? -static_cast<s128>(q) : static_cast<s128>(q);
+    return static_cast<s128>((n < 0) != (d < 0) ? u128{0} - q : q);
 }
 s128 rt_modti3(s128 n, s128 d) {
     u128 r;
     udivmod128(magnitude(n), magnitude(d), &r);
-    return n < 0 ? -static_cast<s128>(r) : static_cast<s128>(r);
+    return static_cast<s128>(n < 0 ? u128{0} - r : r);
+}
+
+// wcslen over 16-bit units, whatever the host's wchar_t: the state side's
+// model of the import (clean_difftest.cpp) scans 2-byte units too, and
+// std::wcslen scans 4-byte ones on Linux and macOS.
+std::size_t rt_wcslen16(const char16_t *s) {
+    std::size_t n = 0;
+    while (s[n] != 0) ++n;
+    return n;
 }
 
 } // namespace
 
-bool is_hint_intrinsic(std::string_view name) {
-    return name == "PAUSE" || name == "x86.pause" || name.starts_with("x86.prefetch");
+bool has_opaque_model(std::string_view name) {
+    return name == "x86.cpuid" || name == "x86.xgetbv" || name == "aarch64.fp.round.controls";
 }
-
-bool has_opaque_model(std::string_view name) { return name == "x86.cpuid" || name == "x86.xgetbv"; }
 
 bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,
                     std::span<std::uint64_t> results) {
@@ -192,6 +212,13 @@ bool emulate_opaque(std::string_view name, std::span<const std::uint64_t> args,
     if (name == "x86.xgetbv" && !args.empty() && !results.empty()) {
         // XCR0 = x87 | SSE | AVX; other XCRs zero.
         results[0] = static_cast<std::uint32_t>(args[0]) == 0 ? 7 : 0;
+        return true;
+    }
+    if (name == "aarch64.fp.round.controls" && !args.empty() && !results.empty()) {
+        // The effective FPCR AH / merging / FIZ controls (bits 0-2). The
+        // modelled AArch64 CPU lacks FEAT_AFP, so they all read as zero
+        // whatever FPCR holds (Architectura's arm64::fp_round::controls).
+        results[0] = 0;
         return true;
     }
     return false;
@@ -254,7 +281,7 @@ std::vector<std::pair<std::string, std::uint64_t>> compiler_support_symbols() {
     add("memmove", &std::memmove);
     add("memcmp", &std::memcmp);
     add("strlen", &std::strlen);
-    add("wcslen", &std::wcslen);
+    add("wcslen", &rt_wcslen16);
     return out;
 }
 

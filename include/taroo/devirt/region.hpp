@@ -21,17 +21,27 @@
 
 #include "taroo/core/arch.hpp"
 #include "taroo/core/error.hpp"
-#include "taroo/image/image.hpp"
-#include "taroo/sem/lifter.hpp"
 
-#include <cstdint>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace archsem {
+class Fragment;
+}
+namespace taroo::image {
+class BinaryImage;
+}
+namespace taroo::sem {
+using archsem::Fragment;
+class Lifter;
+}
 
 namespace taroo::devirt {
 
@@ -64,14 +74,17 @@ enum class RegionExit : std::uint8_t {
 
 std::string_view to_string(RegionExit exit) noexcept;
 
-// One decoded instruction of a region.
+// A lifted instruction kept alongside its step so translation need not lift
+// it again. Reuse is valid only while the instruction bytes, architecture and
+// fragment optimization mode still match what it was lifted from.
 struct RetainedRegionFragment {
-    std::shared_ptr<const sem::Fragment> fragment;
-    std::vector<std::uint8_t> encoding;
+    std::shared_ptr<const sem::Fragment> fragment; // immutable, shared with caches
+    std::vector<std::uint8_t> encoding;            // the bytes it was lifted from
     Arch arch;
-    bool optimized;
+    bool optimized; // sem::Lifter::optimizes_fragments() at lift time
 };
 
+// One decoded instruction of a region.
 struct RegionStep {
     std::uint64_t address = 0;
     std::uint32_t length = 0;
@@ -82,9 +95,12 @@ struct RegionStep {
     // A `call` whose target was followed, or a `ret` that went back to a
     // pushed address: the flow is ordinary, the mnemonic is not.
     bool synthetic_flow = false;
+    // Set when RegionOptions::retain_fragments was on.
     std::optional<RetainedRegionFragment> retained;
 };
 
+// The native extent of one handler: its instructions and where the walk
+// stopped.
 struct Region {
     std::uint64_t entry = 0;
     // By address, so the region reads in address order and an instruction

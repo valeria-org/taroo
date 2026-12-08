@@ -1,8 +1,11 @@
 #pragma once
 
 // The in-memory model of a loaded binary: mapped segments, symbols, imports,
-// exports, pointer relocations and function seeds. Deliberately free of LLVM
-// types; the loaders (taroo/image/loader.hpp) populate it.
+// exports, pointer relocations and function seeds. This is the first stage
+// of the pipeline: the loaders (taroo/image/loader.hpp) turn a PE, ELF or
+// Mach-O file into a BinaryImage, and every later stage (lifting, function
+// discovery, devirtualization) reads code and metadata only through it.
+// Deliberately free of LLVM types.
 
 #include "taroo/core/arch.hpp"
 
@@ -14,13 +17,17 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace taroo::image {
 
+// The container format the image was loaded from (Raw: a flat blob from load_raw).
 enum class Format { Raw, PE, ELF, MachO };
 std::string_view to_string(Format format) noexcept;
 
+// Memory protection of a mapped range. Bit flags.
 enum class Perm : std::uint8_t { None = 0, Read = 1, Write = 2, Execute = 4 };
 constexpr Perm operator|(Perm a, Perm b) {
     return static_cast<Perm>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
@@ -39,11 +46,14 @@ struct Segment {
     Perm perms = Perm::None;
     std::span<const std::uint8_t> data;
 
+    // One past the last byte. Never wraps: ImageBuilder clamps segments to
+    // the top of the address space.
     std::uint64_t end() const { return address + size; }
     bool contains(std::uint64_t a) const { return a >= address && a - address < size; }
 };
 
-// A named section, for display and classification. Not used for mapping.
+// A named section, for display and classification. Not used for mapping:
+// sections may overlap segments and each other.
 struct Section {
     std::string name;
     std::uint64_t address = 0;
@@ -52,16 +62,18 @@ struct Section {
 };
 
 enum class SymbolKind { Unknown, Function, Data };
-enum class SymbolSource { SymbolTable, DynamicSymbol };
 
+// A defined symbol from the symbol table (or ELF dynamic symbol table).
 struct Symbol {
     std::string name;
     std::uint64_t address = 0;
     std::uint64_t size = 0; // 0 when unknown
     SymbolKind kind = SymbolKind::Unknown;
-    SymbolSource source = SymbolSource::SymbolTable;
 };
 
+// A function or variable bound from another module at load time. Calls reach
+// it through `slot` (the pointer the dynamic loader fills in), usually via a
+// small `stub` that jumps through the slot.
 struct Import {
     std::string module; // DLL / dylib; empty for ELF (no direct binding)
     std::string name;   // empty when imported by ordinal only
@@ -71,6 +83,7 @@ struct Import {
     bool delay_loaded = false;
 };
 
+// A symbol this module provides to others.
 struct Export {
     std::string name; // empty when exported by ordinal only
     std::optional<std::uint32_t> ordinal;
@@ -89,18 +102,20 @@ enum class SeedSource : std::uint32_t {
     InitArray = 1u << 6, // .init_array / .fini_array / DT_INIT / DT_FINI
     FunctionStarts = 1u << 7, // Mach-O LC_FUNCTION_STARTS
     ControlFlowGuard = 1u << 8, // PE GuardCFFunctionTable
-    User = 1u << 31,
+    User = 1u << 31,            // reserved for caller-supplied seeds; loaders never set it
 };
 std::string seed_sources_string(std::uint32_t sources); // "entry|pdata"
 
+// An address believed to start a function, with every reason it is believed.
 struct FunctionSeed {
     std::uint64_t address = 0;
     std::optional<std::uint64_t> size;
     std::uint32_t sources = 0; // SeedSource bits
 };
 
-// An unwind-table entry that names a language-specific handler: a PE
-// UNWIND_INFO with EHANDLER / UHANDLER, or an .eh_frame FDE with an LSDA.
+// An unwind-table entry that names a language-specific handler: a PE x64
+// UNWIND_INFO with EHANDLER / UHANDLER, a PE ARM64 .xdata record with the X
+// bit (both flags set), or an .eh_frame FDE with an LSDA.
 // discover::exception_handlers interprets the handler data.
 struct UnwindHandler {
     std::uint64_t begin = 0; // code range the entry covers
@@ -119,6 +134,13 @@ struct FunctionChunk {
     std::uint64_t function = 0; // entry of the owning function
 };
 
+// An immutable loaded binary. Only ImageBuilder (that is, the loaders and
+// load_raw) can create one. Every table is sorted as documented on its
+// accessor, so lookups are binary searches.
+//
+// Lifetime: segment data, and so the spans from segments() and bytes_at(),
+// point into the file buffer the image owns. They stay valid as long as the
+// image, or any copy of it, is alive: copies share that buffer.
 class BinaryImage {
 public:
     Format format() const noexcept { return format_; }
@@ -126,7 +148,7 @@ public:
     const std::string &name() const noexcept { return name_; }
     std::uint64_t image_base() const noexcept { return image_base_; }
     std::optional<std::uint64_t> entry_point() const noexcept { return entry_; }
-    unsigned pointer_bytes() const noexcept { return 8; }
+    unsigned pointer_bytes() const noexcept { return 8; } // both supported ISAs are 64-bit
 
     // Sorted by address, non-overlapping.
     std::span<const Segment> segments() const noexcept { return segments_; }
@@ -135,22 +157,28 @@ public:
     std::span<const Symbol> symbols() const noexcept { return symbols_; }
     std::span<const Import> imports() const noexcept { return imports_; }
     std::span<const Export> exports() const noexcept { return exports_; }
-    // Sorted by address, unique.
+    // Sorted by address, unique. Only seeds in executable memory are kept:
+    // build() silently drops the rest.
     std::span<const FunctionSeed> seeds() const noexcept { return seeds_; }
-    // Addresses of pointer-sized slots the loader relocates (PE base relocs,
-    // ELF RELATIVE). Sorted, unique.
+    // Addresses of pointer-sized slots the dynamic loader writes: PE DIR64
+    // base relocations; ELF RELATIVE / RELR, GLOB_DAT, JUMP_SLOT and ABS64
+    // slots; Mach-O classic rebases and chained-fixup rebases. Sorted,
+    // unique. Note that a chained-fixup slot holds an encoded fixup in the
+    // file, not an address, so read_pointer() on it is not a target.
     std::span<const std::uint64_t> pointer_slots() const noexcept { return pointer_slots_; }
     // (slot, relocated value) for the slots whose value is known: PE DIR64
-    // (at the preferred base), ELF RELATIVE / ABS64, Mach-O classic rebases.
-    // Sorted by slot.
+    // (at the preferred base), ELF RELATIVE / RELR / ABS64 and GLOB_DAT /
+    // JUMP_SLOT to defined symbols, Mach-O classic rebases. Sorted by slot,
+    // one entry per slot.
     std::span<const std::pair<std::uint64_t, std::uint64_t>> pointers() const noexcept {
         return pointers_;
     }
     // Unwind entries with a language-specific handler, sorted by begin.
     std::span<const UnwindHandler> unwind_handlers() const noexcept { return unwind_handlers_; }
     // False when the PE exception table exists but does not parse as one
-    // (entries out of order, empty, or outside the image; for example
-    // encrypted by a protector): unwind_handlers() may then miss handlers.
+    // (entries out of order, empty, or outside the image, for example when
+    // encrypted by a protector; or an ARM64 .xdata record is unreadable):
+    // unwind_handlers() may then miss handlers. Always true for ELF / Mach-O.
     bool exception_table_reliable() const noexcept { return exception_table_reliable_; }
     // Out-of-line function pieces, sorted by begin.
     std::span<const FunctionChunk> function_chunks() const noexcept { return chunks_; }
@@ -159,8 +187,8 @@ public:
     // ELF DT_NEEDED / Mach-O LC_LOAD_DYLIB / PE import modules, in load order.
     std::span<const std::string> needed_libraries() const noexcept { return needed_; }
 
+    // The segment containing `address`, if any.
     const Segment *segment_at(std::uint64_t address) const noexcept;
-    const Section *section_at(std::uint64_t address) const noexcept;
     bool is_mapped(std::uint64_t address) const noexcept { return segment_at(address) != nullptr; }
     bool is_executable(std::uint64_t address) const noexcept;
 
@@ -188,10 +216,11 @@ public:
     // File-backed bytes from `address` to the end of its segment's data.
     std::span<const std::uint8_t> bytes_at(std::uint64_t address) const noexcept;
 
-    // Exact-address lookups.
+    // Exact-address lookups. symbol_at prefers a Function among aliases.
     const Symbol *symbol_at(std::uint64_t address) const noexcept;
     const Import *import_at_slot(std::uint64_t slot) const noexcept;
     const Import *import_at_stub(std::uint64_t stub) const noexcept;
+    // First export with this exact name (linear scan).
     const Export *export_named(std::string_view name) const noexcept;
 
     // Preferred display name for a code address: symbol, export, import stub.
@@ -225,8 +254,10 @@ private:
     std::shared_ptr<const void> storage_;
 };
 
-// Assembles a BinaryImage. Loaders add parts in any order; build() sorts,
-// merges duplicate seeds and builds lookup indexes.
+// Assembles a BinaryImage. Loaders add parts in any order; build() then
+// normalizes them: it sorts every table, trims overlapping segments, drops
+// seeds outside executable memory, merges duplicate seeds and pointers, and
+// builds the import lookup indexes.
 class ImageBuilder {
 public:
     ImageBuilder(Format format, Arch arch, std::string name);
@@ -235,6 +266,8 @@ public:
     void set_entry(std::uint64_t entry) { image_.entry_ = entry; }
     void keep_alive(std::shared_ptr<const void> storage);
 
+    // Ignores empty segments, clamps one that would run past 2^64, and
+    // truncates `data` to `size`.
     void add_segment(Segment segment);
     void add_section(Section section) { image_.sections_.push_back(std::move(section)); }
     void add_symbol(Symbol symbol) { image_.symbols_.push_back(std::move(symbol)); }
@@ -254,15 +287,20 @@ public:
                   std::optional<std::uint64_t> size = std::nullopt);
 
     // Segment-level view for loaders that need to read what they mapped so
-    // far (e.g. TLS callback arrays). Valid until build().
+    // far (e.g. TLS callback arrays). Segments are sorted but not yet
+    // de-overlapped; nothing else is indexed. Valid until build().
     const BinaryImage &partial();
 
     BinaryImage build() &&;
 
 private:
-    void index();
+    // The steps of build(), in order.
+    void normalize_segments();
+    void normalize_seeds();
+    void normalize_relocations();
+    void build_import_indexes();
     BinaryImage image_;
-    bool dirty_ = true;
+    bool dirty_ = true; // segments_ changed since partial() last sorted them
 };
 
 } // namespace taroo::image

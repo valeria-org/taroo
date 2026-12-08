@@ -1,5 +1,13 @@
 #pragma once
 
+// The shared, append-only native function behind NativeHandlerCache.
+//
+// Handlers of one VM overlap heavily: they share decode tails and dispatch
+// code. Rather than lift each handler on its own, append_native_region adds
+// a handler's instructions to one unoptimized function, one block per native
+// instruction, reusing blocks already there. Each append is a transaction:
+// if any new instruction cannot be appended safely, nothing is changed.
+
 #include "taroo/devirt/lift.hpp"
 #include <map>
 #include <optional>

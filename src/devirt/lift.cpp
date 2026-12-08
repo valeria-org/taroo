@@ -1,3 +1,19 @@
+// Lifting a recovered handler Region to LLVM IR (stage 2 of devirtualization).
+//
+// lift_region turns a Region (region.cpp) into one function
+// `i64 @f(ptr state, ptr mem)` with one basic block per native instruction,
+// wired by the region's own static edges, that returns the guest address the
+// VM dispatches to next (or kRegionFault). With the VM's bookkeeping
+// registers concrete it then folds to a fixpoint: -O2, constant reads of
+// read-only image memory, and a stack window that turns constant-address
+// stack traffic into IR-visible memory so pushes forward to pops. Optional
+// leaf-helper inlining happens before the fixpoint; MBA and carry-loop
+// folding follow it.
+//
+// append_native_region (native_region.hpp) is the other entry point: it adds
+// regions to one shared, unoptimized function under a rollback transaction
+// so overlapping handlers share IR (used by NativeHandlerCache, explore.cpp).
+
 #include "taroo/devirt/lift.hpp"
 #include "native_region.hpp"
 
@@ -6,18 +22,24 @@
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/translator.hpp"
 
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/Attributes.h>
+#include <llvm/IR/ValueHandle.h>
+#include <llvm/Support/ModRef.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
-#include <format>
 #include <algorithm>
-#include <map>
-#include <vector>
+#include <format>
 #include <iterator>
+#include <map>
+#include <optional>
+#include <set>
+#include <vector>
 
 namespace taroo::devirt {
 
@@ -31,6 +53,16 @@ std::map<std::uint32_t, std::uint64_t> concrete_registers(
 
 namespace {
 
+// Optimize/rewrite rounds lift_region runs before it stops looking for a
+// fixpoint. Each round can only expose constants the previous one forwarded,
+// and real handlers settle in two or three.
+constexpr int kMaxFoldRounds = 8;
+
+// Bytes fetched to translate one native instruction: enough for the longest
+// x86-64 encoding (15 bytes; AArch64 needs 4), rounded up. region.cpp walks
+// with exactly 15; a decoded instruction is never longer than either.
+constexpr std::size_t kInstructionFetchBytes = 16;
+
 // Loads from non-writable image memory read what the image holds: the
 // protector cannot write there, so the bytecode stream is a constant. The
 // runtime read calls are rewritten in place, before anything else runs.
@@ -39,24 +71,27 @@ std::size_t fold_image_reads(llvm::Function &fn, const image::BinaryImage &image
     std::vector<llvm::CallInst *> reads;
     for (llvm::BasicBlock &block : fn)
         for (llvm::Instruction &inst : block)
-            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                if (const llvm::Function *callee = call->getCalledFunction();
-                    callee && callee->getName().starts_with("__taroo_read_"))
-                    reads.push_back(call);
+            if (auto access = lift::runtime::match_scalar_access(inst);
+                access && access->kind == lift::runtime::AccessKind::Read)
+                reads.push_back(llvm::cast<llvm::CallInst>(&inst));
     for (llvm::CallInst *call : reads) {
-        if (call->arg_size() < 2) continue;
-        auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+        auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(lift::runtime::kAddressArg));
         auto *type = llvm::dyn_cast<llvm::IntegerType>(call->getType());
         if (address == nullptr || type == nullptr) continue;
         const unsigned bits = type->getBitWidth();
         if (bits == 0 || bits % 8 != 0 || bits > 64) continue;
         const std::uint64_t at = address->getZExtValue();
-        bool writable = true;
-        for (const image::Segment &segment : image.segments())
-            if (segment.contains(at)) writable = image::has(segment.perms, image::Perm::Write);
-        if (writable) continue;
-        std::uint8_t bytes[8] = {};
         const unsigned width = bits / 8;
+        // Every byte must be read-only, not just the first: a read at the end
+        // of a read-only segment can run on into an adjacent writable one,
+        // whose runtime contents the image does not know.
+        bool constant = at <= UINT64_MAX - (width - 1);
+        for (unsigned i = 0; i < width && constant; ++i) {
+            const image::Segment *segment = image.segment_at(at + i);
+            constant = segment != nullptr && !image::has(segment->perms, image::Perm::Write);
+        }
+        if (!constant) continue;
+        std::uint8_t bytes[8] = {};
         if (!image.read(at, {bytes, width})) continue;
         std::uint64_t value = 0;
         for (unsigned i = 0; i < width; ++i) value |= std::uint64_t{bytes[i]} << (8 * i);
@@ -67,87 +102,243 @@ std::size_t fold_image_reads(llvm::Function &fn, const image::BinaryImage &image
     return folded;
 }
 
-// The runtime read/write calls at a constant address inside the stack
-// window become loads and stores on `stack`, which stands for that window.
-// Until they do, a store and the load that reads it back are two opaque
-// calls and nothing connects them, so the VM's decode chain cannot fold.
-// The window as an alloca in the entry block, created if it is not there.
-// While nothing uses it the optimizer deletes it as dead, so it has to be
-// looked up again after every run rather than held onto.
-llvm::AllocaInst *stack_window(llvm::Function &fn, std::uint64_t bytes) {
-    llvm::BasicBlock &entry = fn.getEntryBlock();
-    for (llvm::Instruction &inst : entry)
-        if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&inst))
-            if (alloca->getName().starts_with("vm.stack")) return alloca;
-    llvm::IRBuilder<> b(&entry, entry.getFirstInsertionPt());
-    return b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), bytes), nullptr, "vm.stack");
-}
+// One runtime memory call that falls inside the stack window.
+struct WindowAccess {
+    using Kind = lift::runtime::AccessKind;
+    llvm::CallInst *call = nullptr;
+    Kind kind = Kind::Read;
+    std::uint64_t offset = 0; // from the window's low end
+    std::uint64_t size = 0;   // bytes
+};
 
-std::size_t lower_stack_memory(llvm::Function &fn, llvm::Value *stack, std::uint64_t low,
-                               std::uint64_t high) {
-    llvm::LLVMContext &ctx = fn.getContext();
-    std::vector<llvm::CallInst *> calls;
-    for (llvm::BasicBlock &block : fn)
-        for (llvm::Instruction &inst : block)
-            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                if (const llvm::Function *callee = call->getCalledFunction())
-                    if (callee->getName().starts_with("__taroo_read_") ||
-                        callee->getName().starts_with("__taroo_write_") ||
-                        callee->getName() == "__taroo_read" || callee->getName() == "__taroo_write")
-                        calls.push_back(call);
-
-    std::size_t lowered = 0;
-    for (llvm::CallInst *call : calls) {
-        const llvm::Function *callee = call->getCalledFunction();
-        const bool buffer = callee->getName() == "__taroo_read" || callee->getName() == "__taroo_write";
-        if (buffer) {
-            if (call->arg_size() != 4 || !call->getArgOperand(2)->getType()->isPointerTy()) continue;
-            auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-            auto *length = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(3));
-            if (!address || !length || length->getValue().getActiveBits() > 64) continue;
-            const auto at = address->getZExtValue(), size = length->getZExtValue();
-            if (!size || at < low || at >= high || high - at < size) continue;
-            llvm::IRBuilder<> b(call);
-            auto *slot = b.CreateConstGEP1_64(llvm::Type::getInt8Ty(ctx), stack, at - low);
-            auto *data = call->getArgOperand(2);
-            if (callee->getName() == "__taroo_write")
-                b.CreateMemMove(slot, llvm::MaybeAlign(1), data, llvm::MaybeAlign(1), size);
-            else b.CreateMemMove(data, llvm::MaybeAlign(1), slot, llvm::MaybeAlign(1), size);
-            call->eraseFromParent();
-            ++lowered;
-            continue;
-        }
-        const bool writing = callee->getName().starts_with("__taroo_write_");
-        llvm::StringRef width = callee->getName().drop_front(writing ? 14 : 13);
-        unsigned bits = 0;
-        if (width.getAsInteger(10, bits) || bits == 0 || bits % 8 != 0) continue;
-        if (call->arg_size() < (writing ? 3u : 2u)) continue;
-        auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-        if (address == nullptr) continue;
-        const std::uint64_t at = address->getZExtValue();
-        if (at < low || at >= high || high - at < bits / 8) continue;
-
-        llvm::IRBuilder<> b(call);
-        llvm::Value *slot = b.CreateConstGEP1_64(llvm::Type::getInt8Ty(ctx), stack, at - low);
-        llvm::Type *type = llvm::IntegerType::get(ctx, bits);
-        if (writing) {
-            // The value is the third argument; it may be narrower or an FP
-            // type, so take it as it is and let the store width follow.
-            llvm::Value *value = call->getArgOperand(2);
-            b.CreateAlignedStore(value, slot, llvm::MaybeAlign(1));
-        } else {
-            llvm::Value *value = b.CreateAlignedLoad(type, slot, llvm::MaybeAlign(1));
-            if (value->getType() != call->getType()) {
-                if (!call->getType()->isIntegerTy()) continue;
-                value = b.CreateZExtOrTrunc(value, call->getType());
-            }
-            call->replaceAllUsesWith(value);
-        }
-        call->eraseFromParent();
-        ++lowered;
+// A runtime read or write call (scalar or byte-buffer) and what is known of
+// its extent. A byte-buffer call whose buffer lies in the window or its entry
+// snapshot (the entry seed, however the optimizer reshaped it) is not one:
+// rewritten onto the window it would become a self-copy.
+struct RuntimeAccess {
+    llvm::CallInst *call = nullptr;
+    WindowAccess::Kind kind = WindowAccess::Kind::Read;
+    std::optional<std::uint64_t> address; // when constant
+    std::optional<std::uint64_t> size;    // bytes, when constant
+    bool writes() const {
+        return kind == WindowAccess::Kind::Write || kind == WindowAccess::Kind::WriteBytes;
     }
-    return lowered;
+};
+
+std::optional<RuntimeAccess> runtime_access(llvm::CallInst &call, const llvm::Value *window,
+                                            const llvm::Value *snapshot) {
+    auto matched = lift::runtime::match_memory_access(call);
+    if (!matched) return std::nullopt;
+    if (matched->is_bytes()) {
+        if (!matched->buffer->getType()->isPointerTy()) return std::nullopt;
+        const llvm::Value *buffer = llvm::getUnderlyingObject(matched->buffer);
+        if (buffer != nullptr && (buffer == window || buffer == snapshot)) return std::nullopt;
+    }
+    RuntimeAccess access{&call, matched->kind, std::nullopt, matched->bytes};
+    if (const auto *address = llvm::dyn_cast<llvm::ConstantInt>(matched->address))
+        access.address = address->getZExtValue();
+    return access;
 }
+
+// `call` as an access wholly inside [low, high) at a constant address, which
+// can become a load, store or memmove on the window, or nothing.
+std::optional<WindowAccess> window_access(llvm::CallInst &call, std::uint64_t low, std::uint64_t high,
+                                          const llvm::Value *window, const llvm::Value *snapshot) {
+    auto access = runtime_access(call, window, snapshot);
+    if (!access || !access->address || !access->size || *access->size == 0) return std::nullopt;
+    // The rewrite replaces a read with an integer load.
+    if (access->kind == WindowAccess::Kind::Read && !call.getType()->isIntegerTy()) return std::nullopt;
+    const std::uint64_t at = *access->address, size = *access->size;
+    if (at < low || at >= high || high - at < size) return std::nullopt;
+    return WindowAccess{&call, access->kind, at - low, size};
+}
+
+// Whether some runtime access in `fn` keeps the window from being a faithful
+// mirror of the guest stack, so that no access may move onto it yet:
+//  - a write whose address is not a constant. It may fold onto a window slot
+//    later, but until then LLVM sees it as touching inaccessible memory
+//    only, so -O2 would forward a window store past it to a later window
+//    load and keep the stale value. (A read at an unknown address does no
+//    harm: should its address fold into the window, a later round rewrites
+//    it, where it stands, onto the window.)
+//  - a write of unknown length, which may reach into the window;
+//  - an access at a constant address that straddles an edge of the window,
+//    or a read the rewrite cannot replace: either would bypass the mirror.
+// Waiting is all it takes: the rounds stop once nothing changes, and the
+// window then stays unused.
+bool blocks_window(llvm::Function &fn, std::uint64_t low, std::uint64_t high, const llvm::Value *window,
+                   const llvm::Value *snapshot) {
+    for (llvm::BasicBlock &block : fn)
+        for (llvm::Instruction &inst : block) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            auto access = call ? runtime_access(*call, window, snapshot) : std::nullopt;
+            if (!access) continue;
+            if (access->writes() && (!access->address || !access->size)) return true;
+            if (!access->address || !access->size || *access->size == 0) continue;
+            const std::uint64_t at = *access->address, size = *access->size;
+            const bool starts_inside = at >= low && at < high;
+            const bool reaches_in = at < low && low - at < size;
+            if (reaches_in || (starts_inside && high - at < size)) return true;
+            if (starts_inside && !window_access(*call, low, high, window, snapshot)) return true;
+        }
+    return false;
+}
+
+// Rewrites one window access into a load, store or memmove on `window`.
+void rewrite_window_access(const WindowAccess &access, llvm::Value *window) {
+    llvm::CallInst *call = access.call;
+    llvm::IRBuilder<> b(call);
+    llvm::Value *slot = b.CreateConstGEP1_64(b.getInt8Ty(), window, access.offset);
+    switch (access.kind) {
+    case WindowAccess::Kind::WriteBytes:
+        b.CreateMemMove(slot, llvm::MaybeAlign(1), call->getArgOperand(2), llvm::MaybeAlign(1), access.size);
+        break;
+    case WindowAccess::Kind::ReadBytes:
+        b.CreateMemMove(call->getArgOperand(2), llvm::MaybeAlign(1), slot, llvm::MaybeAlign(1), access.size);
+        break;
+    case WindowAccess::Kind::Write:
+        // The value is the third argument, an i<N> per the runtime contract.
+        b.CreateAlignedStore(call->getArgOperand(2), slot, llvm::MaybeAlign(1));
+        break;
+    case WindowAccess::Kind::Read: {
+        llvm::Type *type = b.getIntNTy(static_cast<unsigned>(access.size * 8));
+        llvm::Value *value = b.CreateAlignedLoad(type, slot, llvm::MaybeAlign(1));
+        call->replaceAllUsesWith(b.CreateZExtOrTrunc(value, call->getType()));
+        break;
+    }
+    }
+    call->eraseFromParent();
+}
+
+// An opaque call that reads the window before every return while rewriting
+// rounds remain. It is never part of the result: StackWindow::finish erases it.
+constexpr llvm::StringLiteral kStackKeepAlive = "taroo.devirt.stack_window_keepalive";
+
+// The stack window: the guest stack memory around the concrete stack pointer,
+// [low, high), mirrored in one alloca. The runtime read/write calls at
+// constant addresses inside it become loads and stores on that alloca. Until
+// they do, a store and the load that reads it back are two opaque calls and
+// nothing connects them, so the VM's decode chain cannot fold.
+//
+// The mirror has to stay faithful across the optimize/rewrite rounds:
+//  - It is seeded at entry from runtime memory (`__taroo_read` into an entry
+//    snapshot, then copied into the window), so a slot the region never wrote
+//    reads its runtime value rather than an uninitialized alloca.
+//  - While rounds remain, a keep-alive call before every return reads it, so
+//    neither dead-store elimination nor SROA can drop or split it: a store
+//    rewritten in one round is still there for a load whose address only
+//    becomes constant in a later round.
+//  - It is held by identity, never looked up again by name.
+//  - No access moves onto it while blocks_window() finds a runtime write
+//    whose address has not folded yet, or an access straddling an edge of
+//    the window (see there).
+// It is a private mirror: stores to it are not written back to runtime
+// memory, and runtime calls other than reads and writes (indirect calls,
+// opaque intrinsics) neither see nor change it. A region lifted with the
+// window is meant to be read, with the stack as the region's scratch space.
+// finish() removes the keep-alive calls and optimizes once more, so SROA can
+// promote the window. If no read of an unwritten slot survives, the seed
+// read is dropped too, with the snapshot or the window it was folded into.
+class StackWindow {
+public:
+    StackWindow(llvm::Function &fn, std::uint64_t low, std::uint64_t high) : fn_(fn), low_(low), high_(high) {}
+
+    // One rewriting round; returns how many accesses moved onto the window.
+    std::size_t lower() {
+        if (blocks_window(fn_, low_, high_, window_, snapshot_)) return 0;
+        std::vector<WindowAccess> accesses;
+        for (llvm::BasicBlock &block : fn_)
+            for (llvm::Instruction &inst : block)
+                if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+                    if (auto access = window_access(*call, low_, high_, window_, snapshot_))
+                        accesses.push_back(*access);
+        if (accesses.empty()) return 0;
+        if (!created_) create();
+        // The keep-alive calls hold the window; if it is gone anyway, leave
+        // the remaining accesses as runtime calls rather than guess.
+        if (window_ == nullptr) return 0;
+        for (const WindowAccess &access : accesses) rewrite_window_access(access, window_);
+        return accesses.size();
+    }
+
+    // After the last round: let the optimizer have the window.
+    void finish(llvm::Module &module) {
+        if (!created_) return;
+        if (llvm::Function *keepalive = module.getFunction(kStackKeepAlive)) {
+            std::vector<llvm::CallInst *> calls;
+            for (llvm::User *user : keepalive->users())
+                if (auto *call = llvm::dyn_cast<llvm::CallInst>(user); call && call->getFunction() == &fn_)
+                    calls.push_back(call);
+            for (llvm::CallInst *call : calls) call->eraseFromParent();
+            if (keepalive->use_empty()) keepalive->eraseFromParent();
+        }
+        lift::optimize(module);
+        drop_unread_snapshot();
+    }
+
+private:
+    void create() {
+        created_ = true;
+        llvm::Module &module = *fn_.getParent();
+        llvm::LLVMContext &ctx = module.getContext();
+        llvm::BasicBlock &entry = fn_.getEntryBlock();
+        llvm::IRBuilder<> b(&entry, entry.getFirstInsertionPt());
+        const std::uint64_t bytes = high_ - low_;
+        llvm::Type *type = llvm::ArrayType::get(b.getInt8Ty(), bytes);
+        auto *window = b.CreateAlloca(type, nullptr, "vm.stack");
+        auto *snapshot = b.CreateAlloca(type, nullptr, "vm.stack.entry");
+        b.CreateCall(lift::runtime::read_bytes(module),
+                     {fn_.getArg(1), b.getInt64(low_), snapshot, b.getInt64(bytes)});
+        b.CreateMemCpy(window, llvm::MaybeAlign(1), snapshot, llvm::MaybeAlign(1), bytes);
+
+        // It reads its argument and has an effect of its own, so it is
+        // neither dead nor movable; it does not capture the window, so the
+        // optimizer still knows no other call can touch it.
+        llvm::FunctionCallee keepalive = module.getOrInsertFunction(
+            kStackKeepAlive, llvm::FunctionType::get(b.getVoidTy(), {b.getPtrTy()}, false));
+        if (auto *declaration = llvm::dyn_cast<llvm::Function>(keepalive.getCallee())) {
+            declaration->addFnAttr(llvm::Attribute::NoUnwind);
+            declaration->addFnAttr(llvm::Attribute::WillReturn);
+            declaration->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref) |
+                                          llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+        }
+        for (llvm::BasicBlock &block : fn_)
+            if (auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(block.getTerminator())) {
+                llvm::CallInst *call = llvm::IRBuilder<>(ret).CreateCall(keepalive, {window});
+                call->addParamAttr(0, llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none()));
+            }
+        window_ = window;
+        snapshot_ = snapshot;
+    }
+
+    // The seed is needed only while something still reads a window slot the
+    // region did not write first. -O2 may have folded the snapshot into the
+    // window (memcpy forwarding makes the seed read straight into
+    // `vm.stack`), so check whichever of the two allocas survives: one whose
+    // only users are seed reads into it is never read, and goes with them.
+    void drop_unread_snapshot() {
+        for (llvm::Value *held : {static_cast<llvm::Value *>(snapshot_), static_cast<llvm::Value *>(window_)})
+            if (auto *alloca = llvm::dyn_cast_or_null<llvm::AllocaInst>(held)) drop_if_only_seeded(*alloca);
+    }
+
+    static void drop_if_only_seeded(llvm::AllocaInst &alloca) {
+        std::vector<llvm::CallInst *> seeds;
+        for (llvm::Use &use : alloca.uses()) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
+            if (call == nullptr || !lift::runtime::is_call_to(*call, lift::runtime::kReadBytes) ||
+                use.getOperandNo() != lift::runtime::kBufferArg)
+                return;
+            seeds.push_back(call);
+        }
+        for (llvm::CallInst *seed : seeds) seed->eraseFromParent();
+        alloca.eraseFromParent();
+    }
+
+    llvm::Function &fn_;
+    std::uint64_t low_, high_;
+    bool created_ = false;
+    llvm::WeakTrackingVH window_, snapshot_;
+};
 
 // Shared emission code: default lifting still emits every instruction in the
 // same order. The cache path supplies only new native blocks and uses the
@@ -171,7 +362,7 @@ Result<std::size_t> emit_native_steps(
         b.CreateRet(llvm::ConstantInt::get(i64, kRegionFault));
     });
 
-    std::uint8_t bytes[16] = {};
+    std::uint8_t bytes[kInstructionFetchBytes] = {};
     for (const auto &[address, step] : region.steps) {
         if (!should_emit(address)) continue;
         ++emitted;
@@ -283,7 +474,9 @@ Result<std::size_t> emit_native_steps(
         // the addresses: either arm may be the lower one.
         // The condition is on the edges: a successor is guarded When a value
         // holds or Unless it does. Taking it from there (rather than from the
-        // control node, which x86 leaves unset) also says which arm is which.
+        // control node, which x86 leaves unset) also says which arm is which:
+        // the first guarded successor is the taken arm, and the unguarded one
+        // (or a second guarded one) is the fallthrough.
         llvm::Value *cond = nullptr;
         std::optional<std::uint64_t> taken, fallthrough;
         for (archsem::Successor successor : control.successors()) {
@@ -302,8 +495,6 @@ Result<std::size_t> emit_native_steps(
             if (guard == archsem::Guard::Unless) value = b.CreateNot(value);
             if (cond == nullptr) {
                 cond = value;
-                taken = *to;
-            } else if (!taken) {
                 taken = *to;
             } else {
                 fallthrough = *to;
@@ -413,7 +604,7 @@ Result<detail::NativeRegionAppend> detail::append_native_region(
     // place; no append copies the whole accumulated graph or its map indexes.
     std::map<std::uint64_t, NativeRegionStorage::Shape> new_shapes;
     for (const auto &[at, step] : region.steps) {
-        if (step.address != at || !step.length || step.length > 16)
+        if (step.address != at || !step.length || step.length > kInstructionFetchBytes)
             return make_error(ErrorCode::InvalidArgument, "malformed shared native instruction");
         std::vector<std::uint8_t> encoding(step.length);
         if (!image.read(at, encoding))
@@ -496,6 +687,111 @@ Result<detail::NativeRegionAppend> detail::append_native_region(
     return NativeRegionAppend{fn, selected_entry, *emitted};
 }
 
+namespace {
+
+// The window [low, high) around the concrete stack pointer, or nothing when
+// stack memory is off or the stack pointer is not concrete.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> stack_window_bounds(const lift::StateLayout &layout,
+                                                                           const RegionLiftOptions &options) {
+    if (!options.stack_memory) return std::nullopt;
+    const auto sp = options.concrete.find(layout.registers().stack_pointer());
+    if (sp == options.concrete.end()) return std::nullopt;
+    return std::pair{sp->second - options.stack_below, sp->second + options.stack_above};
+}
+
+// Instructions and distinct addresses a call target may have to count as a
+// small leaf helper worth inlining.
+constexpr std::uint64_t kMaxLeafHelperInstructions = 64;
+
+// For RegionLiftOptions::inline_small_calls: every direct call target of the
+// region that is a small leaf (no calls of its own, every exit a `ret`),
+// lifted raw into its own internal always-inline function, by target.
+Result<std::map<std::uint64_t, llvm::Function *>> lift_leaf_helpers(
+    llvm::Module &module, const lift::StateLayout &layout, const sem::Lifter &lifter,
+    const image::BinaryImage &image, const Region &region, const std::string &fn_name) {
+    std::map<std::uint64_t, llvm::Function *> helpers;
+    std::set<std::uint64_t> inspected;
+    for (const auto &[site, step] : region.steps) {
+        if (!step.synthetic_flow || !step.retained) continue;
+        const auto control = step.retained->fragment->control();
+        if (control.kind() != archsem::ControlKind::Call) continue;
+        const auto successor = control.successor(archsem::SuccessorRole::CallTarget);
+        const auto target = successor ? successor->address() : std::nullopt;
+        if (!target || !inspected.insert(*target).second) continue;
+        RegionOptions limits;
+        limits.max_instructions = limits.max_states = kMaxLeafHelperInstructions;
+        limits.retain_fragments = true;
+        auto helper = recover_region(lifter, image, *target, limits);
+        if (!helper || !helper->complete()) continue;
+        bool leaf = !helper->exits.empty();
+        for (const auto &[at, body] : helper->steps) {
+            auto kind = body.retained->fragment->control().kind();
+            if (kind == archsem::ControlKind::Call) leaf = false;
+            if (auto exit = helper->exits.find(at); exit != helper->exits.end())
+                if (exit->second != RegionExit::Dispatch || kind != archsem::ControlKind::Return) leaf = false;
+        }
+        if (!leaf) continue;
+        RegionLiftOptions raw;
+        raw.optimize = raw.deobfuscate = raw.stack_memory = raw.fold_image_reads = false;
+        auto lifted = lift_region(module, layout, lifter, image, *helper,
+            std::format("{}.helper_{:x}", fn_name, *target), raw);
+        if (!lifted) return std::unexpected(lifted.error());
+        (*lifted)->setLinkage(llvm::GlobalValue::InternalLinkage);
+        (*lifted)->addFnAttr(llvm::Attribute::AlwaysInline);
+        helpers.emplace(*target, *lifted);
+    }
+    return helpers;
+}
+
+// Inline only the native helpers lift_leaf_helpers created, then delete the
+// ones nothing calls any more. A module-wide inliner would also expand typed
+// hardware operations (CPUID, etc.) into generic opaque wrappers and hide
+// their semantics from the raw evaluator.
+std::optional<Error> inline_leaf_helpers(llvm::Function &fn,
+                                         const std::map<std::uint64_t, llvm::Function *> &helpers) {
+    std::vector<llvm::CallInst *> calls;
+    for (auto &block : fn) for (auto &inst : block)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+            for (const auto &[target, helper] : helpers)
+                if (call->getCalledFunction() == helper) calls.push_back(call);
+    for (auto *call : calls) {
+        llvm::InlineFunctionInfo info;
+        auto result = llvm::InlineFunction(*call, info);
+        if (!result.isSuccess())
+            return Error{ErrorCode::InvalidArgument,
+                std::format("native helper inlining failed: {}", result.getFailureReason())};
+    }
+    for (const auto &[target, helper] : helpers)
+        if (helper->use_empty()) helper->eraseFromParent();
+    return std::nullopt;
+}
+
+// Give SROA ownership of the working register file. Direct loads and stores
+// through the external State pointer do not become loop PHIs, so a helper's
+// balanced stack updates otherwise remain memory-backed. Runtime operations
+// receive the working state whenever their native descriptor says they access
+// registers. Copy every field back on each ordinary/fault region exit,
+// including unexpected return targets.
+void localize_state(llvm::Function &fn, const lift::StateLayout &layout) {
+    llvm::Value *state = fn.getArg(0);
+    llvm::IRBuilder<> setup(&fn.getEntryBlock(), fn.getEntryBlock().getFirstInsertionPt());
+    auto *local = setup.CreateAlloca(layout.type(), nullptr, "native.state");
+    state->replaceAllUsesWith(local);
+    const auto registers = static_cast<std::uint32_t>(layout.registers().registers().size());
+    for (std::uint32_t reg = 0; reg < registers; ++reg)
+        setup.CreateStore(setup.CreateLoad(layout.field_type(reg), layout.pointer(setup, state, reg)),
+                          layout.pointer(setup, local, reg));
+    for (auto &block : fn)
+        if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) {
+            llvm::IRBuilder<> finish(ret);
+            for (std::uint32_t reg = 0; reg < registers; ++reg)
+                finish.CreateStore(finish.CreateLoad(layout.field_type(reg), layout.pointer(finish, local, reg)),
+                                   layout.pointer(finish, state, reg));
+        }
+}
+
+} // namespace
+
 Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayout &layout,
                                      const sem::Lifter &lifter, const image::BinaryImage &image,
                                      const Region &region, std::string_view name,
@@ -504,7 +800,10 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
     llvm::Type *ptr = llvm::PointerType::getUnqual(ctx);
     llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
     std::string fn_name(name);
-    if (llvm::Function *existing = module.getFunction(fn_name); existing && !existing->isDeclaration())
+    // Any existing symbol is refused, a declaration included: LLVM would give
+    // the new function a uniquified name, and the caller would get back a
+    // function that is not the one it named.
+    if (module.getFunction(fn_name) != nullptr)
         return make_error(ErrorCode::InvalidArgument, std::format("{} is already defined", fn_name));
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(i64, {ptr, ptr}, false),
                                       llvm::Function::ExternalLinkage, fn_name, module);
@@ -532,20 +831,6 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
     auto *unreached = llvm::BasicBlock::Create(ctx, "unreached", fn);
     llvm::IRBuilder<>(unreached).CreateRet(llvm::ConstantInt::get(i64, kRegionFault));
 
-    // The stack window, when the stack pointer is one of the concrete
-    // registers: real memory for the slots the handler works on. The alloca
-    // itself is made when the first access is rewritten onto it.
-    bool windowed = false;
-    std::uint64_t stack_low = 0, stack_high = 0;
-    if (options.stack_memory) {
-        const std::uint32_t sp = layout.registers().stack_pointer();
-        if (auto it = options.concrete.find(sp); it != options.concrete.end()) {
-            stack_low = it->second - options.stack_below;
-            stack_high = it->second + options.stack_above;
-            windowed = true;
-        }
-    }
-
     {
         lift::Builder b(entry);
         for (const auto &[reg, value] : options.concrete) {
@@ -558,36 +843,9 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
 
     std::map<std::uint64_t, llvm::Function *> helpers;
     if (options.inline_small_calls) {
-        std::set<std::uint64_t> inspected;
-        for (const auto &[site, step] : region.steps) {
-            if (!step.synthetic_flow || !step.retained) continue;
-            const auto control = step.retained->fragment->control();
-            if (control.kind() != archsem::ControlKind::Call) continue;
-            const auto successor = control.successor(archsem::SuccessorRole::CallTarget);
-            const auto target = successor ? successor->address() : std::nullopt;
-            if (!target || !inspected.insert(*target).second) continue;
-            RegionOptions limits;
-            limits.max_instructions = limits.max_states = 64;
-            limits.retain_fragments = true;
-            auto helper = recover_region(lifter, image, *target, limits);
-            if (!helper || !helper->complete()) continue;
-            bool leaf = !helper->exits.empty();
-            for (const auto &[at, body] : helper->steps) {
-                auto kind = body.retained->fragment->control().kind();
-                if (kind == archsem::ControlKind::Call) leaf = false;
-                if (auto exit = helper->exits.find(at); exit != helper->exits.end())
-                    if (exit->second != RegionExit::Dispatch || kind != archsem::ControlKind::Return) leaf = false;
-            }
-            if (!leaf) continue;
-            RegionLiftOptions raw;
-            raw.optimize = raw.deobfuscate = raw.stack_memory = raw.fold_image_reads = false;
-            auto lifted = lift_region(module, layout, lifter, image, *helper,
-                std::format("{}.helper_{:x}", fn_name, *target), raw);
-            if (!lifted) return fail(lifted.error());
-            (*lifted)->setLinkage(llvm::GlobalValue::InternalLinkage);
-            (*lifted)->addFnAttr(llvm::Attribute::AlwaysInline);
-            helpers.emplace(*target, *lifted);
-        }
+        auto lifted = lift_leaf_helpers(module, layout, lifter, image, region, fn_name);
+        if (!lifted) return fail(lifted.error());
+        helpers = std::move(*lifted);
     }
     if (auto emitted = emit_native_steps(module, layout, lifter, image, region, *fn, unreached,
             options, [&](std::uint64_t at) -> llvm::BasicBlock * {
@@ -596,83 +854,39 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
             },
             [](std::uint64_t) { return true; }, &helpers); !emitted)
         return fail(emitted.error());
-    // Inline only the native helpers we just created. A module-wide inliner
-    // would also expand typed hardware operations (CPUID, etc.) into generic
-    // opaque wrappers and hide their semantics from the raw evaluator.
-    if (!helpers.empty()) {
-        std::vector<llvm::CallInst *> calls;
-        for (auto &block : *fn) for (auto &inst : block)
-            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                for (const auto &[target, helper] : helpers)
-                    if (call->getCalledFunction() == helper) calls.push_back(call);
-        for (auto *call : calls) {
-            llvm::InlineFunctionInfo info;
-            auto result = llvm::InlineFunction(*call, info);
-            if (!result.isSuccess())
-                return fail(Error{ErrorCode::InvalidArgument,
-                    std::format("native helper inlining failed: {}", result.getFailureReason())});
-        }
-        for (const auto &[target, helper] : helpers)
-            if (helper->use_empty()) helper->eraseFromParent();
-    }
+    if (!helpers.empty())
+        if (auto error = inline_leaf_helpers(*fn, helpers)) return fail(std::move(*error));
     if (!options.optimize) {
         if (options.fold_image_reads) fold_image_reads(*fn, image);
         return fn;
     }
-    if (options.inline_small_calls) {
-        // Give SROA ownership of the working register file. Direct loads and
-        // stores through the external State pointer do not become loop PHIs,
-        // so a helper's balanced stack updates otherwise remain memory-backed.
-        // Runtime operations receive the working state whenever their native
-        // descriptor says they access registers. Copy every field back on each
-        // ordinary/fault region exit, including unexpected return targets.
-        llvm::IRBuilder<> setup(&fn->getEntryBlock(), fn->getEntryBlock().getFirstInsertionPt());
-        auto *local = setup.CreateAlloca(layout.type(), nullptr, "native.state");
-        state->replaceAllUsesWith(local);
-        for (std::uint32_t reg = 0; reg < layout.registers().registers().size(); ++reg)
-            setup.CreateStore(setup.CreateLoad(layout.field_type(reg), layout.pointer(setup, state, reg)),
-                              layout.pointer(setup, local, reg));
-        for (auto &block : *fn)
-            if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator())) {
-                llvm::IRBuilder<> finish(ret);
-                for (std::uint32_t reg = 0; reg < layout.registers().registers().size(); ++reg)
-                    finish.CreateStore(finish.CreateLoad(layout.field_type(reg), layout.pointer(finish, local, reg)),
-                                       layout.pointer(finish, state, reg));
-            }
-    }
+    if (options.inline_small_calls) localize_state(*fn, layout);
+
     // An address is a constant only once the arithmetic that built it has
     // folded, and a rewritten access only forwards once the optimizer runs
     // again -- and each round of forwarding exposes further constants (the
     // decode chain reads back what an earlier instruction pushed). So
-    // optimize, rewrite, and go round until nothing new turns up.
-    for (int round = 0; round < 8; ++round) {
+    // optimize, rewrite, and go round until nothing new turns up. `fn` is an
+    // external definition, so no optimizer run deletes or renames it.
+    std::optional<StackWindow> window;
+    if (auto bounds = stack_window_bounds(layout, options)) window.emplace(*fn, bounds->first, bounds->second);
+    for (int round = 0; round < kMaxFoldRounds; ++round) {
         lift::optimize(module);
-        llvm::Function *live = module.getFunction(fn_name);
-        if (live == nullptr) break;
         std::size_t changed = 0;
-        if (options.fold_image_reads) changed += fold_image_reads(*live, image);
-        if (windowed) {
-            llvm::AllocaInst *stack = stack_window(*live, stack_high - stack_low);
-            const std::size_t lowered = lower_stack_memory(*live, stack, stack_low, stack_high);
-            changed += lowered;
-            if (lowered == 0 && stack->use_empty()) stack->eraseFromParent();
-        }
+        if (options.fold_image_reads) changed += fold_image_reads(*fn, image);
+        if (window) changed += window->lower();
         if (changed == 0) break;
     }
-    if (options.deobfuscate)
-        if (llvm::Function *live = module.getFunction(fn_name); live != nullptr) {
-            analysis::MbaOptions mba;
-            if (options.inline_small_calls) mba.max_bits = 512;
-            if (auto folded = analysis::simplify_mba(*live, mba); !folded)
-                return std::unexpected(folded.error());
-            lift::optimize(module);
-        }
+    if (window) window->finish(module);
+    if (options.deobfuscate) {
+        analysis::MbaOptions mba;
+        if (options.inline_small_calls) mba.max_bits = 512;
+        if (auto folded = analysis::simplify_mba(*fn, mba); !folded) return std::unexpected(folded.error());
+        lift::optimize(module);
+    }
     if (options.fold_carry_loops)
-        while (auto *live = module.getFunction(fn_name)) {
-            if (analysis::simplify_carry_loops(*live) == 0) break;
-            lift::optimize(module);
-        }
-    return module.getFunction(fn_name);
+        while (analysis::simplify_carry_loops(*fn) != 0) lift::optimize(module);
+    return fn;
 }
 
 } // namespace taroo::devirt

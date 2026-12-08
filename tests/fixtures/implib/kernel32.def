@@ -1,0 +1,12 @@
+; Import stubs for the PE fixtures when not building on Windows (see
+; tests/CMakeLists.txt): just the kernel32 names the fixtures call.
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateFileW
+    ExitProcess
+    GetCurrentProcessId
+    GetSystemInfo
+    SetLastError
+    TlsGetValue
+    TlsSetValue

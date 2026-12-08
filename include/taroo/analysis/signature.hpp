@@ -4,7 +4,17 @@
 // module: which argument registers of the calling convention a function
 // reads, their widths, and whether it returns a value. Plus native wrappers
 // that call a lifted function with ordinary arguments.
+//
+// In the lifted IR every guest function is `sub_<addr>(State*, mem*)`:
+// registers are State fields, guest memory goes through runtime calls. A
+// per-function register dataflow finds which argument registers' entry
+// values are used, what is written to the return registers, and what each
+// call site sets up; interprocedural fixpoints then pass parameters and
+// results along calls, and rebuild imports' prototypes from their callers.
+// facts.hpp reports the result; clean.hpp builds native-callable modules
+// from it with emit_native_wrapper.
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
 #include "taroo/core/error.hpp"
 #include "taroo/discover/program.hpp"
@@ -12,7 +22,10 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -22,25 +35,22 @@ class Module;
 
 namespace taroo::analysis {
 
-enum class CallingConv { Win64, SysV64, Aapcs64 };
-std::string_view to_string(CallingConv cc) noexcept;
+// Re-export the shared ABI types and stack-layout helpers from taroo::arch.
+using arch::CallingConv;
+using arch::first_stack_param_offset;
+using arch::home_space_bytes;
+using arch::return_address_bytes;
+using arch::to_string;
 
 // Win64 for PE x86-64, SysV for other x86-64, AAPCS64 for AArch64.
 CallingConv default_calling_convention(const image::BinaryImage &image) noexcept;
 
-// Integer argument registers of `cc`, in order (parent register indices).
+// Thin accessors delegating to arch::Abi::get(cc).
 std::vector<std::uint32_t> argument_registers(CallingConv cc, const arch::RegisterFile &file);
 std::uint32_t return_register(CallingConv cc, const arch::RegisterFile &file);
-// Floating-point / vector argument registers (xmm0-3, xmm0-7, v0-7) and the
-// FP return register (xmm0, v0), as parent registers (zmm*, v*).
 std::vector<std::uint32_t> float_argument_registers(CallingConv cc, const arch::RegisterFile &file);
 std::uint32_t float_return_register(CallingConv cc, const arch::RegisterFile &file);
-// General-purpose registers a callee must preserve (the stack pointer is
-// checked through the stack delta; vector callee-saved registers are not
-// checked yet), and the volatile ones that carry no argument.
 std::vector<std::uint32_t> callee_saved_registers(CallingConv cc, const arch::RegisterFile &file);
-// Vector registers whose low bits are callee-saved, with how many bits
-// (Win64: xmm6..xmm15, 128; AAPCS64: v8..v15, 64; SysV: none).
 std::vector<std::pair<std::uint32_t, unsigned>> vector_callee_saved_registers(CallingConv cc,
                                                                               const arch::RegisterFile &file);
 std::vector<std::uint32_t> scratch_registers(CallingConv cc, const arch::RegisterFile &file);
@@ -60,6 +70,8 @@ struct FieldAccess {
     friend bool operator==(const FieldAccess &, const FieldAccess &) = default;
 };
 
+// One parameter (or the result) of a recovered prototype: a register or a
+// stack slot, with its kind and width.
 struct Param {
     std::uint32_t reg = 0;   // parent register index
     std::uint16_t bits = 64; // Int: 32 when only the low half is used; Float: 32 / 64
@@ -74,6 +86,8 @@ struct Param {
     std::optional<std::int64_t> stack_offset;
 };
 
+// A recovered native prototype, plus how the function conforms to its
+// calling convention.
 struct Signature {
     CallingConv cc = CallingConv::SysV64;
     std::vector<Param> params;

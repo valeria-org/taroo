@@ -1,3 +1,17 @@
+// Program-wide function discovery (the driver of the discover subsystem).
+//
+// discover_program() turns a loaded image into a Program: every function
+// entry it can find, each with an archsem CFG and facts about it. The phases:
+//   1. exception handlers from unwind data become seeds or block entries;
+//   2. the image's seeds (entry point, exports, symbols, .pdata) are queued;
+//   3. Discoverer::drain() recovers CFGs wave by wave (in parallel), growing
+//      each with resolved jump-table targets, and queues callees and tail
+//      targets;
+//   4. code references and relocated code pointers add functions that are
+//      only taken by address; refine() bounds functions whose CFG ran into a
+//      neighbour;
+//   5. handlers are attached and noreturn functions inferred.
+
 #include "taroo/discover/program.hpp"
 
 #include "taroo/core/parallel.hpp"
@@ -6,12 +20,12 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
+#include <set>
 
 namespace taroo::discover {
 
 bool is_noreturn_import(std::string_view name) noexcept {
-    // Mach-O symbols carry a leading underscore.
-    if (name.starts_with("_") && !name.starts_with("__")) name.remove_prefix(1);
     static constexpr std::array<std::string_view, 33> names{
         "exit",           "_exit",           "_Exit",          "abort",
         "quick_exit",     "ExitProcess",     "ExitThread",     "FatalExit",
@@ -24,7 +38,11 @@ bool is_noreturn_import(std::string_view name) noexcept {
         "_invalid_parameter_noinfo_noreturn", "_invoke_watson", "_exit_app",
         "RaiseFailFastException", "RtlRaiseStatus", "RtlFailFast", "__report_rangecheckfailure",
     };
-    return std::ranges::find(names, name) != names.end();
+    auto listed = [](std::string_view n) { return std::ranges::find(names, n) != names.end(); };
+    // PE and ELF import the C name as is ("_CxxThrowException", "_exit").
+    if (listed(name)) return true;
+    // Mach-O prepends one '_' to every C symbol ("___cxa_throw", "__exit").
+    return name.starts_with('_') && listed(name.substr(1));
 }
 
 const FunctionInfo *Program::function(std::uint64_t entry) const {
@@ -36,25 +54,37 @@ const FunctionInfo *Program::containing(std::uint64_t address) const {
     auto it = block_ranges_.upper_bound(address);
     if (it == block_ranges_.begin()) return nullptr;
     --it;
-    if (address >= it->second.first) return nullptr;
-    return function(it->second.second);
-}
-
-std::set<std::uint64_t> Program::callers(std::uint64_t entry) const {
-    std::set<std::uint64_t> out;
-    for (const auto &[address, info] : functions_)
-        if (info.callees.contains(entry) || info.tail_targets.contains(entry)) out.insert(address);
-    return out;
+    if (address >= it->second.end) return nullptr;
+    return function(it->second.function);
 }
 
 namespace {
 
+// Jump-table growth rounds per function: each round rediscovers the CFG with
+// the targets resolved so far as block entries. Nested tables rarely go
+// deeper; the closure check catches what the rounds leave.
+constexpr int kGrowthRounds = 4;
+// Rediscoveries the closure check may do before it gives up and reports the
+// function as not closure_stable.
+constexpr int kClosureChecks = 4;
+// Rounds of refine(): each may expose new tail targets that need bounding.
+constexpr int kRefineRounds = 4;
+
+// The terminator's targets, copied out of archsem's iterator view.
+std::vector<archsem::CfgTarget> targets_of(const sem::Terminator &terminator) {
+    std::vector<archsem::CfgTarget> targets;
+    for (archsem::CfgTarget t : terminator.targets()) targets.push_back(t);
+    return targets;
+}
+
+// Address of the block's last instruction (the jump or call that ends it).
 std::uint64_t last_instruction(const sem::Block &block) {
     std::uint64_t address = block.start_address();
     for (sem::FragmentRef fragment : block.fragments()) address = fragment.address().value_or(address);
     return address;
 }
 
+// One past the block's last instruction.
 std::uint64_t block_end(const sem::Block &block) {
     std::uint64_t end = block.start_address();
     for (sem::FragmentRef fragment : block.fragments())
@@ -62,6 +92,8 @@ std::uint64_t block_end(const sem::Block &block) {
     return end;
 }
 
+// The address a CFG target names: a direct address, or the start of one of
+// the function's own blocks. Nullopt for indirect targets.
 std::optional<std::uint64_t> direct_target(const sem::Function &function,
                                            const archsem::CfgTarget &target) {
     if (target.kind() == archsem::TargetKind::Direct) return target.address();
@@ -91,6 +123,8 @@ std::optional<std::uint64_t> call_slot(const sem::Block &block) {
     return address->second.constant();
 }
 
+// Adds `from`'s targets to `into`, keeping each site's list sorted and
+// unique. Returns whether any target was new.
 bool merge(JumpTargets &into, const JumpTargets &from) {
     bool changed = false;
     for (const auto &[site, targets] : from) {
@@ -105,28 +139,38 @@ bool merge(JumpTargets &into, const JumpTargets &from) {
     return changed;
 }
 
+// The discovery worklist. Function entries are queued with enqueue(); drain()
+// recovers their CFGs in parallel waves (recover(), thread-safe) and records
+// the results in order (apply(), which queues the new callees and tail
+// targets). refine() re-runs functions whose CFG ran into a neighbour.
 class Discoverer {
 public:
     Discoverer(const image::BinaryImage &image, const DiscoveryOptions &options,
-               const sem::Lifter &lifter, Program &program,
-               std::map<std::uint64_t, FunctionInfo> &functions)
-        : image_(image), options_(options), lifter_(lifter), functions_(functions) {
-        (void)program;
+               const sem::Lifter &lifter, std::map<std::uint64_t, FunctionInfo> &functions)
+        : image_(image), options_(options), lifter_(lifter), functions_(functions) {}
+
+    // Makes `target` a block entry of `function` (code only the unwinder
+    // reaches). Takes effect for recoveries that start after the call.
+    void add_handler_entry(std::uint64_t function, std::uint64_t target) {
+        std::vector<std::uint64_t> &entries = handler_entries_[function];
+        if (std::ranges::find(entries, target) == entries.end()) entries.push_back(target);
     }
 
-    // Block entries only unwind data reaches, by function entry.
-    std::map<std::uint64_t, std::vector<std::uint64_t>> handler_entries;
-
+    // Queues `entry` as a function, recording why it is believed to be one.
     void enqueue(std::uint64_t entry, FoundBy by, std::uint32_t seed_sources = 0) {
         if (!image_.is_executable(entry)) return;
         // Out-of-line pieces of a function are its blocks, not functions.
         if (by != FoundBy::Seed && image_.chunk_at(entry) != nullptr) return;
+        // Past the cap new addresses are dropped (not kept as never-analysed
+        // entries that would also bound refine()'s scopes); known functions
+        // still record how else they were found.
+        if (!functions_.contains(entry) && functions_.size() >= options_.max_functions) return;
         auto [it, inserted] = functions_.try_emplace(entry);
         FunctionInfo &info = it->second;
         info.entry = entry;
         info.found_by |= static_cast<std::uint32_t>(by);
         info.seed_sources |= seed_sources;
-        if (inserted && functions_.size() <= options_.max_functions) queue_.push_back(entry);
+        if (inserted) queue_.push_back(entry);
     }
 
     // Processes the queue breadth-first: each wave's CFGs are recovered in
@@ -138,13 +182,6 @@ public:
             queue_.clear();
             process(wave);
         }
-    }
-
-    void process(const std::vector<FunctionInfo *> &wave) {
-        std::vector<Recovered> results(wave.size());
-        parallel_for(
-            wave.size(), [&](std::size_t i) { results[i] = recover(*wave[i]); }, options_.threads);
-        for (std::size_t i = 0; i < wave.size(); ++i) apply(*wave[i], std::move(results[i]));
     }
 
     // Re-discovers every function whose CFG runs into another known function
@@ -179,6 +216,7 @@ public:
         return !wave.empty();
     }
 
+private:
     // What recover() finds for one function; apply() stores it.
     struct Recovered {
         std::optional<sem::Function> cfg;
@@ -188,6 +226,14 @@ public:
         std::map<std::uint64_t, std::uint64_t> import_tail_calls;
         bool closure_stable = true;
     };
+
+    // Recovers a wave's CFGs in parallel, then applies them in wave order.
+    void process(const std::vector<FunctionInfo *> &wave) {
+        std::vector<Recovered> results(wave.size());
+        parallel_for(
+            wave.size(), [&](std::size_t i) { results[i] = recover(*wave[i]); }, options_.threads);
+        for (std::size_t i = 0; i < wave.size(); ++i) apply(*wave[i], std::move(results[i]));
+    }
 
     // CFG recovery with jump-table rounds. Reads only the image and `info`'s
     // entry and scope: safe to run concurrently.
@@ -202,7 +248,7 @@ public:
                 for (const image::FunctionChunk &chunk : image_.function_chunks())
                     if (chunk.function == info.entry) discover.extra_scopes.emplace_back(chunk.begin, chunk.end);
             }
-            if (auto it = handler_entries.find(info.entry); it != handler_entries.end())
+            if (auto it = handler_entries_.find(info.entry); it != handler_entries_.end())
                 discover.additional_entries = it->second;
             for (const auto &[site, targets] : tables)
                 discover.additional_entries.insert(discover.additional_entries.end(), targets.begin(),
@@ -220,7 +266,7 @@ public:
         // until no new ones appear. A derivation on an incomplete CFG may
         // rely on its shape (a range check that dominates the jump only
         // until another edge into the jump's block is found).
-        for (int round = 0; round < 4; ++round) {
+        for (int round = 0; round < kGrowthRounds; ++round) {
             if (!discover_with(known) || !options_.resolve_jump_tables) break;
             auto resolved = resolve_jump_tables(*cfg, image_, known, options_.jump_tables);
             if (!resolved) break;
@@ -236,7 +282,7 @@ public:
         // until the derivations and the CFG agree.
         if (cfg && options_.resolve_jump_tables && !known.empty()) {
             out.closure_stable = false;
-            for (int check = 0; check < 4; ++check) {
+            for (int check = 0; check < kClosureChecks; ++check) {
                 auto final = resolve_jump_tables(*cfg, image_, known, options_.jump_tables);
                 if (!final) break;
                 out.pointer_tail_calls = final->tail_calls;
@@ -252,6 +298,8 @@ public:
         return out;
     }
 
+    // Stores what recover() found and queues the new callees and tail
+    // targets. Runs single-threaded, in queue order.
     void apply(FunctionInfo &info, Recovered recovered) {
         if (!recovered.error.empty()) info.error = std::move(recovered.error);
         merge(info.pointer_tail_calls, recovered.pointer_tail_calls);
@@ -264,15 +312,15 @@ public:
 
         for (sem::Block block : cfg->blocks()) {
             sem::Terminator term = block.terminator();
-            std::vector<archsem::CfgTarget> targets;
-            for (archsem::CfgTarget t : term.targets()) targets.push_back(t);
+            std::vector<archsem::CfgTarget> targets = targets_of(term);
+            const std::uint64_t site = last_instruction(block);
             switch (term.kind()) {
             case archsem::TerminatorKind::Call:
                 if (!targets.empty()) {
                     if (auto t = direct_target(*cfg, targets[0]))
                         info.callees.insert(*t);
                     else if (auto slot = call_slot(block); slot && image_.import_at_slot(*slot))
-                        info.import_calls[last_instruction(block)] = *slot;
+                        info.import_calls[site] = *slot;
                 }
                 break;
             case archsem::TerminatorKind::Jump:
@@ -280,11 +328,9 @@ public:
             case archsem::TerminatorKind::Switch:
                 for (const archsem::CfgTarget &t : targets) {
                     if (t.kind() == archsem::TargetKind::Direct) info.tail_targets.insert(*t.address());
-                    if (t.kind() == archsem::TargetKind::Indirect &&
-                        !info.jump_tables.contains(last_instruction(block)) &&
-                        !info.pointer_tail_calls.contains(last_instruction(block)) &&
-                        !info.import_tail_calls.contains(last_instruction(block)))
-                        info.unresolved_indirect_jumps.push_back(last_instruction(block));
+                    if (t.kind() == archsem::TargetKind::Indirect && !info.jump_tables.contains(site) &&
+                        !info.pointer_tail_calls.contains(site) && !info.import_tail_calls.contains(site))
+                        info.unresolved_indirect_jumps.push_back(site);
                 }
                 break;
             default: break;
@@ -306,6 +352,8 @@ public:
     const sem::Lifter &lifter_;
     std::map<std::uint64_t, FunctionInfo> &functions_;
     std::deque<std::uint64_t> queue_;
+    // Block entries only unwind data reaches, by function entry.
+    std::map<std::uint64_t, std::vector<std::uint64_t>> handler_entries_;
 };
 
 // The process-handle argument of a TerminateProcess call, traced back over
@@ -313,74 +361,90 @@ public:
 // what GetCurrentProcess returned), rax (still to trace), or unknown.
 enum class Handle { Unknown, Self, Rax };
 
-Handle evaluate(const sem::FragmentRef &fragment, archsem::ValueId value, std::uint32_t rax, int depth = 0) {
-    if (depth > 8) return Handle::Unknown;
-    const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
-    for (sem::Node node : fragment.nodes()) {
-        if (!std::ranges::contains(node.outputs(), value)) continue;
-        switch (node.kind()) {
-        case sem::NodeKind::Const: {
-            std::uint64_t mask = node.bits() >= 64 ? ~0ull : (1ull << node.bits()) - 1;
-            return node.bits() == 64 && (node.constant() & mask) == mask ? Handle::Self : Handle::Unknown;
-        }
-        case sem::NodeKind::ReadReg: {
-            auto slice = sem::resolve(file, node.reg());
-            return slice && slice->reg == rax && slice->offset == 0 && slice->bits == 64 ? Handle::Rax
-                                                                                       : Handle::Unknown;
-        }
-        case sem::NodeKind::Convert:
-            // `mov rcx, -1` encodes a sign-extended imm32.
-            if (node.convert() == archsem::ConvertOp::Sext && node.bits() == 64) {
-                for (sem::Node source : fragment.nodes())
-                    if (std::ranges::contains(source.outputs(), node.input(0)) &&
-                        source.kind() == sem::NodeKind::Const) {
-                        std::uint64_t mask = source.bits() >= 64 ? ~0ull : (1ull << source.bits()) - 1;
-                        return (source.constant() & mask) == mask ? Handle::Self : Handle::Unknown;
-                    }
-            }
-            return Handle::Unknown;
-        case sem::NodeKind::BinOp:
-            // `or rcx, -1`.
-            if (node.binop() == archsem::BinOp::Or)
-                for (archsem::ValueId in : node.inputs())
-                    if (evaluate(fragment, in, rax, depth + 1) == Handle::Self) return Handle::Self;
-            return Handle::Unknown;
-        default: return Handle::Unknown;
-        }
-    }
-    return Handle::Unknown;
-}
-
 // What `fragment` writes to the whole of `reg`; nullopt when it does not
-// write it.
+// write it. Uses Architectura's bit-fact analysis (C ABI 4.12) to prove any
+// single-instruction write of all-ones (-1: `mov rcx, -1`, `or rcx, -1`, etc.)
+// without ad-hoc AST pattern matching, plus a direct-copy check for `mov reg, rax`.
 std::optional<Handle> written(const sem::FragmentRef &fragment, std::uint32_t reg, std::uint32_t rax) {
     const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
     std::optional<Handle> out;
+    if (auto effects = sem::bit_effects(fragment, sem::BitDemand::drop_flags())) {
+        for (const archsem_register_write_facts &w : effects->writes()) {
+            auto slice = sem::resolve(file, sem::Register(&w.reg));
+            if (!slice || slice->reg != reg) continue;
+            if (!w.conditional && !w.may_be_invalid && slice->offset == 0 && slice->bits == 64 &&
+                w.limb_count >= 1 && w.known_one != nullptr && w.known_one[0] == ~0ull) {
+                out = Handle::Self;
+            } else {
+                out = Handle::Unknown;
+            }
+        }
+    }
+    if (out == Handle::Self) return out;
     for (sem::Node node : fragment.nodes()) {
         if (node.kind() != sem::NodeKind::WriteReg && node.kind() != sem::NodeKind::WriteRegCond) continue;
         auto slice = sem::resolve(file, node.reg());
         if (!slice || slice->reg != reg) continue;
-        out = node.kind() == sem::NodeKind::WriteReg && slice->offset == 0 && slice->bits == 64
-            ? evaluate(fragment, node.input(0), rax) : Handle::Unknown;
+        if (node.kind() == sem::NodeKind::WriteReg && slice->offset == 0 && slice->bits == 64) {
+            bool from_rax = false;
+            for (sem::Node src : fragment.nodes()) {
+                if (src.kind() == sem::NodeKind::ReadReg && std::ranges::contains(src.outputs(), node.input(0))) {
+                    auto rslice = sem::resolve(file, src.reg());
+                    if (rslice && rslice->reg == rax && rslice->offset == 0 && rslice->bits == 64)
+                        from_rax = true;
+                }
+            }
+            out = from_rax ? Handle::Rax : Handle::Unknown;
+        } else {
+            out = Handle::Unknown;
+        }
     }
     return out;
 }
 
+// How many instructions before a TerminateProcess call are searched for the
+// handle argument (the setup is normally right before the call).
+constexpr int kTerminateTraceSteps = 16;
+
+// Whether the TerminateProcess call at `site` ends the calling process: its
+// handle (rcx) is -1, or the result of an import call to GetCurrentProcess.
 bool terminates_self(const image::BinaryImage &image, const FunctionInfo &info, std::uint64_t site) {
     if (image.arch() != Arch::X86_64 || !info.cfg) return false;
     const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
     auto rax = file.find("rax"), rcx = file.find("rcx");
     if (!rax || !rcx) return false;
-    std::map<std::uint64_t, sem::FragmentRef> by_end;
-    for (sem::Block block : info.cfg->blocks())
+    const sem::Function &cfg = *info.cfg;
+    // Every instruction by its end address, with the block holding it.
+    struct Placed {
+        sem::FragmentRef fragment;
+        std::uint32_t block;
+    };
+    std::map<std::uint64_t, Placed> by_end;
+    // Block start -> block, and each block's CFG predecessors.
+    std::map<std::uint64_t, std::uint32_t> block_at;
+    std::map<std::uint32_t, std::set<std::uint32_t>> predecessors;
+    for (sem::Block block : cfg.blocks()) {
+        block_at.emplace(block.start_address(), block.id());
         for (sem::FragmentRef fragment : block.fragments())
-            if (auto address = fragment.address()) by_end.emplace(*address + fragment.length(), fragment);
+            if (auto address = fragment.address())
+                by_end.emplace(*address + fragment.length(), Placed{fragment, block.id()});
+        for (archsem::CfgTarget target : block.terminator().targets())
+            if (auto to = target.block()) predecessors[*to].insert(block.id());
+    }
     std::uint32_t tracked = *rcx;
     std::uint64_t at = site;
-    for (int step = 0; step < 16; ++step) {
+    for (int step = 0; step < kTerminateTraceSteps; ++step) {
         auto it = by_end.find(at);
         if (it == by_end.end()) return false;
-        const sem::FragmentRef &fragment = it->second;
+        // Stepping back over a block start: the instruction physically
+        // before it must be the block's only way in (a fall-through or a
+        // call's return), not one of several paths joining there.
+        if (auto start = block_at.find(at); start != block_at.end()) {
+            const std::set<std::uint32_t> &from = predecessors[start->second];
+            if (start->second == cfg.entry_block() || from.size() != 1 || *from.begin() != it->second.block)
+                return false;
+        }
+        const sem::FragmentRef &fragment = it->second.fragment;
         at = *fragment.address();
         if (fragment.flow() == archsem::Flow::Call || fragment.flow() == archsem::Flow::IndirectCall) {
             if (tracked != *rax) return false;
@@ -439,17 +503,17 @@ void infer_noreturn(const image::BinaryImage &image, std::map<std::uint64_t, Fun
                 auto block = cfg.block(id);
                 if (!block) continue;
                 sem::Terminator term = block->terminator();
-                std::vector<archsem::CfgTarget> targets;
-                for (archsem::CfgTarget t : term.targets()) targets.push_back(t);
+                std::vector<archsem::CfgTarget> targets = targets_of(term);
+                const std::uint64_t site = last_instruction(*block);
                 switch (term.kind()) {
                 case archsem::TerminatorKind::Return: returns = true; break;
                 case archsem::TerminatorKind::Call: {
                     std::optional<std::uint64_t> callee =
                         targets.empty() ? std::nullopt : direct_target(cfg, targets[0]);
                     if (callee && callee_noreturn(*callee)) break;
-                    if (auto slot = info.import_calls.find(last_instruction(*block));
+                    if (auto slot = info.import_calls.find(site);
                         slot != info.import_calls.end() &&
-                        (import_noreturn(slot->second) || terminating(info, slot->second, last_instruction(*block))))
+                        (import_noreturn(slot->second) || terminating(info, slot->second, site)))
                         break;
                     if (targets.size() > 1 && targets[1].block()) work.push_back(*targets[1].block());
                     break;
@@ -458,16 +522,22 @@ void infer_noreturn(const image::BinaryImage &image, std::map<std::uint64_t, Fun
                 case archsem::TerminatorKind::Stop:
                 case archsem::TerminatorKind::Unreachable: break;
                 default:
+                    // Jumps, branches and switches. Block targets are walked;
+                    // a tail jump to a noreturn function or import ends the
+                    // path; any other target, an indirect one included, is
+                    // conservatively treated as leaving the function. That
+                    // covers a resolved jump table's indirect edge too: its
+                    // cases are block entries, not terminator targets, so
+                    // they are not walked from this jump.
                     for (const archsem::CfgTarget &t : targets) {
                         if (t.block())
                             work.push_back(*t.block());
                         else if (t.kind() == archsem::TargetKind::Direct && callee_noreturn(*t.address()))
                             continue;
-                        else if (auto slot = info.import_tail_calls.find(last_instruction(*block));
+                        else if (auto slot = info.import_tail_calls.find(site);
                                  t.kind() == archsem::TargetKind::Indirect &&
                                  slot != info.import_tail_calls.end() &&
-                                 (import_noreturn(slot->second) ||
-                                  terminating(info, slot->second, last_instruction(*block))))
+                                 (import_noreturn(slot->second) || terminating(info, slot->second, site)))
                             continue;
                         else
                             returns = true; // leaves the function some other way
@@ -475,16 +545,63 @@ void infer_noreturn(const image::BinaryImage &image, std::map<std::uint64_t, Fun
                     break;
                 }
             }
-            // Resolved jump-table targets are block entries of the function
-            // (added through additional_entries), so their successors are
-            // walked when reachable from the entry via the block list; the
-            // indirect edge itself is conservatively treated as leaving.
             if (returns) {
                 info.noreturn = false;
                 changed = true;
             }
         }
     }
+}
+
+// FH3 catch continuations. A __CxxFrameHandler3 catch funclet returns the
+// address where its parent resumes (`lea rax, [rip+X]; ret`), and the unwind
+// data does not record it: lift each catch funclet and take its 64-bit
+// constants that point into the parent function.
+std::vector<ExceptionHandler> fh3_continuations(const sem::Lifter &lifter, const image::BinaryImage &image,
+                                                const std::vector<ExceptionHandler> &handlers) {
+    std::vector<ExceptionHandler> continuations;
+    for (const ExceptionHandler &h : handlers) {
+        if (h.kind != HandlerKind::Catch || h.scheme != HandlerScheme::CxxFH3) continue;
+        auto funclet = lifter.discover(image, h.target);
+        if (!funclet) continue;
+        for (sem::Block block : funclet->blocks())
+            for (sem::FragmentRef fragment : block.fragments())
+                for (sem::Node node : fragment.nodes())
+                    if (node.kind() == sem::NodeKind::Const && node.bits() == 64 &&
+                        node.constant() > h.function && node.constant() < h.function_end) {
+                        ExceptionHandler c = h;
+                        c.kind = HandlerKind::Continuation;
+                        c.target = node.constant();
+                        if (std::ranges::none_of(continuations, [&](const ExceptionHandler &o) {
+                                return o.function == c.function && o.target == c.target;
+                            }))
+                            continuations.push_back(c);
+                    }
+    }
+    return continuations;
+}
+
+// 64-bit constants in the lifted code of `functions` that address executable
+// memory (`lea rcx, [rip+callback]`): candidate functions taken by address.
+std::set<std::uint64_t> code_references(const image::BinaryImage &image,
+                                        const std::map<std::uint64_t, FunctionInfo> &functions) {
+    std::set<std::uint64_t> references;
+    for (const auto &[entry, info] : functions) {
+        if (!info.cfg) continue;
+        for (sem::Block block : info.cfg->blocks())
+            for (sem::FragmentRef fragment : block.fragments()) {
+                // Not references: return addresses a call pushes and the
+                // instruction's own control-flow successors.
+                std::set<std::uint64_t> own{fragment.address().value_or(0) + fragment.length()};
+                for (archsem::Successor successor : fragment.control().successors())
+                    if (auto address = successor.address()) own.insert(*address);
+                for (sem::Node node : fragment.nodes())
+                    if (node.kind() == sem::NodeKind::Const && node.bits() == 64 &&
+                        image.is_executable(node.constant()) && !own.contains(node.constant()))
+                        references.insert(node.constant());
+            }
+    }
+    return references;
 }
 
 } // namespace
@@ -495,43 +612,25 @@ Result<Program> discover_program(const image::BinaryImage &image, const Discover
 
     Program program;
     program.image_ = &image;
-    Discoverer discoverer(image, options, *lifter, program, program.functions_);
+    Discoverer discoverer(image, options, *lifter, program.functions_);
 
+    // 1. Exception handlers: separate functions are seeds, in-function ones
+    //    block entries of their function.
     std::vector<ExceptionHandler> handlers;
     if (options.exception_handlers) {
         handlers = exception_handlers(image);
-        // FH3 catch funclets return their continuation (`lea rax, [rip+X];
-        // ret`): constants of the funclet that point into the parent.
-        std::vector<ExceptionHandler> continuations;
-        for (const ExceptionHandler &h : handlers) {
-            if (h.kind != HandlerKind::Catch || h.scheme != HandlerScheme::CxxFH3) continue;
-            auto funclet = lifter->discover(image, h.target);
-            if (!funclet) continue;
-            for (sem::Block block : funclet->blocks())
-                for (sem::FragmentRef fragment : block.fragments())
-                    for (sem::Node node : fragment.nodes())
-                        if (node.kind() == sem::NodeKind::Const && node.bits() == 64 &&
-                            node.constant() > h.function && node.constant() < h.function_end) {
-                            ExceptionHandler c = h;
-                            c.kind = HandlerKind::Continuation;
-                            c.target = node.constant();
-                            if (std::ranges::none_of(continuations, [&](const ExceptionHandler &o) {
-                                    return o.function == c.function && o.target == c.target;
-                                }))
-                                continuations.push_back(c);
-                        }
-        }
+        std::vector<ExceptionHandler> continuations = fh3_continuations(*lifter, image, handlers);
         handlers.insert(handlers.end(), continuations.begin(), continuations.end());
         for (const ExceptionHandler &h : handlers) {
-            if (h.in_function()) {
-                std::vector<std::uint64_t> &entries = discoverer.handler_entries[h.function];
-                if (std::ranges::find(entries, h.target) == entries.end()) entries.push_back(h.target);
-            } else {
+            if (h.in_function())
+                discoverer.add_handler_entry(h.function, h.target);
+            else
                 discoverer.enqueue(h.target, FoundBy::ExceptionHandler);
-            }
         }
     }
 
+    // 2-3. Image seeds, and everything reachable from them by calls, tail
+    //      jumps and resolved jumps.
     for (const image::FunctionSeed &seed : image.seeds())
         if (std::uint32_t sources = seed.sources & options.seed_sources)
             discoverer.enqueue(seed.address, FoundBy::Seed, sources);
@@ -547,26 +646,10 @@ Result<Program> discover_program(const image::BinaryImage &image, const Discover
     };
     index_blocks();
 
-    // Constants in lifted code that address executable memory outside every
-    // known function (`lea rcx, [rip+callback]`): functions taken by address.
+    // 4. Code references outside every known function: functions taken by
+    //    address.
     if (options.code_references) {
-        std::set<std::uint64_t> references;
-        for (const auto &[entry, info] : program.functions_) {
-            if (!info.cfg) continue;
-            for (sem::Block block : info.cfg->blocks())
-                for (sem::FragmentRef fragment : block.fragments()) {
-                    // Not references: return addresses a call pushes and the
-                    // instruction's own control-flow successors.
-                    std::set<std::uint64_t> own{fragment.address().value_or(0) + fragment.length()};
-                    for (archsem::Successor successor : fragment.control().successors())
-                        if (auto address = successor.address()) own.insert(*address);
-                    for (sem::Node node : fragment.nodes())
-                        if (node.kind() == sem::NodeKind::Const && node.bits() == 64 &&
-                            image.is_executable(node.constant()) && !own.contains(node.constant()))
-                            references.insert(node.constant());
-                }
-        }
-        for (std::uint64_t target : references)
+        for (std::uint64_t target : code_references(image, program.functions_))
             if (program.containing(target) == nullptr) discoverer.enqueue(target, FoundBy::CodeReference);
         discoverer.drain();
         index_blocks();
@@ -584,11 +667,12 @@ Result<Program> discover_program(const image::BinaryImage &image, const Discover
 
     // Bound functions that absorbed tail-jump targets; new tail targets found
     // that way are functions too.
-    for (int round = 0; round < 4 && discoverer.refine(); ++round) {
+    for (int round = 0; round < kRefineRounds && discoverer.refine(); ++round) {
         discoverer.drain();
         index_blocks();
     }
 
+    // 5. Handlers on their functions, then noreturn inference.
     for (const ExceptionHandler &h : handlers)
         if (auto it = program.functions_.find(h.function); it != program.functions_.end())
             it->second.handlers.push_back(h);

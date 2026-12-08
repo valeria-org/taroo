@@ -1,8 +1,28 @@
+// Differential testing of the clean IR against the state-passing lift (see
+// clean_difftest.hpp).
+//
+// Both lifts of the program get, per candidate function, a trampoline
+// `i64 call.<name>(mem, sp, i64 *args)` (add_trampoline) and are JIT-compiled
+// separately (make_jit): the clean module against the real C runtime
+// routines, the state module against the test runtime (jit_runtime.hpp).
+// Imports become stubs returning zero on both sides (stub_declarations);
+// the memcpy family runs for real on the clean side and over guest memory on
+// the state side (state_model). Each run calls both trampolines with the same
+// random arguments (pointer parameters get scratch buffers), maps host
+// pointers in the clean result back to guest addresses, and classifies the
+// pair as passed, failed or skipped with a reason.
+//
+// The clean call is isolated (call_guarded): on Windows it runs on a thread
+// of its own, elsewhere in a forked child process. A fault ends only that
+// thread or child, and a clean call past its timeout is abandoned. The state
+// side stops on its own block budget and runs directly.
+
 #include "taroo/testing/clean_difftest.hpp"
 
 #include "taroo/analysis/clean.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/testing/jit_runtime.hpp"
 
@@ -16,18 +36,33 @@
 #include <atomic>
 #include <bit>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <format>
+#include <map>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 
 namespace taroo::testing {
 
@@ -36,22 +71,71 @@ namespace {
 // Scratch buffers for pointer parameters.
 constexpr std::size_t kScratch = 64 * 1024;
 constexpr std::uint64_t kScratchGuest = 0x10000000; // guest address of the first buffer
-constexpr std::uint64_t kScratchSlots = 64;         // buffers per run, at most
+constexpr std::uint64_t kScratchSlots = 64;         // buffers per run, at most (linking stops short of it)
 constexpr unsigned kLinkDepth = 3;
 constexpr std::uint64_t kLinked = 4096; // bytes of pointers per linked buffer
+// A clean result this close to a scratch buffer is taken as a pointer into
+// (or just around) it.
+constexpr std::uint64_t kNearestBufferRadius = 0x10000;
 
-// The clean side's indirect call to an address that is no lifted function
-// (CleanOptions::trap_foreign_calls): recorded, not called. Runs are
-// sequential, so one global serves the worker threads.
-std::atomic<std::uint64_t> g_foreign_target{0};
-// The clean side's first fault or stop site (CleanOptions::report_stops).
-std::atomic<std::uint64_t> g_clean_stop{0};
+// The state side's stack: the top of the stack for the comparison run, the
+// top for the re-run that detects results depending on the stack address,
+// and the window both stacks lie in (memory the clean side has too).
+constexpr std::uint64_t kStackTop = 0x7fff0000;
+constexpr std::uint64_t kAltStackTop = 0x6fff0000;
+constexpr std::uint64_t kStackLow = 0x6f000000;
+constexpr std::uint64_t kStackHigh = 0x80000000;
+static_assert(kStackLow < kAltStackTop - 8 && kStackTop <= kStackHigh);
+
+// Blocks the state side may enter per call before it stops by itself.
+constexpr std::uint64_t kTickBudget = 20000;
+// The clean side runs real native code: a call still running after this is
+// abandoned (a loop the random arguments made unbounded).
+constexpr unsigned kCleanTimeoutMs = 2000;
+// Arguments every failure message prints.
+constexpr std::size_t kReportedArgs = 3;
+// Failure messages kept, for result mismatches and for clean-only foreign calls.
+constexpr std::size_t kMaxFailures = 50;
+constexpr std::size_t kMaxForeignCallFailures = 20;
+
+using arch::abi_entry_sp;
+
+// What one clean call leaves behind, written by the clean runtime hooks
+// below and by call_guarded. Runs are sequential, so one record serves the
+// worker threads. On POSIX it lives in a shared page, because the call runs
+// in a forked child.
+struct CleanRecord {
+    // An indirect call to an address that is no lifted function
+    // (CleanOptions::trap_foreign_calls): recorded, not called.
+    std::atomic<std::uint64_t> foreign_target{0};
+    // The first fault or stop site (CleanOptions::report_stops).
+    std::atomic<std::uint64_t> stop{0};
+    // The call's result, once it has returned (POSIX child only).
+    std::atomic<std::uint64_t> out{0};
+    std::atomic<bool> returned{false};
+};
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+CleanRecord &clean_record() {
+#if defined(_WIN32)
+    static CleanRecord record;
+    return record;
+#else
+    static CleanRecord *record = [] {
+        void *page = mmap(nullptr, sizeof(CleanRecord), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) std::abort();
+        return new (page) CleanRecord;
+    }();
+    return *record;
+#endif
+}
+
 void clean_stop(std::uint64_t site) {
     std::uint64_t none = 0;
-    g_clean_stop.compare_exchange_strong(none, site == 0 ? ~0ull : site);
+    clean_record().stop.compare_exchange_strong(none, site == 0 ? ~0ull : site);
 }
 std::uint64_t foreign_call(std::uint64_t target) {
-    g_foreign_target.store(target == 0 ? ~0ull : target);
+    clean_record().foreign_target.store(target == 0 ? ~0ull : target);
     return 0;
 }
 
@@ -59,6 +143,20 @@ std::uint64_t foreign_call(std::uint64_t target) {
 // that the state side runs over guest memory: the guest bytes are copied to
 // host buffers and the same host routine runs on them.
 constexpr std::array<std::string_view, 6> kModelled{"memset", "memcpy", "memmove", "memcmp", "strlen", "wcslen"};
+// Integer arguments __taroo_state_model receives (the most any kModelled
+// routine takes).
+constexpr unsigned kModelArgs = 3;
+
+// Names of compiler_support_symbols(), built once: the candidate filter asks
+// for every function reachable from every candidate.
+const std::set<std::string, std::less<>> &support_names() {
+    static const std::set<std::string, std::less<>> names = [] {
+        std::set<std::string, std::less<>> out;
+        for (const auto &[name, address] : compiler_support_symbols()) out.insert(name);
+        return out;
+    }();
+    return names;
+}
 
 std::uint64_t state_model(void *mem, std::uint64_t which, std::uint64_t a, std::uint64_t b, std::uint64_t c) {
     JitMemory &m = *static_cast<JitMemory *>(mem);
@@ -76,7 +174,7 @@ std::uint64_t state_model(void *mem, std::uint64_t which, std::uint64_t a, std::
         std::uint8_t byte = 0;
         const bool mapped = m.image != nullptr && m.image->read(address, {&byte, 1});
         const bool scratch = address >= kScratchGuest && address < kScratchGuest + kScratch * kScratchSlots;
-        const bool stack = address >= 0x6f000000ull && address < 0x80000000ull;
+        const bool stack = address >= kStackLow && address < kStackHigh;
         if (!mapped && !scratch && !stack) m.wild = true;
     };
     auto read = [&](std::uint64_t address, std::uint64_t size) {
@@ -166,11 +264,13 @@ struct GuardedCall {
 // __except cannot catch its faults; a vectored handler sees them first and
 // ends the faulting worker thread instead.
 thread_local bool t_worker = false;
+// The exception debuggers use to name a thread: informational, not a fault.
+constexpr DWORD kSetThreadNameException = 0x406D1388;
 
 long __stdcall worker_fault(EXCEPTION_POINTERS *info) {
     if (!t_worker) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = info->ExceptionRecord->ExceptionCode;
-    if (code == DBG_PRINTEXCEPTION_C || code == 0x406D1388 /* thread naming */) return EXCEPTION_CONTINUE_SEARCH;
+    if (code == DBG_PRINTEXCEPTION_C || code == kSetThreadNameException) return EXCEPTION_CONTINUE_SEARCH;
     ExitThread(2);
 }
 
@@ -184,6 +284,10 @@ unsigned long __stdcall guarded_thread(void *parameter) {
     return 0;
 }
 
+// Stack reservations for the worker threads (see call_guarded).
+constexpr std::size_t kStateThreadStack = std::size_t{512} << 20;
+constexpr std::size_t kCleanThreadStack = std::size_t{64} << 20;
+
 // Calls `fn` on a thread with a large stack; a call still running after the
 // timeout (a loop the arguments made unbounded) is abandoned.
 // `timeout_ms` 0: wait for it (it must stop by itself).
@@ -193,11 +297,14 @@ Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint
     // A thread abandoned on a timeout keeps its stack (TerminateThread does
     // not free it): small for the side that can be abandoned, large for the
     // state lift (big frames, never abandoned).
-    std::size_t stack = timeout_ms == 0 ? std::size_t{512} << 20 : std::size_t{64} << 20;
+    std::size_t stack = timeout_ms == 0 ? kStateThreadStack : kCleanThreadStack;
     void *thread = CreateThread(nullptr, stack, &guarded_thread, &call, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread == nullptr) return Outcome::Faulted;
     if (WaitForSingleObject(thread, timeout_ms == 0 ? INFINITE : timeout_ms) != 0) {
         TerminateThread(thread, 1);
+        // TerminateThread is asynchronous: wait until the thread is gone
+        // before `call` and the buffers it may still write go out of scope.
+        WaitForSingleObject(thread, INFINITE);
         CloseHandle(thread);
         return Outcome::TimedOut;
     }
@@ -206,9 +313,50 @@ Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint
     return call.returned ? Outcome::Returned : Outcome::Faulted;
 }
 #else
+// Calls `fn` in a forked child; a child that faults or is still running
+// after the timeout is killed. The child shares nothing with this process
+// but the CleanRecord page, so only calls whose effects the caller reads
+// from there may be isolated: the clean side.
+// `timeout_ms` 0: call directly (the state side; it stops by itself and
+// records its effects in JitMemory).
 Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint64_t *args, std::uint64_t *out,
-                     unsigned) {
-    *out = fn(mem, sp, args);
+                     unsigned timeout_ms) {
+    if (timeout_ms == 0) {
+        *out = fn(mem, sp, args);
+        return Outcome::Returned;
+    }
+    CleanRecord &record = clean_record();
+    record.returned.store(false);
+    // The read end sees end-of-file once the child is gone, however it ends.
+    int done[2];
+    if (pipe(done) != 0) return Outcome::Faulted;
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    if (child < 0) {
+        close(done[0]);
+        close(done[1]);
+        return Outcome::Faulted;
+    }
+    if (child == 0) {
+        close(done[0]);
+        const rlimit no_core{0, 0};
+        setrlimit(RLIMIT_CORE, &no_core); // a faulting call is expected, not a crash
+        record.out.store(fn(mem, sp, args));
+        record.returned.store(true);
+        _exit(0);
+    }
+    close(done[1]);
+    pollfd wait_for{done[0], POLLIN, 0};
+    int ready = 0;
+    do ready = poll(&wait_for, 1, static_cast<int>(timeout_ms));
+    while (ready < 0 && errno == EINTR);
+    close(done[0]);
+    if (ready == 0) kill(child, SIGKILL);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (ready == 0) return Outcome::TimedOut;
+    if (!record.returned.load()) return Outcome::Faulted;
+    *out = record.out.load();
     return Outcome::Returned;
 }
 #endif
@@ -255,15 +403,14 @@ void add_trampoline(llvm::Module &module, llvm::Function *target, std::string_vi
 void stub_declarations(llvm::Module &module, bool state_protocol, std::uint64_t result_offset = 0,
                        std::uint64_t sp_offset = 0, std::uint64_t pop = 0,
                        const std::vector<std::uint64_t> &arg_offsets = {}) {
-    std::set<std::string> support;
-    for (const auto &[name, address] : compiler_support_symbols()) support.insert(name);
+    const auto &support = support_names();
     for (llvm::Function &fn : module) {
         if (!fn.isDeclaration() || fn.isIntrinsic() || fn.getName().starts_with("__taroo")) continue;
-        if (!state_protocol && support.contains(fn.getName().str())) continue; // the real routine
+        if (!state_protocol && support.contains(std::string_view(fn.getName()))) continue; // the real routine
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(fn.getContext(), "entry", &fn));
         if (state_protocol && fn.arg_size() == 2) {
             llvm::StringRef import = fn.getName();
-            const auto modelled = import.consume_front("import.") && arg_offsets.size() >= 3
+            const auto modelled = import.consume_front("import.") && arg_offsets.size() >= kModelArgs
                                        ? std::ranges::find(kModelled, std::string_view(import))
                                        : kModelled.end();
             llvm::Value *result = b.getInt64(0);
@@ -272,7 +419,7 @@ void stub_declarations(llvm::Module &module, bool state_protocol, std::uint64_t 
                 llvm::FunctionCallee model = module.getOrInsertFunction(
                     "__taroo_state_model", llvm::FunctionType::get(i64, {b.getPtrTy(), i64, i64, i64, i64}, false));
                 std::vector<llvm::Value *> args{fn.getArg(1), b.getInt64(modelled - kModelled.begin())};
-                for (unsigned i = 0; i < 3; ++i)
+                for (unsigned i = 0; i < kModelArgs; ++i)
                     args.push_back(b.CreateLoad(i64, b.CreateConstGEP1_64(b.getInt8Ty(), fn.getArg(0), arg_offsets[i])));
                 result = b.CreateCall(model, args);
             }
@@ -308,7 +455,7 @@ Result<std::unique_ptr<llvm::orc::LLJIT>> make_jit(std::unique_ptr<llvm::Module>
     return std::move(*jit);
 }
 
-// Functions `fn` reaches through direct calls in `module`.
+// Whether `fn`, or a function it reaches through direct calls, is `bad`.
 bool reaches(const llvm::Function &fn, const std::function<bool(const llvm::Function &)> &bad,
              std::set<const llvm::Function *> &seen) {
     if (!seen.insert(&fn).second) return false;
@@ -319,6 +466,124 @@ bool reaches(const llvm::Function &fn, const std::function<bool(const llvm::Func
                 if (const llvm::Function *callee = call->getCalledFunction())
                     if (reaches(*callee, bad, seen)) return true;
     return false;
+}
+
+// The clean functions that can be called with random arguments on both
+// sides: entry and clean name. Counts candidates and skip reasons in `report`.
+std::vector<std::pair<std::uint64_t, std::string>> select_candidates(const analysis::CleanProgram &clean,
+                                                                     const analysis::ProgramFacts &facts,
+                                                                     const CleanDiffOptions &options,
+                                                                     CleanDiffReport &report) {
+    std::vector<std::pair<std::uint64_t, std::string>> candidates;
+    for (std::uint64_t entry : clean.native) {
+        if (candidates.size() >= options.max_functions) break;
+        const analysis::FunctionFacts &f = facts.functions.at(entry);
+        const std::string &name = clean.names.at(entry);
+        llvm::Function *fn = clean.module->getFunction(name);
+        if (fn == nullptr || f.noreturn) continue;
+        ++report.candidates;
+        // A variadic body walks as many arguments as its fixed ones say:
+        // random arguments would send it past the slots either side holds.
+        if (f.signature->variadic) {
+            ++report.skipped["variadic"];
+            continue;
+        }
+        if (std::ranges::any_of(f.signature->params,
+                                [](const analysis::Param &p) { return p.kind == analysis::ParamKind::Vector; })) {
+            ++report.skipped["vector parameter"];
+            continue;
+        }
+        // Imports are stubs returning zero on both sides. Indirect calls go
+        // through each side's dispatcher over the lifted functions; a target
+        // that is none (see foreign_call) makes that run not comparable.
+        // C runtime routines the JIT supplies for real (memcpy, fmod, ...)
+        // cannot be stubbed alike on both sides, except the kModelled ones.
+        std::set<const llvm::Function *> seen_runtime;
+        auto unmodelled_runtime = [](const llvm::Function &g) {
+            return g.isDeclaration() && support_names().contains(std::string_view(g.getName())) &&
+                   std::ranges::find(kModelled, std::string_view(g.getName())) == kModelled.end();
+        };
+        if (reaches(*fn, unmodelled_runtime, seen_runtime)) {
+            ++report.skipped["calls a C runtime routine"];
+            continue;
+        }
+        candidates.emplace_back(entry, name);
+    }
+    return candidates;
+}
+
+// The state-passing lift of `program`, with a native wrapper and a trampoline
+// per candidate and imports stubbed (the kModelled ones run over guest
+// memory), JIT-compiled against the test runtime.
+Result<std::unique_ptr<llvm::orc::LLJIT>> build_state_jit(
+    const discover::Program &program, const analysis::ProgramFacts &facts,
+    std::span<const std::pair<std::uint64_t, std::string>> candidates) {
+    const image::BinaryImage &image = program.image();
+    auto state_context = std::make_unique<llvm::LLVMContext>();
+    analysis::ProgramLiftOptions state_options;
+    state_options.block_budget = true; // stops by itself; never killed mid-allocation
+    auto lifted = analysis::lift_program(*state_context, program, state_options);
+    if (!lifted) return std::unexpected(lifted.error());
+    for (const auto &[entry, name] : candidates) {
+        auto wrapper = analysis::emit_native_wrapper(*lifted->module, entry, *facts.functions.at(entry).signature, name);
+        if (!wrapper) return std::unexpected(wrapper.error());
+        add_trampoline(*lifted->module, *wrapper, name, 2);
+    }
+    {
+        const arch::RegisterFile &file = arch::RegisterFile::get(image.arch());
+        lift::StateLayout layout(*state_context, file);
+        const arch::Abi &abi = arch::Abi::get(analysis::default_calling_convention(image));
+        std::vector<std::uint64_t> arg_offsets;
+        for (std::uint32_t reg : abi.int_args) arg_offsets.push_back(layout.offset_of(reg));
+        // x86 pushes the return address; the callee's `ret` pops it.
+        stub_declarations(*lifted->module, true, layout.offset_of(abi.int_return),
+                          layout.offset_of(abi.stack_pointer),
+                          static_cast<std::uint64_t>(arch::return_address_bytes(image.arch())), arg_offsets);
+    }
+    auto state_jit = make_jit(std::move(lifted->module), std::move(state_context), true);
+    if (!state_jit) return std::unexpected(state_jit.error());
+    llvm::orc::SymbolMap hook;
+    hook[(*state_jit)->mangleAndIntern("__taroo_state_model")] = {llvm::orc::ExecutorAddr::fromPtr(&state_model),
+                                                                  llvm::JITSymbolFlags::Exported};
+    if (auto error = (*state_jit)->getMainJITDylib().define(llvm::orc::absoluteSymbols(std::move(hook))))
+        return make_error(ErrorCode::Internal, llvm::toString(std::move(error)));
+    return state_jit;
+}
+
+// Where the clean side's host addresses sit in guest memory.
+struct HostToGuest {
+    const std::uint8_t *image_host = nullptr; // the image global
+    std::uint64_t image_size = 0;
+    std::uint64_t image_low = 0; // guest address of the image global's first byte
+    // Scratch buffer bases: host, guest.
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> buffers;
+    // JIT-compiled clean function address -> guest entry.
+    const std::map<std::uint64_t, std::uint64_t> *native_entry = nullptr;
+};
+
+// The clean side's result as the state side would have it: a host address
+// inside the image global, in (or just around) a scratch buffer, or of a
+// clean function becomes the matching guest address. Other values pass.
+std::uint64_t clean_result_as_guest(std::uint64_t value, const HostToGuest &map) {
+    // Inside the image global: the guest address at the same offset.
+    const auto host = reinterpret_cast<std::uint64_t>(map.image_host);
+    if (map.image_host != nullptr && value >= host && value - host < map.image_size)
+        value = value - host + map.image_low;
+    // Near a scratch buffer: the guest address at the same offset from the
+    // nearest one.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> nearest;
+    std::uint64_t best = ~0ull;
+    for (const auto &[buffer, guest] : map.buffers) {
+        const std::uint64_t distance =
+            value >= buffer ? (value - buffer >= kScratch ? value - buffer - (kScratch - 1) : 0) : buffer - value;
+        if (distance < best && distance < kNearestBufferRadius) {
+            best = distance;
+            nearest = std::pair{buffer, guest};
+        }
+    }
+    if (nearest) value = value - nearest->first + nearest->second;
+    if (auto it = map.native_entry->find(value); it != map.native_entry->end()) value = it->second;
+    return value;
 }
 
 } // namespace
@@ -334,66 +599,29 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     }();
     (void)initialized;
     const image::BinaryImage &image = program.image();
-
-    // Acquire program module
-    auto lift_context = std::make_unique<llvm::LLVMContext>();
-    auto mod = analysis::lift_program(*lift_context, program);
-    if (!mod) return std::unexpected(mod.error());
+    CleanDiffReport report;
 
     // The clean module, and its functions that qualify.
-    CleanDiffReport report;
     auto clean_context = std::make_unique<llvm::LLVMContext>();
     analysis::CleanOptions clean_options;
     clean_options.trap_foreign_calls = true;
     clean_options.report_stops = true;
-    auto clean = analysis::lift_clean(*clean_context, program, *mod, facts, clean_options);
+    auto clean = analysis::lift_clean(*clean_context, program, facts, clean_options);
     if (!clean) return std::unexpected(clean.error());
     llvm::Module &clean_module = *clean->module;
-    std::vector<std::pair<std::uint64_t, std::string>> candidates;
-    for (std::uint64_t entry : clean->native) {
-        if (candidates.size() >= options.max_functions) break;
-        const analysis::FunctionFacts &f = facts.functions.at(entry);
-        const std::string &name = clean->names.at(entry);
-        llvm::Function *fn = clean_module.getFunction(name);
-        if (fn == nullptr || f.noreturn) continue;
-        ++report.candidates;
-        // A variadic body walks as many arguments as its fixed ones say:
-        // random arguments would send it past the slots either side holds.
-        if (f.signature->variadic) {
-            ++report.skipped["variadic"];
-            continue;
-        }
-        bool plain = true;
-        for (const analysis::Param &p : f.signature->params)
-            if (p.kind == analysis::ParamKind::Vector) plain = false;
-        if (!plain) {
-            ++report.skipped["vector parameter"];
-            continue;
-        }
-        // Imports are stubs returning zero on both sides. Indirect calls go
-        // through each side's dispatcher over the lifted functions; a target
-        // that is none (see foreign_call) makes that run not comparable.
-        // C runtime routines the JIT supplies for real (memcpy, fmod, ...)
-        // cannot be stubbed alike on both sides.
-        std::set<const llvm::Function *> seen_runtime;
-        if (reaches(*fn,
-                    [&](const llvm::Function &g) {
-                        return g.isDeclaration() &&
-                               std::ranges::any_of(compiler_support_symbols(), [&](const auto &symbol) {
-                                   return symbol.first == g.getName();
-                               }) &&
-                               std::ranges::find(kModelled, std::string_view(g.getName())) == kModelled.end();
-                    },
-                    seen_runtime)) {
-            ++report.skipped["calls a C runtime routine"];
-            continue;
-        }
-        candidates.emplace_back(entry, name);
-    }
+    std::vector<std::pair<std::uint64_t, std::string>> candidates =
+        select_candidates(*clean, facts, options, report);
     if (candidates.empty()) return report;
 
     // Trampolines, and the image global kept reachable by name.
-    for (const auto &[entry, name] : candidates) add_trampoline(clean_module, clean_module.getFunction(name), name, 0);
+    // The clean functions also take one argument per forwarded register, so
+    // their trampolines load more slots than the signature has parameters.
+    std::map<std::string, std::size_t> clean_arg_count;
+    for (const auto &[entry, name] : candidates) {
+        llvm::Function *target = clean_module.getFunction(name);
+        clean_arg_count[name] = target->arg_size();
+        add_trampoline(clean_module, target, name, 0);
+    }
     llvm::GlobalVariable *image_global = clean_module.getGlobalVariable("image", true);
     std::uint64_t image_size = 0;
     // Restored before each call (unless the optimizer proved it read-only);
@@ -418,35 +646,8 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     }
 
     // The state-passing lift with native wrappers for the same functions.
-    auto state_context = std::make_unique<llvm::LLVMContext>();
-    analysis::ProgramLiftOptions state_options;
-    state_options.block_budget = true; // stops by itself; never killed mid-allocation
-    auto lifted = analysis::lift_program(*state_context, program, state_options);
-    if (!lifted) return std::unexpected(lifted.error());
-    for (const auto &[entry, name] : candidates) {
-        auto wrapper = analysis::emit_native_wrapper(*lifted->module, entry, *facts.functions.at(entry).signature, name);
-        if (!wrapper) return std::unexpected(wrapper.error());
-        add_trampoline(*lifted->module, *wrapper, name, 2);
-    }
-    {
-        const arch::RegisterFile &file = arch::RegisterFile::get(image.arch());
-        lift::StateLayout layout(*state_context, file);
-        const analysis::CallingConv cc = analysis::default_calling_convention(image);
-        std::vector<std::uint64_t> arg_offsets;
-        for (std::uint32_t reg : analysis::argument_registers(cc, file)) arg_offsets.push_back(layout.offset_of(reg));
-        // x86 pushes the return address; the callee's `ret` pops it.
-        stub_declarations(*lifted->module, true, layout.offset_of(analysis::return_register(cc, file)),
-                          layout.offset_of(file.stack_pointer()), image.arch() == Arch::X86_64 ? 8 : 0, arg_offsets);
-    }
-    auto state_jit = make_jit(std::move(lifted->module), std::move(state_context), true);
+    auto state_jit = build_state_jit(program, facts, candidates);
     if (!state_jit) return std::unexpected(state_jit.error());
-    {
-        llvm::orc::SymbolMap hook;
-        hook[(*state_jit)->mangleAndIntern("__taroo_state_model")] = {
-            llvm::orc::ExecutorAddr::fromPtr(&state_model), llvm::JITSymbolFlags::Exported};
-        if (auto error = (*state_jit)->getMainJITDylib().define(llvm::orc::absoluteSymbols(std::move(hook))))
-            return make_error(ErrorCode::Internal, llvm::toString(std::move(error)));
-    }
 
     // Native function addresses (a function pointer returned) → guest entry.
     std::map<std::uint64_t, std::uint64_t> native_entry;
@@ -486,6 +687,12 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             continue;
         }
         const analysis::Signature &sig = *facts.functions.at(entry).signature;
+        const std::size_t pointer_params = static_cast<std::size_t>(
+            std::count_if(sig.params.begin(), sig.params.end(), [](const analysis::Param &p) { return p.pointer; }));
+        if (pointer_params > kScratchSlots) {
+            ++report.skipped["too many pointer parameters"];
+            continue;
+        }
         std::uint64_t mask = ~0ull;
         if (sig.ret && sig.ret->bits < 64) mask = (1ull << sig.ret->bits) - 1;
         for (unsigned run = 0; run < options.runs; ++run) {
@@ -494,7 +701,13 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             // the host has it free). Zeroed in the first half of the runs; in
             // the second, its first 4 KiB hold pointers to a child buffer,
             // kLinkDepth levels deep (pointer fields to follow, not nulls).
-            std::uint64_t args[16] = {}, state_args[16] = {};
+            // Linking stops while kScratchSlots still has room for the
+            // remaining pointer parameters' own buffers.
+            // One i64 slot per argument either trampoline loads (the clean
+            // one also loads the forwarded registers, left zero), and at
+            // least the ones the failure messages print.
+            const std::size_t slots = std::max({clean_arg_count.at(name), sig.params.size(), kReportedArgs});
+            std::vector<std::uint64_t> args(slots), state_args(slots);
             ScratchBuffers buffers;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> host_to_guest; // buffer base pairs
             std::vector<std::pair<std::uint64_t, std::uint64_t>> guest_qwords;  // preset guest memory
@@ -506,13 +719,17 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 return std::pair{host, guest};
             };
             const bool linked = run >= options.runs / 2;
-            for (std::size_t i = 0; i < sig.params.size() && i < 16; ++i) {
+            std::size_t pointers_left = pointer_params;
+            for (std::size_t i = 0; i < sig.params.size(); ++i) {
                 const analysis::Param &p = sig.params[i];
                 if (p.pointer) {
+                    --pointers_left;
                     auto [host, guest] = buffer();
                     args[i] = host;
                     state_args[i] = guest;
-                    for (unsigned depth = 0; linked && host == guest && depth < kLinkDepth; ++depth) {
+                    for (unsigned depth = 0;
+                         linked && host == guest && depth < kLinkDepth && slot + pointers_left < kScratchSlots;
+                         ++depth) {
                         auto [child_host, child_guest] = buffer();
                         if (child_host != child_guest) break;
                         for (std::uint64_t offset = 0; offset < kLinked; offset += 8) {
@@ -533,13 +750,15 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             }
             if (!image_bytes.empty()) std::memcpy(image_host, image_bytes.data(), image_bytes.size());
             std::uint64_t clean_out = 0, state_out = 0;
-            // The clean side allocates nothing: abandoning it after a timeout
-            // is safe. The state side (JitMemory) stops on its block budget.
-            g_foreign_target.store(0);
-            g_clean_stop.store(0);
-            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args, &clean_out, 2000);
-            const std::uint64_t foreign = g_foreign_target.load();
-            const std::uint64_t clean_stop_site = g_clean_stop.load();
+            // The clean side allocates nothing, so abandoning it after a
+            // timeout leaks only its thread's stack. The state side
+            // (JitMemory) stops on its block budget.
+            clean_record().foreign_target.store(0);
+            clean_record().stop.store(0);
+            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args.data(), &clean_out,
+                                             kCleanTimeoutMs);
+            const std::uint64_t foreign = clean_record().foreign_target.load();
+            const std::uint64_t clean_stop_site = clean_record().stop.load();
             auto preset = [&](JitMemory &m) {
                 for (const auto &[host, guest] : host_to_guest) m.zeros.emplace_back(guest, guest + kScratch);
                 for (const auto &[address, value] : guest_qwords)
@@ -548,14 +767,14 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             JitMemory memory;
             memory.attach(image);
             preset(memory);
-            memory.ticks_left = 20000;
-            // The callee's ABI entry SP: on x86-64 just below a 16-byte
-            // boundary, so aligned frame accesses (MOVAPS spills) cannot #GP.
-            const std::uint64_t entry_sp = image.arch() == Arch::X86_64 ? 0x7fff0000 - 8 : 0x7fff0000;
+            memory.ticks_left = kTickBudget;
+            const std::uint64_t entry_sp = abi_entry_sp(image.arch(), kStackTop);
             Outcome state_run =
-                call_guarded(state_symbol->toPtr<Trampoline>(), &memory, entry_sp, state_args, &state_out, 0);
+                call_guarded(state_symbol->toPtr<Trampoline>(), &memory, entry_sp, state_args.data(), &state_out, 0);
             if (clean_run == Outcome::TimedOut || state_run == Outcome::TimedOut) {
-                // Abandoned threads may still write: stop testing this function.
+                // A call that loops on these arguments likely loops on others
+                // too, each costing a timeout and a leaked thread stack: stop
+                // testing this function.
                 ++report.skipped["timed out"];
                 break;
             }
@@ -576,7 +795,7 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 } else {
                     ++report.compared;
                     ++report.failed;
-                    if (report.failures.size() < 50)
+                    if (report.failures.size() < kMaxFailures)
                         report.failures.push_back(std::format("{}({:#x}, {:#x}, {:#x}): clean stops at {:#x}, state at {:#x} ({})",
                                                               name, args[0], args[1], args[2], clean_stop_site,
                                                               *memory.stop_site, memory.reason));
@@ -593,11 +812,16 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 JitMemory again;
                 again.attach(image);
                 preset(again);
-                again.ticks_left = 20000;
+                again.ticks_left = kTickBudget;
                 std::uint64_t moved = 0;
-                if (call_guarded(state_symbol->toPtr<Trampoline>(), &again, 0x6fff0000, state_args, &moved, 0) ==
+                // Same ABI alignment as the first run, so only the stack's
+                // address changes; a re-run that did not finish cleanly says
+                // nothing about stack dependence.
+                const std::uint64_t alt_sp = abi_entry_sp(image.arch(), kAltStackTop);
+                if (call_guarded(state_symbol->toPtr<Trampoline>(), &again, alt_sp, state_args.data(), &moved, 0) ==
                         Outcome::Returned &&
-                    !again.budget_out && (moved & mask) != (state_out & mask)) {
+                    !again.budget_out && !again.faulted && !again.stopped && !again.opaque && !again.unresolved &&
+                    (moved & mask) != (state_out & mask)) {
                     ++report.skipped["result depends on the stack address"];
                     continue;
                 }
@@ -629,43 +853,30 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
                 }
                 ++report.compared;
                 ++report.failed;
-                if (report.failures.size() < 20)
+                if (report.failures.size() < kMaxForeignCallFailures)
                     report.failures.push_back(std::format("{}({:#x}, {:#x}): indirect call to {:#x} only on the clean side (clean {}, state {} {:#x})",
                                                           name, args[0], args[1], foreign, clean_ok ? "returned" : "faulted",
                                                           state_ok ? "returned" : "faulted", state_out));
                 continue;
             }
-            ++report.compared;
-            // A host address inside the image global is the guest address
-            // at the same offset.
-            std::uint64_t host = reinterpret_cast<std::uint64_t>(image_host);
-            if (image_host != nullptr && clean_out >= host && clean_out - host < image_size)
-                clean_out = clean_out - host + image_low;
-            // A pointer into (or just around) a scratch buffer: the guest
-            // address at the same offset from its buffer, the nearest one.
-            std::optional<std::pair<std::uint64_t, std::uint64_t>> nearest;
-            std::uint64_t best = ~0ull;
-            for (const auto &[buffer, guest] : host_to_guest) {
-                std::uint64_t distance = clean_out >= buffer ? (clean_out - buffer >= kScratch ? clean_out - buffer - (kScratch - 1) : 0)
-                                                             : buffer - clean_out;
-                if (distance < best && distance < 0x10000) {
-                    best = distance;
-                    nearest = std::pair{buffer, guest};
-                }
-            }
-            if (nearest) clean_out = clean_out - nearest->first + nearest->second;
-            if (auto it = native_entry.find(clean_out); it != native_entry.end()) clean_out = it->second;
+            // Only the clean side faulted, and the state side read memory
+            // nothing wrote: an argument used as an address.
             if (!clean_ok && state_ok && memory.wild) {
-                --report.compared;
                 ++report.skipped["argument used as an address"];
                 continue;
             }
+            ++report.compared;
+            clean_out = clean_result_as_guest(clean_out, {.image_host = image_host,
+                                                          .image_size = image_size,
+                                                          .image_low = image_low,
+                                                          .buffers = host_to_guest,
+                                                          .native_entry = &native_entry});
             if (clean_ok && state_ok && (clean_out & mask) == (state_out & mask)) {
                 ++report.passed;
                 continue;
             }
             ++report.failed;
-            if (report.failures.size() < 50)
+            if (report.failures.size() < kMaxFailures)
                 report.failures.push_back(std::format("{}({:#x}, {:#x}, {:#x}): clean {} {:#x}, state {} {:#x}", name,
                                                       args[0], args[1], args[2], clean_ok ? "returned" : "faulted",
                                                       clean_out & mask, state_ok ? "returned" : "faulted",

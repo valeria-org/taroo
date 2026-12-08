@@ -48,13 +48,17 @@ struct RegionLiftOptions {
     // write there, and a region is lifted to be read, not run.
     bool fold_image_reads = true;
     // Give the stack real LLVM memory: an alloca standing for the window
-    // around `stack_base`, with the runtime read/write calls at constant
-    // addresses inside it rewritten to loads and stores on it. Without this
-    // the addresses are constants but the accesses are still opaque calls,
-    // so nothing forwards a store to the load that reads it back and the
-    // decode chain cannot fold. Needs the stack pointer in `concrete`.
+    // around the concrete stack pointer, with the runtime read/write calls at
+    // constant addresses inside it rewritten to loads and stores on it.
+    // Without this the addresses are constants but the accesses are still
+    // opaque calls, so nothing forwards a store to the load that reads it
+    // back and the decode chain cannot fold. Needs the stack pointer in
+    // `concrete`. The window is seeded from runtime memory at entry, and
+    // its stores are private to the region: they are not written back.
+    // Accesses move onto it only while no runtime write has an address that
+    // has not folded yet (see StackWindow in src/devirt/lift.cpp).
     bool stack_memory = true;
-    std::uint64_t stack_below = 4096; // bytes below stack_base the window covers
+    std::uint64_t stack_below = 4096; // bytes below the stack pointer the window covers
     std::uint64_t stack_above = 1024; // and above (the caller's frame)
     // -O2 and MBA folding after building (the point of the exercise).
     bool optimize = true;

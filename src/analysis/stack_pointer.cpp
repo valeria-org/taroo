@@ -1,5 +1,15 @@
+// The stack-pointer dataflow (see stack_pointer.hpp): the base layer the ABI
+// analyses build on. compute() runs once per function: a forward pass over
+// the blocks in reverse post-order until the SP (and frame-pointer) values
+// at every block entry settle, recording the value each tracked State load
+// sees, the SP at each guest call and at each of the function's returns.
+// offset() then answers for any IR value by following its arithmetic back
+// to such loads. preserves() looks into callees for registers they keep.
+
 #include "taroo/analysis/stack_pointer.hpp"
 
+#include "taroo/analysis/program_module.hpp"
+#include "taroo/lift/function.hpp"
 #include "taroo/lift/runtime.hpp"
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -7,10 +17,12 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace taroo::analysis {
 
@@ -24,10 +36,90 @@ SpValue SpValue::meet(const SpValue &o) const {
 
 namespace {
 
-bool calls(const llvm::Instruction &inst, std::string_view name) {
+// Bounds. offset() answers Bottom (unknown) past kMaxOffsetDepth operands;
+// preserves() answers "not preserved" past kMaxPreservesDepth nested
+// callees; compute() stops after kMaxRounds passes over the blocks (loops
+// settle well within them; unsettled values stay as the last pass left them).
+constexpr int kMaxOffsetDepth = 32;
+constexpr int kMaxPreservesDepth = 8;
+constexpr int kMaxRounds = 64;
+
+// Bytes [begin, end) of the State, as offsets from the State pointer; the
+// default is the whole State (a write at an unknown offset).
+struct StateBytes {
+    std::int64_t begin = std::numeric_limits<std::int64_t>::min();
+    std::int64_t end = std::numeric_limits<std::int64_t>::max();
+    bool overlaps(std::int64_t b, std::int64_t e) const { return begin < e && b < end; }
+};
+
+// The State bytes that `size` bytes at `pointer` cover, when `pointer`
+// points into `state`. An unknown `size` reaches to the end of the State.
+std::optional<StateBytes> state_bytes(const llvm::Value *pointer, std::optional<std::uint64_t> size,
+                                      const llvm::Value *state, const llvm::DataLayout &layout) {
+    std::int64_t at = 0;
+    const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, at, layout);
+    if (base != state) {
+        // Derived from the State at a variable offset: may be any field.
+        if (llvm::getUnderlyingObject(pointer) == state) return StateBytes{};
+        return std::nullopt;
+    }
+    StateBytes bytes{at, std::numeric_limits<std::int64_t>::max()};
+    if (size && *size <= static_cast<std::uint64_t>(bytes.end - std::max<std::int64_t>(at, 0)))
+        bytes.end = at + static_cast<std::int64_t>(*size);
+    return bytes;
+}
+
+// The State bytes `inst` may write, other than through a guest call (which
+// preserves() follows into): a store, a memory intrinsic (merged register
+// writes become a memset over their fields), or a runtime call that may
+// write memory through a State-derived argument.
+std::optional<StateBytes> state_write(const llvm::Instruction &inst, const llvm::Value *state,
+                                      const llvm::DataLayout &layout) {
+    if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        llvm::TypeSize size = layout.getTypeStoreSize(store->getValueOperand()->getType());
+        std::optional<std::uint64_t> bytes;
+        if (!size.isScalable()) bytes = size.getFixedValue();
+        return state_bytes(store->getPointerOperand(), bytes, state, layout);
+    }
+    if (const auto *mem = llvm::dyn_cast<llvm::AnyMemIntrinsic>(&inst)) {
+        std::optional<std::uint64_t> length;
+        if (const auto *n = llvm::dyn_cast<llvm::ConstantInt>(mem->getLength()); n && n->getBitWidth() <= 64)
+            length = n->getZExtValue();
+        return state_bytes(mem->getRawDest(), length, state, layout);
+    }
     const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-    return call != nullptr && call->getCalledFunction() != nullptr &&
-           call->getCalledFunction()->getName() == llvm::StringRef(name.data(), name.size());
+    if (call == nullptr || StackPointerAnalysis::is_guest_call(inst)) return std::nullopt;
+    // Calls that only read their arguments (the return-site marker reads the
+    // State so the flush cannot sink past it) write nothing.
+    if (!llvm::isModSet(call->getMemoryEffects().getModRef(llvm::IRMemLocation::ArgMem))) return std::nullopt;
+    for (const llvm::Value *arg : call->args())
+        if (arg->getType()->isPointerTy() && llvm::getUnderlyingObject(arg) == state) return StateBytes{};
+    return std::nullopt;
+}
+
+// The width in bytes of the State field at byte `field`, as `fn` accesses
+// it: its widest load or store there (the lifter reads and writes fields
+// whole), at least one byte.
+std::int64_t field_bytes(const llvm::Function &fn, std::uint64_t field, const llvm::DataLayout &layout) {
+    std::int64_t widest = 1;
+    auto at_field = [&](const llvm::Value *pointer) {
+        std::int64_t at = 0;
+        return llvm::GetPointerBaseWithConstantOffset(pointer, at, layout) == fn.getArg(0) &&
+               static_cast<std::uint64_t>(at) == field;
+    };
+    for (const llvm::BasicBlock &block : fn)
+        for (const llvm::Instruction &inst : block) {
+            llvm::Type *type = nullptr;
+            if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst); load && at_field(load->getPointerOperand()))
+                type = load->getType();
+            else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                     store && at_field(store->getPointerOperand()))
+                type = store->getValueOperand()->getType();
+            if (type == nullptr) continue;
+            llvm::TypeSize size = layout.getTypeStoreSize(type);
+            if (!size.isScalable()) widest = std::max(widest, static_cast<std::int64_t>(size.getFixedValue()));
+        }
+    return widest;
 }
 
 } // namespace
@@ -35,9 +127,10 @@ bool calls(const llvm::Instruction &inst, std::string_view name) {
 bool StackPointerAnalysis::is_guest_call(const llvm::Instruction &inst) {
     const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
     if (call == nullptr || call->getCalledFunction() == nullptr) return false;
-    llvm::StringRef name = call->getCalledFunction()->getName();
-    return name.starts_with("sub_") || name.starts_with("import.") ||
-           calls(inst, lift::runtime::kCallIndirect);
+    llvm::StringRef raw = call->getCalledFunction()->getName();
+    std::string_view name(raw.data(), raw.size());
+    return name.starts_with(lift::kFunctionPrefix) || parse_import_name(name).has_value() ||
+           lift::runtime::is_call_to(call->getCalledFunction(), lift::runtime::kCallIndirect);
 }
 
 StackPointerAnalysis::StackPointerAnalysis(const llvm::Function &fn, std::uint64_t entry,
@@ -64,7 +157,7 @@ std::optional<std::size_t> StackPointerAnalysis::tracked_field(const llvm::Value
 SpValue StackPointerAnalysis::offset(const llvm::Value *value) const { return offset(value, 0); }
 
 SpValue StackPointerAnalysis::offset(const llvm::Value *value, int depth) const {
-    if (depth > 32) return SpValue::bottom();
+    if (depth > kMaxOffsetDepth) return SpValue::bottom();
     if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
         // Other registers never hold stack addresses here: storing one there
         // is an escape the promotion checks separately.
@@ -79,7 +172,7 @@ SpValue StackPointerAnalysis::offset(const llvm::Value *value, int depth) const 
             if (base.kind != SpValue::Const) return base;
             switch (binary->getOpcode()) {
             case llvm::Instruction::Add: return base.plus(*c);
-            case llvm::Instruction::Sub: return base.plus(-*c);
+            case llvm::Instruction::Sub: return base.plus(wrapping_neg(*c));
             case llvm::Instruction::Or:
                 if (llvm::cast<llvm::PossiblyDisjointInst>(binary)->isDisjoint()) return base.plus(*c);
                 return SpValue::bottom();
@@ -121,30 +214,34 @@ std::optional<std::int64_t> StackPointerAnalysis::known_constant(const llvm::Val
 }
 
 bool StackPointerAnalysis::preserves(const llvm::Function *callee, std::uint64_t field, int depth) const {
-    if (callee == nullptr || callee->isDeclaration() || depth > 8) return false;
+    if (callee == nullptr || callee->isDeclaration() || depth > kMaxPreservesDepth) return false;
     auto [it, inserted] = preserves_.try_emplace({callee, field}, false);
     if (!inserted) return it->second; // known, or in progress (assumed not)
+    const llvm::Value *state = callee->getArg(0);
+    const auto begin = static_cast<std::int64_t>(field);
+    const std::int64_t end = begin + field_bytes(*callee, field, layout_);
     auto at_field = [&](const llvm::Value *pointer) {
         std::int64_t found = 0;
         const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, found, layout_);
-        return base == callee->getArg(0) && static_cast<std::uint64_t>(found) == field;
+        return base == state && static_cast<std::uint64_t>(found) == field;
     };
     for (const llvm::BasicBlock &block : *callee)
         for (const llvm::Instruction &inst : block) {
-            if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                if (!at_field(store->getPointerOperand())) continue;
-                const auto *load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
-                if (load == nullptr || !at_field(load->getPointerOperand())) return false;
-            } else if (is_guest_call(inst)) {
+            if (is_guest_call(inst)) {
                 if (!preserves(llvm::cast<llvm::CallInst>(inst).getCalledFunction(), field, depth + 1)) return false;
-            } else if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-                // Runtime calls that take the State may write any field —
-                // unless they only read their arguments (the return-site
-                // marker reads the State so the flush cannot sink past it).
-                if (!llvm::isModSet(call->getMemoryEffects().getModRef(llvm::IRMemLocation::ArgMem))) continue;
-                for (const llvm::Value *arg : call->args())
-                    if (arg == callee->getArg(0)) return false;
+                continue;
             }
+            // Any write overlapping the field: a store (a wide one from a
+            // lower field too), a memset over merged register writes, a
+            // runtime call given the State.
+            std::optional<StateBytes> written = state_write(inst, state, layout_);
+            if (!written || !written->overlaps(begin, end)) continue;
+            // Only storing back what the field held (a register flush)
+            // leaves it unchanged.
+            const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+            const auto *load = store != nullptr ? llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand()) : nullptr;
+            if (load == nullptr || !at_field(store->getPointerOperand()) || !at_field(load->getPointerOperand()))
+                return false;
         }
     preserves_[{callee, field}] = true;
     return true;
@@ -157,7 +254,7 @@ void StackPointerAnalysis::compute() {
     Fields start(1 + frame_fields_.size(), SpValue::not_sp());
     start[0] = SpValue::constant(0); // frame registers hold the caller's values at entry
     in[&fn_.getEntryBlock()] = start;
-    for (int round = 0; round < 64; ++round) {
+    for (int round = 0; round < kMaxRounds; ++round) {
         // A round that changes nothing leaves the memo consistent with it.
         phi_memo_.clear();
         bool changed = false;
@@ -166,7 +263,11 @@ void StackPointerAnalysis::compute() {
             if (found == in.end()) continue; // not reached yet
             Fields cur = found->second;
             // Constants stored to State fields in this block, by field.
-            std::map<std::uint64_t, std::int64_t> constants;
+            struct StoredConstant {
+                std::int64_t value;
+                std::int64_t bytes; // width of the store
+            };
+            std::map<std::uint64_t, StoredConstant> constants;
             auto state_field = [&](const llvm::Value *pointer) -> std::optional<std::uint64_t> {
                 std::int64_t at = 0;
                 const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, at, layout_);
@@ -176,15 +277,23 @@ void StackPointerAnalysis::compute() {
             for (const llvm::Instruction &inst : *block) {
                 if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
                     if (auto field = state_field(load->getPointerOperand()))
-                        if (auto c = constants.find(*field); c != constants.end()) constant_loads_[load] = c->second;
+                        if (auto c = constants.find(*field); c != constants.end())
+                            constant_loads_[load] = c->second.value;
                 }
+                // Any write into the State (a store, a memset over merged
+                // register writes, a runtime call given the State) ends the
+                // constants it overlaps; a store of a constant starts one.
+                if (std::optional<StateBytes> written = state_write(inst, fn_.getArg(0), layout_))
+                    std::erase_if(constants, [&](const auto &entry) {
+                        const auto at = static_cast<std::int64_t>(entry.first);
+                        return written->overlaps(at, at + entry.second.bytes);
+                    });
                 if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                    if (auto field = state_field(store->getPointerOperand())) {
-                        if (auto c = known_constant(store->getValueOperand()))
-                            constants[*field] = *c;
-                        else
-                            constants.erase(*field);
-                    }
+                    if (auto field = state_field(store->getPointerOperand()))
+                        if (auto c = known_constant(store->getValueOperand())) {
+                            llvm::TypeSize size = layout_.getTypeStoreSize(store->getValueOperand()->getType());
+                            constants[*field] = {*c, static_cast<std::int64_t>(size.getKnownMinValue())};
+                        }
                 }
                 if (is_guest_call(inst)) {
                     const llvm::Function *callee = llvm::cast<llvm::CallInst>(inst).getCalledFunction();
@@ -200,20 +309,16 @@ void StackPointerAnalysis::compute() {
                         }
                     }
                 } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                    if (auto field = tracked_field(store->getPointerOperand())) {
+                    if (auto field = tracked_field(store->getPointerOperand()))
                         cur[*field] = offset(store->getValueOperand());
-                        if (*field != 0 && cur[*field].is_const()) frame_holds_sp_.insert(*field);
-                    }
                 } else if (is_guest_call(inst)) {
                     calls_[llvm::cast<llvm::CallInst>(&inst)] = cur[0];
                     // Callees pop the return address; frame registers are
                     // callee-saved.
                     cur[0] = cur[0].plus(callee_adjust_);
-                } else if (calls(inst, lift::runtime::kReturnSite)) {
-                    const auto *call = llvm::cast<llvm::CallInst>(&inst);
+                } else if (auto owner = lift::runtime::return_site_function(inst)) {
                     // Only this function's own returns (not inlined callees').
-                    auto *owner = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-                    if (owner != nullptr && owner->getZExtValue() == entry_) returns_[call] = cur[0];
+                    if (*owner == entry_) returns_[llvm::cast<llvm::CallInst>(&inst)] = cur[0];
                 }
             }
             for (const llvm::BasicBlock *succ : llvm::successors(block)) {

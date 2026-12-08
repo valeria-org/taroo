@@ -1,3 +1,5 @@
+// Creating modules for lifted code (see taroo/lift/module.hpp).
+
 #include "taroo/lift/module.hpp"
 #include "taroo/lift/state.hpp"
 

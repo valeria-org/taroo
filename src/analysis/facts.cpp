@@ -1,3 +1,11 @@
+// Program facts for reporting (see facts.hpp): strings in the data
+// segments, cross-references from the discovery CFG (calls, jumps, jump
+// tables) and from the lifted IR (memory reads / writes, address
+// constants), stack-pointer deltas, frame sizes and stack slots from
+// StackPointerAnalysis, signatures from recover_signatures with the
+// calling-convention deviations they show, and the runtime helpers
+// (__chkstk, CFG dispatch, delay-load thunks) recognized by their code.
+
 #include "taroo/analysis/facts.hpp"
 
 #include "taroo/analysis/program_module.hpp"
@@ -6,19 +14,18 @@
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/translator.hpp"
 
-#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
-#include <llvm/IR/Operator.h>
 
 #include <algorithm>
-#include <map>
-#include <set>
-
-#include <llvm/ADT/PostOrderIterator.h>
-#include <llvm/IR/CFG.h>
 #include <format>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace taroo::analysis {
 
@@ -69,9 +76,12 @@ std::vector<StringInfo> find_strings(const image::BinaryImage &image, std::size_
                 std::string text;
                 for (std::size_t k = i; k < j; k += 2) text += static_cast<char>(data[k]);
                 out.push_back({segment.address + i, std::move(text), true});
-                i = j + 2;
+                i = j + 2; // past the terminator
             } else {
-                i = j + 2;
+                // No string here: retry from the next byte, so strings at
+                // either parity are found. (No start inside a run of wide
+                // characters can match: their high bytes are 0, not printable.)
+                i = j + 1;
             }
         }
     }
@@ -83,33 +93,15 @@ std::vector<StringInfo> find_strings(const image::BinaryImage &image, std::size_
 
 namespace {
 
-bool is_runtime(const llvm::CallInst &call, std::string_view name) {
-    const llvm::Function *fn = call.getCalledFunction();
-    return fn != nullptr && fn->getName() == llvm::StringRef(name.data(), name.size());
-}
-
-std::optional<unsigned> access_bits(const llvm::CallInst &call, bool *write) {
-    const llvm::Function *fn = call.getCalledFunction();
-    if (fn == nullptr) return std::nullopt;
-    for (unsigned n : {8u, 16u, 32u, 64u}) {
-        if (fn->getName() == lift::runtime::read_name(n)) return *write = false, n;
-        if (fn->getName() == lift::runtime::write_name(n)) return *write = true, n;
-    }
-    if (is_runtime(call, lift::runtime::kReadBytes) || is_runtime(call, lift::runtime::kWriteBytes)) {
-        *write = is_runtime(call, lift::runtime::kWriteBytes);
-        if (auto *size = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3)))
-            return static_cast<unsigned>(size->getZExtValue() * 8);
-        return 0u;
-    }
-    return std::nullopt;
-}
-
+// One lifted function's IR facts: its stack-pointer delta, frame depth and
+// stack slots, memory xrefs at constant addresses, import calls, and
+// constants that are image addresses.
 class FunctionScan {
 public:
     FunctionScan(const llvm::Function &fn, std::uint64_t entry, std::uint64_t sp_field,
                  std::uint64_t pc_field, const image::BinaryImage &image,
-                 std::int64_t callee_return_adjust)
-        : fn_(fn), sp_(fn, entry, sp_field, callee_return_adjust), pc_field_(pc_field),
+                 std::int64_t callee_return_adjust, std::vector<std::uint64_t> frame_fields)
+        : fn_(fn), sp_(fn, entry, sp_field, callee_return_adjust, std::move(frame_fields)), pc_field_(pc_field),
           image_(image) {}
 
     void run(FunctionFacts &facts) {
@@ -137,31 +129,31 @@ public:
 
 private:
     static void frame(const SpValue &sp, FunctionFacts &facts) {
-        if (sp.is_const()) facts.frame_bytes = std::max<std::int64_t>(facts.frame_bytes, -sp.value);
+        if (sp.is_const()) facts.frame_bytes = std::max<std::int64_t>(facts.frame_bytes, wrapping_neg(sp.value));
     }
 
     void scan_call(const llvm::CallInst &call, FunctionFacts &facts) {
         std::uint64_t pc = lift::guest_pc(call).value_or(0);
-        bool write = false;
-        if (auto bits = access_bits(call, &write)) {
-            const llvm::Value *address = call.getArgOperand(1);
-            if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(address)) {
-                facts.xrefs.push_back({pc, c->getZExtValue(), write ? XrefKind::Write : XrefKind::Read,
-                                       static_cast<std::uint16_t>(*bits), {}});
-            } else if (SpValue sp = sp_.offset(address); sp.is_const()) {
+        if (auto access = lift::runtime::match_memory_access(call)) {
+            const bool write = access->is_write();
+            const std::uint16_t bits = static_cast<std::uint16_t>(access->bytes ? *access->bytes * 8 : 0);
+            if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(access->address)) {
+                facts.xrefs.push_back({pc, c->getZExtValue(), write ? XrefKind::Write : XrefKind::Read, bits, {}});
+            } else if (SpValue sp = sp_.offset(access->address); sp.is_const()) {
                 frame(sp, facts);
                 auto &slot = facts.stack_slots[sp.value];
-                slot.bits = std::max<std::uint16_t>(slot.bits, static_cast<std::uint16_t>(*bits));
+                slot.bits = std::max<std::uint16_t>(slot.bits, bits);
                 (write ? slot.writes : slot.reads)++;
             }
             // A value written to memory can itself be an address reference.
-            if (write && call.arg_size() > 2) address_reference(call.getArgOperand(2), call, facts);
+            if (write && access->value != nullptr) address_reference(access->value, call, facts);
+            else if (write && access->buffer != nullptr) address_reference(access->buffer, call, facts);
             return;
         }
         const llvm::Function *callee = call.getCalledFunction();
         if (callee == nullptr) return;
         llvm::StringRef name = callee->getName();
-        if (name.starts_with("import.")) {
+        if (parse_import_name(std::string_view(name.data(), name.size()))) {
             facts.imports.insert(name.str());
             facts.xrefs.push_back({pc, 0, XrefKind::Call, 0, name.str()});
         }
@@ -181,15 +173,12 @@ private:
     const image::BinaryImage &image_;
 };
 
+// The address of a block's last guest instruction (its terminator's site).
 std::uint64_t last_instruction(const sem::Block &block) {
     std::uint64_t address = block.start_address();
     for (sem::FragmentRef fragment : block.fragments()) address = fragment.address().value_or(address);
     return address;
 }
-
-} // namespace
-
-namespace {
 
 // The guest instructions of a function, in address order.
 std::vector<std::string> instructions_of(const discover::FunctionInfo &info) {
@@ -238,6 +227,54 @@ void recognize_helpers(const discover::Program &program, ProgramFacts &out) {
         }
 }
 
+// The facts the discovery CFG gives: block and instruction counts, and the
+// call / jump xrefs. A call transfers only through targets[0] (its callee,
+// which may be indirect); targets[1] is its continuation, not an xref. A
+// jump, branch or switch transfers to every target.
+void add_cfg_facts(const discover::FunctionInfo &info, const image::BinaryImage &image, FunctionFacts &facts) {
+    for (sem::Block block : info.cfg->blocks()) {
+        ++facts.blocks;
+        for ([[maybe_unused]] sem::FragmentRef fragment : block.fragments()) ++facts.instructions;
+        sem::Terminator term = block.terminator();
+        std::uint64_t site = last_instruction(block);
+        const bool is_call = term.kind() == archsem::TerminatorKind::Call;
+        std::size_t index = 0;
+        for (archsem::CfgTarget target : term.targets()) {
+            if (is_call && index++ > 0) break;
+            if (target.kind() != archsem::TargetKind::Direct) continue;
+            std::string name;
+            if (const image::Import *import = image.import_at_stub(*target.address()))
+                name = import_function_name(import->name);
+            facts.xrefs.push_back({site, *target.address(), is_call ? XrefKind::Call : XrefKind::Jump, 0, name});
+            if (!name.empty()) facts.imports.insert(name);
+        }
+    }
+    for (const auto &[site, targets] : info.jump_tables)
+        for (std::uint64_t t : targets) facts.xrefs.push_back({site, t, XrefKind::Jump, 0, {}});
+    for (const auto &[site, targets] : info.pointer_tail_calls)
+        for (std::uint64_t t : targets) facts.xrefs.push_back({site, t, XrefKind::Jump, 0, {}});
+}
+
+// A function's signature and how it deviates from the calling convention:
+// the stack delta (a returning function pops exactly the return address),
+// callee-saved registers clobbered, registers read at entry unexpectedly.
+void add_signature_facts(const Signature &sig, const arch::RegisterFile &file, FunctionFacts &f) {
+    f.signature = sig;
+    f.prototype = format_signature(sig, f.name, file);
+    const std::int64_t abi_delta = return_address_bytes(sig.cc);
+    if (!f.noreturn && f.sp_delta != abi_delta)
+        f.abi_deviations.push_back(f.sp_delta ? std::format("sp delta {}", *f.sp_delta) : "sp delta unknown");
+    for (std::uint32_t reg : sig.clobbered_callee_saved) {
+        // A Win64 vector register preserves only its low 128 bits: xmmN.
+        std::string name = file.at(reg).name;
+        if (name.starts_with("zmm")) name = "xmm" + name.substr(3);
+        f.abi_deviations.push_back(std::format("clobbers {}", name));
+    }
+    for (std::uint32_t reg : sig.unexpected_entry_reads)
+        f.abi_deviations.push_back(std::format("reads {} at entry", file.at(reg).name));
+    f.abi_conforming = f.abi_deviations.empty();
+}
+
 } // namespace
 
 std::string_view helper_name(FunctionFacts::Helper helper) noexcept {
@@ -254,6 +291,10 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
     const image::BinaryImage &image = program.image();
     const arch::RegisterFile &file = arch::RegisterFile::get(image.arch());
     lift::StateLayout layout(const_cast<llvm::LLVMContext &>(module.getContext()), file);
+    const CallingConv cc = default_calling_convention(image);
+    // Frame pointers, so frame-pointer-relative slots resolve too.
+    std::vector<std::uint64_t> frame_fields;
+    if (auto fp = file.frame_pointer()) frame_fields.push_back(layout.offset_of(*fp));
     ProgramFacts out;
     out.strings = find_strings(image);
 
@@ -264,33 +305,11 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
         facts.name = image.name_for(entry).value_or(lift::function_name(entry));
         facts.noreturn = info.noreturn;
         facts.callees = info.callees;
-
-        for (sem::Block block : info.cfg->blocks()) {
-            ++facts.blocks;
-            for ([[maybe_unused]] sem::FragmentRef fragment : block.fragments()) ++facts.instructions;
-            sem::Terminator term = block.terminator();
-            std::uint64_t site = last_instruction(block);
-            for (archsem::CfgTarget target : term.targets()) {
-                if (target.kind() != archsem::TargetKind::Direct) continue;
-                XrefKind kind = term.kind() == archsem::TerminatorKind::Call ? XrefKind::Call : XrefKind::Jump;
-                std::string name;
-                if (const image::Import *import = image.import_at_stub(*target.address()))
-                    name = import_function_name(import->name);
-                facts.xrefs.push_back({site, *target.address(), kind, 0, name});
-                if (!name.empty()) facts.imports.insert(name);
-                break; // the first target is the transfer; a call's second is its continuation
-            }
-        }
-        for (const auto &[site, targets] : info.jump_tables)
-            for (std::uint64_t t : targets) facts.xrefs.push_back({site, t, XrefKind::Jump, 0, {}});
-        for (const auto &[site, targets] : info.pointer_tail_calls)
-            for (std::uint64_t t : targets) facts.xrefs.push_back({site, t, XrefKind::Jump, 0, {}});
-
+        add_cfg_facts(info, image, facts);
         if (const llvm::Function *fn = module.getFunction(lift::function_name(entry));
             fn != nullptr && !fn->isDeclaration()) {
             FunctionScan scan(*fn, entry, layout.offset_of(file.stack_pointer()),
-                              layout.offset_of(file.program_counter()), image,
-                              image.arch() == Arch::X86_64 ? 8 : 0);
+                              layout.offset_of(file.program_counter()), image, return_address_bytes(cc), frame_fields);
             scan.run(facts);
         }
         std::ranges::sort(facts.xrefs);
@@ -299,29 +318,11 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
             if (x.to != 0) out.xrefs_to.emplace(x.to, x);
     }
     // Native signatures (interprocedural).
-    for (const auto &[entry, sig] : recover_signatures(program, module, &out.import_signatures)) {
-        auto it = out.functions.find(entry);
-        if (it == out.functions.end()) continue;
-        it->second.signature = sig;
-        it->second.prototype = format_signature(sig, it->second.name, file);
-        FunctionFacts &f = it->second;
-        const std::int64_t abi_delta = image.arch() == Arch::AArch64 ? 0 : 8;
-        if (!f.noreturn && f.sp_delta != abi_delta)
-            f.abi_deviations.push_back(f.sp_delta ? std::format("sp delta {}", *f.sp_delta) : "sp delta unknown");
-        for (std::uint32_t reg : sig.clobbered_callee_saved) {
-            // A Win64 vector register preserves only its low 128 bits: xmmN.
-            std::string name = file.at(reg).name;
-            if (name.starts_with("zmm")) name = "xmm" + name.substr(3);
-            f.abi_deviations.push_back(std::format("clobbers {}", name));
-        }
-        for (std::uint32_t reg : sig.unexpected_entry_reads)
-            f.abi_deviations.push_back(std::format("reads {} at entry", file.at(reg).name));
-        f.abi_conforming = f.abi_deviations.empty();
-    }
+    for (const auto &[entry, sig] : recover_signatures(program, module, &out.import_signatures))
+        if (auto it = out.functions.find(entry); it != out.functions.end()) add_signature_facts(sig, file, it->second);
     recognize_helpers(program, out);
     for (const auto &[name, sig] : out.import_signatures) {
-        std::string_view plain = name;
-        if (plain.starts_with("import.")) plain.remove_prefix(7);
+        std::string_view plain = parse_import_name(name).value_or(name);
         out.import_prototypes[name] = format_signature(sig, plain, file);
     }
     return out;

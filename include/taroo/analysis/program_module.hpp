@@ -4,6 +4,12 @@
 // lifted becomes sub_<entry>; calls to import stubs and indirect calls
 // through import slots (PE IAT, ELF GOT) become calls to `import.<name>`
 // declarations; resolved jump tables become switches.
+//
+// Each lifted function has the state-passing shape
+// `ptr sub_<entry>(ptr State, ptr mem)`: registers live in the State
+// struct (lift/state.hpp), guest memory is reached through the runtime's
+// __taroo_read/write calls on the `mem` token, and the returned token orders
+// memory effects across calls.
 
 #include "taroo/core/error.hpp"
 #include "taroo/discover/program.hpp"
@@ -11,6 +17,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -36,16 +44,24 @@ struct ProgramLiftOptions {
     bool block_budget = false;
 };
 
+// The result of lift_program.
 struct ProgramModule {
-    std::unique_ptr<llvm::Module> module;
-    std::size_t lifted = 0;
+    std::unique_ptr<llvm::Module> module; // owned by the context lift_program was given
+    std::size_t lifted = 0;               // functions defined in `module`
     std::size_t stack_promoted = 0; // functions whose frame became locals
     std::vector<std::pair<std::uint64_t, std::string>> failed; // entry, reason
 };
 
 // "import.ExitProcess"
+inline constexpr std::string_view kImportPrefix = "import.";
 std::string import_function_name(std::string_view import_name);
+std::optional<std::string_view> parse_import_name(std::string_view name) noexcept;
 
+// Lifts every discovered function of `program` into a new module in
+// `context`. Functions discovery could not decode, or that fail to
+// translate, are listed in ProgramModule::failed (calls to them stay calls
+// to a `sub_<entry>` declaration). Constant indirect calls are then resolved
+// (resolve_indirect_calls), after a first optimization when `optimize` is set.
 Result<ProgramModule> lift_program(llvm::LLVMContext &context, const discover::Program &program,
                                    const ProgramLiftOptions &options = {});
 

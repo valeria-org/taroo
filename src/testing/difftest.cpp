@@ -1,9 +1,20 @@
+// Differential testing of the instruction translator (see difftest.hpp).
+//
+// Pipeline: a CandidateSource yields encodings; archsem lifts each one to a
+// fragment (or, in function mode, recovers a whole CFG); filter() rejects
+// what the two sides cannot compare; Runner::run_batch translates a batch of
+// candidates into one LLVM module, JIT-compiles it against the host runtime
+// (jit_runtime.hpp), and for every candidate runs archsem's reference
+// machine and the JIT-compiled code from the same random state, then diffs
+// registers, the PC and every byte either side wrote.
+
 #include "taroo/testing/difftest.hpp"
 
 #include "taroo/core/parallel.hpp"
 
 #include "taroo/testing/jit_runtime.hpp"
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
 #include "taroo/discover/jump_tables.hpp"
 #include "taroo/image/image.hpp"
@@ -35,6 +46,21 @@ namespace taroo::testing {
 
 // ─── candidates ─────────────────────────────────────────────────────────────
 
+void random_x86_encoding(std::mt19937_64 &rng, std::span<std::uint8_t, kMaxX86InstructionBytes> out) {
+    // {prefix length, prefix bytes...}: none, the 0F / 0F38 / 0F3A escapes,
+    // the 66 / F2 / F3 mandatory prefixes before 0F, VEX (C5, C4), EVEX
+    // (62), x87 (D8..DF, picked below) and REX.W.
+    static constexpr std::array<std::array<std::uint8_t, 4>, 12> templates{{
+        {0, 0, 0, 0},       {1, 0x0f, 0, 0},    {2, 0x0f, 0x38, 0}, {2, 0x0f, 0x3a, 0},
+        {2, 0x66, 0x0f, 0}, {2, 0xf2, 0x0f, 0}, {2, 0xf3, 0x0f, 0}, {1, 0xc5, 0, 0},
+        {1, 0xc4, 0, 0},    {1, 0x62, 0, 0},    {1, 0xd9, 0, 0},    {1, 0x48, 0, 0},
+    }};
+    for (auto &byte : out) byte = static_cast<std::uint8_t>(rng());
+    const auto &t = templates[rng() % templates.size()];
+    for (std::uint8_t i = 0; i < t[0]; ++i) out[i] = t[1 + i];
+    if (t[0] == 1 && t[1] == 0xd9) out[0] = static_cast<std::uint8_t>(0xd8 + rng() % 8);
+}
+
 CandidateSource random_candidates(Arch arch, std::uint64_t seed, std::uint64_t count) {
     auto rng = std::make_shared<std::mt19937_64>(seed);
     auto left = std::make_shared<std::uint64_t>(count);
@@ -47,18 +73,8 @@ CandidateSource random_candidates(Arch arch, std::uint64_t seed, std::uint64_t c
             std::memcpy(bytes.data(), &word, 4);
             return true;
         }
-        // Random bytes, often behind a prefix / escape so SSE, AVX,
-        // AVX-512 and x87 encodings show up.
-        static constexpr std::array<std::array<std::uint8_t, 4>, 12> templates{{
-            {0, 0, 0, 0},       {1, 0x0f, 0, 0},    {2, 0x0f, 0x38, 0}, {2, 0x0f, 0x3a, 0},
-            {2, 0x66, 0x0f, 0}, {2, 0xf2, 0x0f, 0}, {2, 0xf3, 0x0f, 0}, {1, 0xc5, 0, 0},
-            {1, 0xc4, 0, 0},    {1, 0x62, 0, 0},    {1, 0xd9, 0, 0},    {1, 0x48, 0, 0},
-        }};
-        bytes.resize(15);
-        for (auto &byte : bytes) byte = static_cast<std::uint8_t>((*rng)());
-        const auto &t = templates[(*rng)() % templates.size()];
-        for (std::uint8_t i = 0; i < t[0]; ++i) bytes[i] = t[1 + i];
-        if (t[0] == 1 && t[1] == 0xd9) bytes[0] = static_cast<std::uint8_t>(0xd8 + (*rng)() % 8);
+        bytes.resize(kMaxX86InstructionBytes);
+        random_x86_encoding(*rng, std::span<std::uint8_t, kMaxX86InstructionBytes>(bytes.data(), bytes.size()));
         return true;
     };
 }
@@ -75,6 +91,31 @@ CandidateSource fixed_candidates(std::vector<std::vector<std::uint8_t>> encoding
 
 namespace {
 
+// Mixed into DiffOptions::seed for the random states (the 64-bit golden
+// ratio), so they do not repeat random_candidates' stream for the same seed.
+constexpr std::uint64_t kStateSeedSalt = 0x9e3779b97f4a7c15ull;
+// Bytes of random memory seeded on each side of every GPR value: enough for
+// one instruction's displacement, more for a whole function's frame.
+constexpr std::uint64_t kInstructionWindow = 128;
+constexpr std::uint64_t kFunctionWindow = 1024;
+// The lifted code's block budget, in multiples of the reference machine's
+// (DiffOptions::block_budget): headroom so that, on a run the machine
+// finishes, the lifted side is not the one that runs out.
+constexpr std::uint64_t kTarooBudgetFactor = 2;
+// Resumptions of the reference machine at jump-table targets inside the
+// function (each one is a jump the machine reports as leaving it).
+constexpr unsigned kMaxJumpTableHops = 64;
+// Differing memory bytes listed per failure.
+constexpr std::size_t kMemoryDiffsShown = 4;
+// Jump-table resolution rounds per function in function mode (each round
+// may reveal blocks holding further tables).
+constexpr int kJumpTableRounds = 4;
+// DiffOptions::batch counts instructions; a function weighs about this many.
+constexpr std::size_t kInstructionsPerFunction = 16;
+// Lines format_report prints per section.
+constexpr std::size_t kSkipReasonsShown = 25;
+constexpr std::size_t kFailedRowsShown = 40;
+
 // Why an instruction is outside what the difftest can compare, or empty.
 std::string filter(const sem::FragmentRef &fragment, bool in_function = false) {
     if (auto ok = lift::check_translatable(fragment, in_function); !ok)
@@ -84,7 +125,7 @@ std::string filter(const sem::FragmentRef &fragment, bool in_function = false) {
         std::size_t i = index++;
         if (node.kind() == sem::NodeKind::OpaqueValue) return "opaque value";
         if (node.kind() == sem::NodeKind::Intrinsic && !fragment.fp(i) &&
-            !is_hint_intrinsic(node.op_name()) && !has_opaque_model(node.op_name()))
+            !lift::is_inline_intrinsic(node.op_name()) && !has_opaque_model(node.op_name()))
             return std::format("opaque intrinsic {}", node.op_name());
         if (node.is_memory() && node.memory().space() != archsem::AddressSpace::Data)
             return "non-data address space";
@@ -132,12 +173,15 @@ struct Candidate {
     std::string row;    // semantic row, or "function"
 };
 
+// Owns the reference machine every comparison clones (registers zeroed; in
+// function mode, memory holds the image) and the map from taroo's register
+// file to archsem's registers.
 class Runner {
 public:
     Runner(const DiffOptions &options, const arch::RegisterFile &file,
            const image::BinaryImage *image)
         : options_(options), file_(file), image_(image),
-          rng_(options.seed ^ 0x9e3779b97f4a7c15ull) {
+          rng_(options.seed ^ kStateSeedSalt) {
         archsem::MachineOptions machine_options;
         machine_options.zero_registers = true;
         machine_options.zero_memory = true;
@@ -179,7 +223,7 @@ public:
         // Hints do nothing; modelled intrinsics answer as the JIT runtime does.
         base_->set_opaque([](const archsem::OpaqueCall &call,
                              std::vector<std::vector<std::uint64_t>> &outputs) {
-            if (is_hint_intrinsic(call.name)) return true;
+            if (lift::is_hint_intrinsic(call.name)) return true;
             if (!has_opaque_model(call.name)) return false;
             std::vector<std::uint64_t> args, results(outputs.size(), 0);
             for (const auto &arg : call.arguments) args.push_back(arg.size() == 0 ? 0 : arg[0]);
@@ -190,6 +234,8 @@ public:
         });
     }
 
+    // Translates `batch` into one module, JIT-compiles it and compares every
+    // candidate that built from options_.states random states.
     void run_batch(std::vector<Candidate> &batch, DiffReport &report) {
         auto context = std::make_unique<llvm::LLVMContext>();
         auto module = lift::create_module(*context, "difftest", options_.arch);
@@ -314,59 +360,20 @@ private:
         }
     }
 
+    // One random state on both sides: seed, run the reference machine and
+    // the JIT-compiled function, then diff registers, the PC and memory.
     void compare_unguarded(Candidate &c, void *(*fn)(void *, void *),
                            const lift::StateLayout &layout, DiffReport &report) {
-        const std::uint64_t address = c.fragment ? c.fragment->address().value_or(0)
-                                                  : c.function->entry().start_address();
-        const std::uint64_t window = c.function ? 1024 : 128;
-
         lift::StateBuffer buffer(layout);
         archsem::Machine machine = base_->clone();
         JitMemory memory;
         if (image_ != nullptr) memory.attach(*image_);
-        memory.ticks_left = options_.block_budget * 2;
-
-        for (std::uint32_t i = 0; i < file_.registers().size(); ++i) {
-            if (!theirs_[i]) continue;
-            std::vector<std::uint64_t> value = random_value(file_.at(i));
-            buffer.set(i, value);
-            try {
-                machine.set(*theirs_[i], value);
-            } catch (const archsem::Error &error) {
-                throw archsem::Error(error.status(),
-                                     std::format("set {}: {}", file_.at(i).name, error.what()));
-            }
-            // Random memory around every GPR value, so accesses through base
-            // registers see the same non-zero data on both sides.
-            if (file_.at(i).cls == arch::RegClass::Gpr) {
-                std::uint64_t base = value[0] - window;
-                std::vector<std::uint8_t> bytes(2 * window);
-                for (auto &byte : bytes) byte = static_cast<std::uint8_t>(rng_());
-                for (std::size_t k = 0; k < bytes.size(); ++k) memory.bytes[base + k] = bytes[k];
-                machine.write(base, bytes);
-            }
-        }
-        buffer.set64(file_.program_counter(), address);
-        machine.set_pc(address);
+        memory.ticks_left = options_.block_budget * kTarooBudgetFactor;
+        seed_state(c, buffer, machine, memory);
 
         archsem::ExecutionResult result{};
         try {
-            if (c.fragment) {
-                result = machine.execute(*c.fragment);
-            } else {
-                result = machine.run(*c.function, std::nullopt, options_.block_budget);
-                // An indirect jump the machine treats as leaving the function
-                // but whose target is one of its blocks (a resolved jump
-                // table): resume there, as the lifted function does.
-                for (int hops = 0; hops < 64 && result.exit == archsem::Exit::Next && result.address;
-                     ++hops) {
-                    std::optional<std::uint32_t> block;
-                    for (sem::Block b : c.function->blocks())
-                        if (b.start_address() == *result.address) block = b.id();
-                    if (!block) break;
-                    result = machine.run(*c.function, block, options_.block_budget);
-                }
-            }
+            result = run_oracle(c, machine);
         } catch (const archsem::Error &error) {
             ++report.skipped["oracle: " + clip(error.what(), 60)];
             return;
@@ -381,7 +388,6 @@ private:
         }
 
         fn(buffer.data(), &memory);
-        ++report.compared;
 
         if (memory.opaque) {
             ++report.skipped["opaque call at run time"];
@@ -391,6 +397,8 @@ private:
             ++report.skipped["taroo block budget"];
             return;
         }
+        // Judged from here on: every path ends in passed, failed or divergent.
+        ++report.compared;
         if (machine_fault != memory.faulted) {
             fail(report, c,
                  std::format("fault mismatch: machine {} ({}), taroo {} ({})", machine_fault,
@@ -402,14 +410,74 @@ private:
             return;
         }
 
+        std::string diffs = diff_registers(c, machine, result, at_boundary, buffer) +
+                            diff_memory(machine, memory);
+        if (diffs.empty())
+            ++report.passed;
+        else
+            fail(report, c, diffs);
+    }
+
+    // The same random registers in `buffer` and `machine`, the PC at the
+    // candidate, and random memory around every GPR value, so accesses
+    // through base registers see the same non-zero data on both sides.
+    void seed_state(const Candidate &c, lift::StateBuffer &buffer, archsem::Machine &machine,
+                    JitMemory &memory) {
+        const std::uint64_t address = c.fragment ? c.fragment->address().value_or(0)
+                                                  : c.function->entry().start_address();
+        const std::uint64_t window = c.function ? kFunctionWindow : kInstructionWindow;
+        for (std::uint32_t i = 0; i < file_.registers().size(); ++i) {
+            if (!theirs_[i]) continue;
+            std::vector<std::uint64_t> value = random_value(file_.at(i));
+            buffer.set(i, value);
+            try {
+                machine.set(*theirs_[i], value);
+            } catch (const archsem::Error &error) {
+                throw archsem::Error(error.status(),
+                                     std::format("set {}: {}", file_.at(i).name, error.what()));
+            }
+            if (file_.at(i).cls == arch::RegClass::Gpr) {
+                std::uint64_t base = value[0] - window;
+                std::vector<std::uint8_t> bytes(2 * window);
+                for (auto &byte : bytes) byte = static_cast<std::uint8_t>(rng_());
+                for (std::size_t k = 0; k < bytes.size(); ++k) memory.bytes[base + k] = bytes[k];
+                machine.write(base, bytes);
+            }
+        }
+        buffer.set64(file_.program_counter(), address);
+        machine.set_pc(address);
+    }
+
+    // Runs the reference machine over the candidate (throws archsem::Error).
+    archsem::ExecutionResult run_oracle(const Candidate &c, archsem::Machine &machine) {
+        if (c.fragment) return machine.execute(*c.fragment);
+        archsem::ExecutionResult result = machine.run(*c.function, std::nullopt, options_.block_budget);
+        // An indirect jump the machine treats as leaving the function but
+        // whose target is one of its blocks (a resolved jump table): resume
+        // there, as the lifted function does.
+        for (unsigned hops = 0; hops < kMaxJumpTableHops && result.exit == archsem::Exit::Next && result.address;
+             ++hops) {
+            std::optional<std::uint32_t> block;
+            for (sem::Block b : c.function->blocks())
+                if (b.start_address() == *result.address) block = b.id();
+            if (!block) break;
+            result = machine.run(*c.function, block, options_.block_budget);
+        }
+        return result;
+    }
+
+    // " reg: machine X taroo Y;" per differing register (sticky FP exception
+    // bits masked), then the PC.
+    std::string diff_registers(const Candidate &c, archsem::Machine &machine,
+                               const archsem::ExecutionResult &result, bool at_boundary,
+                               const lift::StateBuffer &buffer) {
         std::string diffs;
         for (std::uint32_t i = 0; i < file_.registers().size(); ++i) {
             if (!theirs_[i]) continue;
             const arch::Register &reg = file_.at(i);
             // With the ABI assumption, status flags are dead at calls and
             // returns and deliberately not written back.
-            if (options_.abi_flags_dead && at_boundary && reg.cls == arch::RegClass::Flag &&
-                reg.name != "df")
+            if (options_.abi_flags_dead && at_boundary && arch::is_abi_volatile_flag(file_, i))
                 continue;
             std::vector<std::uint64_t> expected;
             try {
@@ -428,29 +496,32 @@ private:
                 diffs += std::format(" {}: machine {} taroo {};", reg.name, hex_limbs(expected),
                                      hex_limbs(actual));
         }
+        // A function stopping at a call: the machine reports the callee.
         std::uint64_t expected_pc = machine.pc();
         if (c.function && result.exit == archsem::Exit::Call && result.address)
             expected_pc = *result.address;
         std::uint64_t pc = buffer.get64(file_.program_counter());
         if (pc != expected_pc)
             diffs += std::format(" pc: machine 0x{:x} taroo 0x{:x};", expected_pc, pc);
+        return diffs;
+    }
 
+    // " [address]: machine X taroo Y;" for the first differing bytes either
+    // side wrote.
+    static std::string diff_memory(archsem::Machine &machine, const JitMemory &memory) {
         std::set<std::uint64_t> touched = memory.written;
         for (archsem::MemoryWrite w : machine.memory_writes())
             for (std::size_t k = 0; k < w.bytes().size(); ++k) touched.insert(w.address() + k);
+        std::string diffs;
         std::size_t memory_diffs = 0;
         for (std::uint64_t a : touched) {
             std::vector<std::uint8_t> theirs = machine.read(a, 1);
             std::uint8_t expected = theirs.empty() ? 0 : theirs[0];
-            if (expected != memory.get(a) && memory_diffs++ < 4)
+            if (expected != memory.get(a) && memory_diffs++ < kMemoryDiffsShown)
                 diffs += std::format(" [0x{:x}]: machine {:02x} taroo {:02x};", a, expected,
                                      memory.get(a));
         }
-
-        if (diffs.empty())
-            ++report.passed;
-        else
-            fail(report, c, diffs);
+        return diffs;
     }
 
     const DiffOptions &options_;
@@ -541,7 +612,7 @@ Result<DiffReport> run_function_difftest(const DiffOptions &options,
             return;
         }
         if (options.resolve_jump_tables) {
-            for (int round = 0; round < 4; ++round) {
+            for (int round = 0; round < kJumpTableRounds; ++round) {
                 auto resolved = discover::resolve_jump_tables(*function, image, out.jump_tables);
                 if (!resolved || resolved->tables == out.jump_tables) break;
                 out.jump_tables = resolved->tables;
@@ -559,7 +630,7 @@ Result<DiffReport> run_function_difftest(const DiffOptions &options,
     DiffReport report;
     Runner runner(options, file, &image);
     std::vector<Candidate> batch;
-    const std::size_t batch_limit = std::max<std::size_t>(1, options.batch / 16);
+    const std::size_t batch_limit = std::max<std::size_t>(1, options.batch / kInstructionsPerFunction);
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::uint64_t entry = entries[i];
         ++report.candidates;
@@ -598,14 +669,14 @@ std::string format_report(const DiffReport &report) {
     for (const auto &[why, n] : report.skipped) skipped.emplace_back(n, why);
     std::ranges::sort(skipped, std::greater{});
     out += "skipped:\n";
-    for (std::size_t i = 0; i < skipped.size() && i < 25; ++i)
+    for (std::size_t i = 0; i < skipped.size() && i < kSkipReasonsShown; ++i)
         out += std::format("  {:>7}  {}\n", skipped[i].first, skipped[i].second);
     if (!report.failed_rows.empty()) {
         std::vector<std::pair<std::size_t, std::string>> rows;
         for (const auto &[row, n] : report.failed_rows) rows.emplace_back(n, row);
         std::ranges::sort(rows, std::greater{});
         out += "failing semantic rows:\n";
-        for (std::size_t i = 0; i < rows.size() && i < 40; ++i)
+        for (std::size_t i = 0; i < rows.size() && i < kFailedRowsShown; ++i)
             out += std::format("  {:>7}  {}\n", rows[i].first, rows[i].second);
         out += "first failures:\n";
         for (const DiffFailure &f : report.failures) {
