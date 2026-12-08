@@ -5,12 +5,20 @@
 // index value against the image.
 
 #include "taroo/core/error.hpp"
-#include "taroo/image/image.hpp"
-#include "taroo/sem/lifter.hpp"
 
 #include <cstdint>
 #include <map>
 #include <vector>
+
+namespace archsem {
+class Function;
+}
+namespace taroo::image {
+class BinaryImage;
+}
+namespace taroo::sem {
+using archsem::Function;
+}
 
 namespace taroo::discover {
 

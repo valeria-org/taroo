@@ -14,6 +14,7 @@
 // form_blocks then groups instructions into maximal basic blocks.
 
 #include "taroo/devirt/guest_cfg.hpp"
+#include "taroo/image/image.hpp"
 #include "replay_inputs.hpp"
 #include "symbolic.hpp"
 #include <llvm/IR/LLVMContext.h>

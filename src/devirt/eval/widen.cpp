@@ -7,6 +7,7 @@
 // hold on both predecessors.
 
 #include "taroo/devirt/eval.hpp"
+#include "taroo/image/image.hpp"
 #include "../symbolic.hpp"
 
 #include <algorithm>

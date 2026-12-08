@@ -3,6 +3,7 @@
 // evaluation status helpers (see taroo/devirt/eval.hpp).
 
 #include "taroo/devirt/eval.hpp"
+#include "taroo/image/image.hpp"
 #include "../symbolic.hpp"
 
 #include <algorithm>

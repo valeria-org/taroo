@@ -12,8 +12,6 @@
 
 #include "taroo/image/image.hpp"
 
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -23,6 +21,13 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+
+namespace llvm {
+class Error;
+namespace orc {
+class LLJIT;
+} // namespace orc
+} // namespace llvm
 
 namespace taroo::testing {
 

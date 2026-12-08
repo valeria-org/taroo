@@ -1,4 +1,5 @@
 #include "taroo/devirt/guest_cfg.hpp"
+#include "taroo/image/image.hpp"
 #include <gtest/gtest.h>
 
 using namespace taroo;

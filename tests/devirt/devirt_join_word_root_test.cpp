@@ -1,4 +1,5 @@
 #include "taroo/devirt/eval.hpp"
+#include "taroo/lift/state.hpp"
 #include <gtest/gtest.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>

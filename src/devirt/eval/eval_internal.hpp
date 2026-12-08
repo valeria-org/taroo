@@ -11,7 +11,9 @@
 #pragma once
 
 #include "taroo/devirt/eval.hpp"
+#include "taroo/image/image.hpp"
 #include "taroo/lift/runtime.hpp"
+#include "taroo/lift/state.hpp"
 #include "../provenance.hpp"
 #include "../symbolic.hpp"
 

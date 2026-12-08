@@ -1,6 +1,7 @@
 #include "taroo/devirt/block_semantics.hpp"
 #include "taroo/devirt/eval.hpp"
 #include "taroo/devirt/explore.hpp"
+#include "taroo/image/image.hpp"
 #include "taroo/lift/state.hpp"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>

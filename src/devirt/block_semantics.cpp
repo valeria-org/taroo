@@ -9,6 +9,7 @@
 // recorded as a gap, and such an outcome is not `exact`.
 
 #include "taroo/devirt/block_semantics.hpp"
+#include "taroo/image/image.hpp"
 #include "replay_inputs.hpp"
 #include <llvm/IR/LLVMContext.h>
 #include <algorithm>

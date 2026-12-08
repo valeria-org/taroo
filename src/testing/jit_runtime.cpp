@@ -7,6 +7,8 @@
 
 #include "taroo/lift/runtime.hpp"
 
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

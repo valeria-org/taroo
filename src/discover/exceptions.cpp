@@ -7,6 +7,8 @@
 
 #include "taroo/discover/exceptions.hpp"
 
+#include "taroo/image/image.hpp"
+
 #include <algorithm>
 #include <optional>
 #include <set>

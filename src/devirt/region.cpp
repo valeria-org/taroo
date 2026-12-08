@@ -13,6 +13,9 @@
 
 #include "taroo/devirt/region.hpp"
 
+#include "taroo/image/image.hpp"
+#include "taroo/sem/lifter.hpp"
+
 #include <algorithm>
 #include <format>
 #include <optional>

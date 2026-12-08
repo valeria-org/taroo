@@ -11,7 +11,6 @@
 #include "taroo/core/error.hpp"
 #include "taroo/discover/exceptions.hpp"
 #include "taroo/discover/jump_tables.hpp"
-#include "taroo/image/image.hpp"
 #include "taroo/sem/lifter.hpp"
 
 #include <cstdint>
@@ -21,6 +20,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace taroo::image {
+class BinaryImage;
+}
 
 namespace taroo::discover {
 

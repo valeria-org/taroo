@@ -8,6 +8,7 @@
 // bytecode byte from the dispatch table.
 
 #include "taroo/devirt/eval.hpp"
+#include "taroo/image/image.hpp"
 #include "taroo/lift/runtime.hpp"
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/DenseMap.h>

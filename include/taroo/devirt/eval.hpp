@@ -27,8 +27,6 @@
 #include "taroo/core/error.hpp"
 #include "taroo/devirt/expression.hpp"
 #include "taroo/devirt/paged_byte_map.hpp"
-#include "taroo/image/image.hpp"
-#include "taroo/lift/state.hpp"
 #include <llvm/Support/KnownBits.h>
 
 #include <array>
@@ -47,6 +45,13 @@ namespace llvm {
 class Function;
 class Value;
 } // namespace llvm
+
+namespace taroo::image {
+class BinaryImage;
+}
+namespace taroo::lift {
+class StateLayout;
+}
 
 namespace taroo::devirt {
 

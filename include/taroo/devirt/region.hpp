@@ -21,17 +21,27 @@
 
 #include "taroo/core/arch.hpp"
 #include "taroo/core/error.hpp"
-#include "taroo/image/image.hpp"
-#include "taroo/sem/lifter.hpp"
 
-#include <cstdint>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace archsem {
+class Fragment;
+}
+namespace taroo::image {
+class BinaryImage;
+}
+namespace taroo::sem {
+using archsem::Fragment;
+class Lifter;
+}
 
 namespace taroo::devirt {
 

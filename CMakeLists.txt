@@ -14,6 +14,9 @@ project(taroo VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# taroo uses standard headers rather than C++20 modules; skipping module
+# dependency scanning avoids a redundant clang-scan-deps pass over every TU.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TAROO_BUILD_TESTS "Build taroo tests" ON)
