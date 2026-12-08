@@ -117,6 +117,14 @@ Result<CleanProgram> Cleaner::run() {
     // then optimize around the rewrites.
     if (options_.deobfuscate) (void)simplify_mba(module_);
     if (options_.optimize) optimize_to_fixpoint();
+    // Drop orphaned Win64 taroo.call_foreign COFF inline-asm stubs once
+    // optimization eliminates unused @taroo.icall paths so modules stay valid
+    // for non-COFF ORC JIT targets too.
+    if (llvm::Function *fc = module_.getFunction("taroo.call_foreign");
+        fc == nullptr || fc->use_empty()) {
+        if (fc != nullptr) fc->eraseFromParent();
+        module_.setModuleInlineAsm("");
+    }
     name_data();
 
     std::string errors;

@@ -855,6 +855,7 @@ TEST(Pipeline, RecompileFileAndEmitIr) {
     ASSERT_NE(owned->context, nullptr);
     ASSERT_NE(owned->program.module, nullptr);
     EXPECT_NE(owned->program.module->getFunction("sample_add"), nullptr);
+    EXPECT_TRUE(owned->program.module->getModuleInlineAsm().empty());
 }
 
 TEST(Analysis, EmitCScalarSsaAndRejectFloat) {
