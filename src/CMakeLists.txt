@@ -90,7 +90,10 @@ if(TAROO_BUILD_DEVIRT)
     add_library(taroo_devirt STATIC
         devirt/region.cpp
         devirt/lift.cpp
-        devirt/eval.cpp
+        devirt/eval/byte_store.cpp
+        devirt/eval/widen.cpp
+        devirt/eval/external_models.cpp
+        devirt/eval/evaluator.cpp
         devirt/expression.cpp
         devirt/normalize.cpp
         devirt/prove_constants.cpp
