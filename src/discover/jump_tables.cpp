@@ -80,6 +80,10 @@ const DebugFlags &debug_flags() {
 constexpr std::uint64_t kMaxFilteredDomain = 1u << 16;
 // Recursion limit for low_bits_equal's walk over two expressions.
 constexpr int kMaxLowBitsDepth = 8;
+// Recursion limit for boolean combinations of ICmpInst guards.
+constexpr int kMaxConditionDepth = 8;
+// Maximum number of predecessor paths expanded into a DNF guard clause list.
+constexpr std::size_t kMaxGuardPredecessors = 8;
 // Recursion limit for FastProgram's compilation of a condition.
 constexpr int kMaxFastProgramDepth = 64;
 
@@ -93,11 +97,13 @@ std::optional<std::uint64_t> relocated_pointer(const image::BinaryImage &image, 
 
 // A conditional branch's condition, with the outcome that leads on.
 using Guard = std::pair<llvm::Value *, bool>;
+// A conjunction of guards that all hold along one path to the jump site.
+using GuardClause = std::vector<Guard>;
 
 // The conditions of the conditional branches that dominate `block` through
 // exactly one of their edges, nearest first, with the outcome on that edge.
-std::vector<Guard> dominating_conditions(llvm::BasicBlock *block, llvm::DominatorTree &dt) {
-    std::vector<Guard> out;
+GuardClause dominating_conditions(llvm::BasicBlock *block, llvm::DominatorTree &dt) {
+    GuardClause out;
     for (llvm::DomTreeNode *node = dt.getNode(block); node != nullptr && node->getIDom() != nullptr;
          node = node->getIDom()) {
         llvm::BasicBlock *dom = node->getIDom()->getBlock();
@@ -108,6 +114,39 @@ std::vector<Guard> dominating_conditions(llvm::BasicBlock *block, llvm::Dominato
         if (via_true != via_false) out.emplace_back(branch->getCondition(), via_true);
     }
     return out;
+}
+
+// Disjunction of reaching guard clauses for `block` (DNF): execution can reach
+// `block` only if at least one clause holds. For a single-predecessor block
+// (or a loop header / high-fan-in join) this is just `{dominating_conditions}`.
+// For a small acyclic merge (like MSVC's `c == 'z' || c - 'a' < 5` dispatch),
+// each reachable predecessor contributes its dominating guards plus its
+// incoming branch edge condition.
+std::vector<GuardClause> reaching_guard_clauses(llvm::BasicBlock *block, llvm::DominatorTree &dt) {
+    GuardClause dom = dominating_conditions(block, dt);
+    std::vector<llvm::BasicBlock *> preds;
+    for (llvm::BasicBlock *pred : llvm::predecessors(block)) {
+        if (!dt.isReachableFromEntry(pred)) continue;
+        if (dt.dominates(block, pred)) return {std::move(dom)}; // back-edge / loop header
+        preds.push_back(pred);
+        if (preds.size() > kMaxGuardPredecessors) return {std::move(dom)};
+    }
+    if (preds.size() < 2) return {std::move(dom)};
+
+    std::vector<GuardClause> clauses;
+    clauses.reserve(preds.size());
+    for (llvm::BasicBlock *pred : preds) {
+        GuardClause clause = dominating_conditions(pred, dt);
+        if (auto *br = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+            br != nullptr && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1)) {
+            clause.emplace_back(br->getCondition(), br->getSuccessor(0) == block);
+        }
+        // If any reachable predecessor is completely unguarded, the disjunction
+        // cannot be tighter than `dom`.
+        if (clause.empty()) return {std::move(dom)};
+        clauses.push_back(std::move(clause));
+    }
+    return clauses;
 }
 
 // The single input a jump target depends on: a load from the function's
@@ -277,22 +316,151 @@ private:
     std::set<std::pair<std::uint64_t, unsigned>> last_reads_;
 };
 
-// The leaf, and the values derived from it by operations that keep its low
-// bits (trunc, zext, and-with-constant, transitively: trunc(and(x)) too).
-// Setting the leaf to a value `b` makes such a value `b` as well, as long as
-// `b` fits it, so they are enumerated by assigning the leaf.
-std::vector<llvm::Value *> low_bits_values(llvm::Instruction *leaf) {
-    std::vector<llvm::Value *> out{leaf};
-    std::set<llvm::Value *> seen{leaf};
-    for (std::size_t i = 0; i < out.size(); ++i)
-        for (llvm::User *user : out[i]->users()) {
-            auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
-            if (inst == nullptr || !seen.insert(inst).second) continue;
-            bool keeps_low_bits = llvm::isa<llvm::TruncInst>(inst) || llvm::isa<llvm::ZExtInst>(inst) ||
-                                  (inst->getOpcode() == llvm::Instruction::And &&
-                                   llvm::isa<llvm::ConstantInt>(inst->getOperand(1)));
-            if (keeps_low_bits) out.push_back(inst);
+// Sound over-approximation of which bits of `leaf` can affect `root`. Used to
+// verify that an unpinned low-bits candidate preserves every bit of `leaf`
+// that the jump target actually reads (so setting `leaf = b` never drops
+// higher or lower bits that the target depends on, such as `and x, ~15` on a
+// power-of-2 range check or `and x, 1` on a parity guard).
+llvm::APInt demanded_leaf_bits(llvm::Value *root, llvm::Instruction *leaf) {
+    const unsigned leaf_bits = leaf->getType()->getIntegerBitWidth();
+    auto *leaf_load = llvm::dyn_cast<llvm::LoadInst>(leaf);
+    llvm::APInt result(leaf_bits, 0);
+    std::map<llvm::Value *, llvm::APInt> visited;
+    std::vector<std::pair<llvm::Value *, llvm::APInt>> work;
+    if (root->getType()->isIntegerTy())
+        work.emplace_back(root, llvm::APInt::getAllOnes(root->getType()->getIntegerBitWidth()));
+
+    auto push = [&](llvm::Value *v, const llvm::APInt &mask) {
+        if (!v->getType()->isIntegerTy() || mask.isZero()) return;
+        const unsigned bits = v->getType()->getIntegerBitWidth();
+        llvm::APInt m = mask.zextOrTrunc(bits);
+        auto it = visited.find(v);
+        if (it != visited.end()) {
+            if (m.isSubsetOf(it->second)) return;
+            it->second |= m;
+            work.emplace_back(v, it->second);
+            return;
         }
+        visited.emplace(v, m);
+        work.emplace_back(v, std::move(m));
+    };
+
+    while (!work.empty()) {
+        auto [v, mask] = std::move(work.back());
+        work.pop_back();
+        if (v == leaf) {
+            result |= mask.zextOrTrunc(leaf_bits);
+            continue;
+        }
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
+        if (inst == nullptr) continue;
+        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+            if (leaf_load != nullptr && load->getPointerOperand() == leaf_load->getPointerOperand())
+                result |= mask.zextOrTrunc(leaf_bits);
+            continue;
+        }
+        if (auto *trunc = llvm::dyn_cast<llvm::TruncInst>(inst)) {
+            push(trunc->getOperand(0), mask.zext(trunc->getOperand(0)->getType()->getIntegerBitWidth()));
+            continue;
+        }
+        if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(inst)) {
+            push(zext->getOperand(0), mask.trunc(zext->getOperand(0)->getType()->getIntegerBitWidth()));
+            continue;
+        }
+        if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+            const unsigned bits = mask.getBitWidth();
+            auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(bin->getOperand(1));
+            switch (bin->getOpcode()) {
+            case llvm::Instruction::And:
+                if (c1 != nullptr) {
+                    push(bin->getOperand(0), mask & c1->getValue());
+                    continue;
+                }
+                break;
+            case llvm::Instruction::Or:
+                if (c1 != nullptr) {
+                    push(bin->getOperand(0), mask & ~c1->getValue());
+                    continue;
+                }
+                break;
+            case llvm::Instruction::Xor:
+                push(bin->getOperand(0), mask);
+                push(bin->getOperand(1), mask);
+                continue;
+            case llvm::Instruction::Shl:
+                if (c1 != nullptr && c1->getValue().ult(bits)) {
+                    push(bin->getOperand(0), mask.lshr(c1->getValue()));
+                    continue;
+                }
+                break;
+            case llvm::Instruction::LShr:
+                if (c1 != nullptr && c1->getValue().ult(bits)) {
+                    push(bin->getOperand(0), mask.shl(c1->getValue()));
+                    continue;
+                }
+                break;
+            case llvm::Instruction::Add:
+            case llvm::Instruction::Sub:
+            case llvm::Instruction::Mul: {
+                // Bit k of add/sub/mul depends only on bits 0..k of each operand.
+                const unsigned active = bits - mask.countl_zero();
+                const llvm::APInt low = llvm::APInt::getLowBitsSet(bits, active);
+                push(bin->getOperand(0), low);
+                push(bin->getOperand(1), low);
+                continue;
+            }
+            default: break;
+            }
+        }
+        // Conservative fallback for casts, guest reads, intrinsics, etc.:
+        // demand every bit of every integer operand.
+        for (llvm::Value *op : inst->operands())
+            if (op->getType()->isIntegerTy())
+                push(op, llvm::APInt::getAllOnes(op->getType()->getIntegerBitWidth()));
+    }
+    return result;
+}
+
+// The leaf, and the values derived from it by operations that keep a
+// contiguous prefix of its low bits (trunc, zext, and-with-low-bit-mask),
+// filtered to those whose retained bits cover every bit of `leaf` demanded by
+// `target`. Setting `leaf = b` for each `b` in such a value's range is sound:
+// no target-relevant bit of `leaf` is silently fixed to zero.
+std::vector<llvm::Value *> low_bits_values(llvm::Instruction *leaf, llvm::Value *target) {
+    if (!leaf->getType()->isIntegerTy()) return {leaf};
+    const unsigned leaf_bits = leaf->getType()->getIntegerBitWidth();
+    const llvm::APInt needed = demanded_leaf_bits(target, leaf);
+
+    struct Entry {
+        llvm::Value *value;
+        llvm::APInt retained; // bits of `leaf` preserved verbatim in `value`
+    };
+    std::vector<Entry> all{{leaf, llvm::APInt::getAllOnes(leaf_bits)}};
+    std::set<llvm::Value *> seen{leaf};
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const llvm::APInt parent_mask = all[i].retained;
+        for (llvm::User *user : all[i].value->users()) {
+            auto *inst = llvm::dyn_cast<llvm::Instruction>(user);
+            if (inst == nullptr || !inst->getType()->isIntegerTy() || !seen.insert(inst).second) continue;
+            llvm::APInt next_mask(leaf_bits, 0);
+            if (llvm::isa<llvm::TruncInst>(inst)) {
+                const unsigned k = inst->getType()->getIntegerBitWidth();
+                next_mask = parent_mask & llvm::APInt::getLowBitsSet(leaf_bits, std::min(k, leaf_bits));
+            } else if (llvm::isa<llvm::ZExtInst>(inst)) {
+                next_mask = parent_mask;
+            } else if (inst->getOpcode() == llvm::Instruction::And) {
+                auto *c = llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1));
+                if (c == nullptr || !c->getValue().isMask()) continue;
+                next_mask = parent_mask & c->getValue().zextOrTrunc(leaf_bits);
+            } else {
+                continue;
+            }
+            all.push_back({inst, std::move(next_mask)});
+        }
+    }
+    std::vector<llvm::Value *> out;
+    for (const Entry &entry : all)
+        if (needed.isSubsetOf(entry.retained)) out.push_back(entry.value);
     return out;
 }
 
@@ -356,33 +524,83 @@ bool zext_of(const llvm::Value *value, const llvm::Value *narrow) {
     return m != nullptr && m->getValue().isMask(bits) && low_bits_equal(mask->getOperand(0), narrow);
 }
 
-// The unsigned range of `value` where `guards` hold: what the value itself
-// implies (masks, extensions) intersected with the guards that compare it,
-// or a narrower value it zero-extends, against a constant (the switch's
-// range check).
-llvm::ConstantRange bound(llvm::Value *value, const std::vector<Guard> &guards) {
-    llvm::ConstantRange range = llvm::computeConstantRange(value, /*ForSigned=*/false);
-    for (const auto &[condition, holds] : guards) {
-        auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition);
-        if (cmp == nullptr) continue;
-        llvm::CmpInst::Predicate pred = holds ? cmp->getPredicate() : cmp->getInversePredicate();
-        llvm::Value *lhs = cmp->getOperand(0);
-        llvm::Value *rhs = cmp->getOperand(1);
-        if (lhs != value && rhs == value) {
-            std::swap(lhs, rhs);
-            pred = llvm::CmpInst::getSwappedPredicate(pred);
-        }
-        if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs); lhs == value && constant)
-            range = range.intersectWith(
-                llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue())));
-        // A check on a narrower value this one zero-extends (an unsigned
-        // compare: the range carries over).
-        else if (constant && llvm::ICmpInst::isUnsigned(pred) && zext_of(value, lhs))
-            range = range.intersectWith(
-                llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue()))
-                    .zeroExtend(value->getType()->getIntegerBitWidth()));
+// Sound over-approximation of `value`'s unsigned range given `cmp == holds`.
+llvm::ConstantRange icmp_range(const llvm::ICmpInst *cmp, bool holds, llvm::Value *value) {
+    const unsigned bits = value->getType()->getIntegerBitWidth();
+    llvm::CmpInst::Predicate pred = holds ? cmp->getPredicate() : cmp->getInversePredicate();
+    llvm::Value *lhs = cmp->getOperand(0);
+    llvm::Value *rhs = cmp->getOperand(1);
+    if (lhs != value && rhs == value) {
+        std::swap(lhs, rhs);
+        pred = llvm::CmpInst::getSwappedPredicate(pred);
     }
-    return range;
+    const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+    if (constant == nullptr) return llvm::ConstantRange::getFull(bits);
+    if (lhs == value)
+        return llvm::ConstantRange::makeAllowedICmpRegion(pred, llvm::ConstantRange(constant->getValue()));
+    // A check on a narrower value this one zero-extends (unsigned and equality
+    // comparisons carry over identically in the wider bitwidth).
+    if ((llvm::ICmpInst::isUnsigned(pred) || llvm::ICmpInst::isEquality(pred)) && zext_of(value, lhs))
+        return llvm::ConstantRange::makeAllowedICmpRegion(
+            pred, llvm::ConstantRange(constant->getValue().zext(bits)));
+    return llvm::ConstantRange::getFull(bits);
+}
+
+// Sound over-approximation of `value`'s unsigned range given `condition == holds`:
+// handles ICmpInst and boolean combinations (`and`, `or`, `xor` on i1 — e.g.
+// AArch64 `cmp + b.hi`, which InstCombine leaves as `xor (icmp eq x, N),
+// (icmp ugt x, N-1)` when Z and C flags stay live).
+llvm::ConstantRange condition_range(llvm::Value *condition, bool holds, llvm::Value *value, int depth = 0) {
+    const unsigned bits = value->getType()->getIntegerBitWidth();
+    if (depth > kMaxConditionDepth) return llvm::ConstantRange::getFull(bits);
+    if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) return icmp_range(cmp, holds, value);
+    const auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(condition);
+    if (bin == nullptr || !bin->getType()->isIntegerTy(1)) return llvm::ConstantRange::getFull(bits);
+    llvm::Value *a = bin->getOperand(0);
+    llvm::Value *b = bin->getOperand(1);
+    switch (bin->getOpcode()) {
+    case llvm::Instruction::And:
+        if (holds)
+            return condition_range(a, true, value, depth + 1)
+                .intersectWith(condition_range(b, true, value, depth + 1));
+        return condition_range(a, false, value, depth + 1)
+            .unionWith(condition_range(b, false, value, depth + 1));
+    case llvm::Instruction::Or:
+        if (holds)
+            return condition_range(a, true, value, depth + 1)
+                .unionWith(condition_range(b, true, value, depth + 1));
+        return condition_range(a, false, value, depth + 1)
+            .intersectWith(condition_range(b, false, value, depth + 1));
+    case llvm::Instruction::Xor: {
+        if (const auto *cb = llvm::dyn_cast<llvm::ConstantInt>(b))
+            return condition_range(a, cb->isOne() ? !holds : holds, value, depth + 1);
+        if (const auto *ca = llvm::dyn_cast<llvm::ConstantInt>(a))
+            return condition_range(b, ca->isOne() ? !holds : holds, value, depth + 1);
+        const llvm::ConstantRange a_t = condition_range(a, true, value, depth + 1);
+        const llvm::ConstantRange a_f = condition_range(a, false, value, depth + 1);
+        const llvm::ConstantRange b_t = condition_range(b, true, value, depth + 1);
+        const llvm::ConstantRange b_f = condition_range(b, false, value, depth + 1);
+        if (holds) return a_t.intersectWith(b_f).unionWith(a_f.intersectWith(b_t));
+        return a_t.intersectWith(b_t).unionWith(a_f.intersectWith(b_f));
+    }
+    default: return llvm::ConstantRange::getFull(bits);
+    }
+}
+
+// The unsigned range of `value` where at least one clause of `clauses` holds:
+// what the value itself implies (masks, extensions) intersected with each
+// clause's guards, then unioned across all reaching clauses.
+llvm::ConstantRange bound(llvm::Value *value, const std::vector<GuardClause> &clauses) {
+    const llvm::ConstantRange base = llvm::computeConstantRange(value, /*ForSigned=*/false);
+    if (clauses.empty()) return base;
+    llvm::ConstantRange combined = llvm::ConstantRange::getEmpty(value->getType()->getIntegerBitWidth());
+    for (const GuardClause &clause : clauses) {
+        llvm::ConstantRange range = base;
+        for (const auto &[condition, holds] : clause)
+            range = range.intersectWith(condition_range(condition, holds, value));
+        combined = combined.unionWith(range);
+    }
+    return combined;
 }
 
 // Conditions compiled once to straight-line APInt operations over one input
@@ -545,10 +763,10 @@ void record(ResolvedJumps &result, std::uint64_t site, Resolution resolution) {
 
 // What resolving one jump works with.
 struct Site {
-    std::uint64_t address = 0;          // the jump instruction
-    llvm::Value *target = nullptr;      // the target expression
-    Slice slice;                        // the target's input
-    std::vector<Guard> guards;          // conditions on the way to the jump
+    std::uint64_t address = 0;               // the jump instruction
+    llvm::Value *target = nullptr;           // the target expression
+    Slice slice;                             // the target's input
+    std::vector<GuardClause> guard_clauses;  // DNF of reaching branch conditions
 };
 
 // A value whose small range bounds the jump's index.
@@ -573,10 +791,11 @@ std::vector<Candidate> gather_candidates(const Site &site, const JumpTableOption
     if (slice.leaf == nullptr) return candidates;
     auto consider = [&](llvm::Value *value, bool pinned) {
         if (!value->getType()->isIntegerTy() || value->getType()->getIntegerBitWidth() > 64) return;
-        llvm::ConstantRange range = bound(value, site.guards);
+        llvm::ConstantRange range = bound(value, site.guard_clauses);
         if (range.isFullSet() || range.isEmptySet() || range.isWrappedSet()) return;
         std::uint64_t size = (range.getUpper() - range.getLower()).getLimitedValue();
-        if (size > options.max_cases && (site.guards.empty() || size > kMaxFilteredDomain)) return;
+        const bool has_guards = std::ranges::any_of(site.guard_clauses, [](const GuardClause &c) { return !c.empty(); });
+        if (size > options.max_cases && (!has_guards || size > kMaxFilteredDomain)) return;
         candidates.push_back({value, pinned, range});
     };
 
@@ -597,7 +816,7 @@ std::vector<Candidate> gather_candidates(const Site &site, const JumpTableOption
     // index is often checked on a sibling of it (a re-extended or re-masked
     // copy), so requiring a data dependency loses ordinary switches. A wrong
     // candidate is rejected when one of its targets is not valid code.
-    for (llvm::Value *value : low_bits_values(slice.leaf)) consider(value, false);
+    for (llvm::Value *value : low_bits_values(slice.leaf, site.target)) consider(value, false);
     for (llvm::Instruction *inst : operands) consider(inst, true);
 
     std::ranges::stable_sort(candidates, [](const Candidate &a, const Candidate &b) {
@@ -615,24 +834,36 @@ std::vector<llvm::APInt> small_domain(const Candidate &candidate, const llvm::Kn
     return out;
 }
 
-// A domain past max_cases: the values its known bits allow that the deciding
-// guards, compiled once to a FastProgram over `input` and run per value, let
-// through. Nullopt when the guards do not compile or more than max_cases
-// values pass.
+// A domain past max_cases: the values its known bits allow that at least one
+// deciding guard clause, compiled once to a FastProgram over `input` and run
+// per value, lets through. Nullopt when the guards do not compile or more than
+// max_cases values pass.
 std::optional<std::vector<llvm::APInt>> filtered_domain(const Candidate &candidate, const llvm::KnownBits &known,
-                                                        const std::vector<Guard> &deciding, llvm::Value *input,
-                                                        unsigned leaf_bits, std::uint64_t max_cases) {
+                                                        const std::vector<GuardClause> &deciding_clauses,
+                                                        llvm::Value *input, unsigned leaf_bits,
+                                                        std::uint64_t max_cases) {
     FastProgram program;
     std::vector<llvm::Value *> conditions;
-    for (const auto &guard : deciding) conditions.push_back(guard.first);
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(deciding_clauses.size());
+    for (const GuardClause &clause : deciding_clauses) {
+        const std::size_t start = conditions.size();
+        for (const auto &guard : clause) conditions.push_back(guard.first);
+        spans.emplace_back(start, conditions.size());
+    }
     if (!program.compile(conditions, input)) return std::nullopt;
     std::vector<llvm::APInt> out;
     for (llvm::APInt b = candidate.range.getLower(); b != candidate.range.getUpper(); ++b) {
         if ((b & known.Zero) != 0 || (~b & known.One) != 0) continue;
         auto values = program.run(candidate.pinned ? b : b.zextOrTrunc(leaf_bits));
-        bool reaches = true;
-        for (std::size_t i = 0; i < values.size() && reaches; ++i)
-            if (values[i] && values[i]->isOne() != deciding[i].second) reaches = false;
+        bool reaches = false;
+        for (std::size_t ci = 0; ci < deciding_clauses.size() && !reaches; ++ci) {
+            const auto [start, end] = spans[ci];
+            bool clause_ok = true;
+            for (std::size_t k = start; k < end && clause_ok; ++k)
+                if (values[k] && values[k]->isOne() != deciding_clauses[ci][k - start].second) clause_ok = false;
+            if (clause_ok) reaches = true;
+        }
         if (reaches) out.push_back(b);
         if (out.size() > max_cases) return std::nullopt;
     }
@@ -658,20 +889,28 @@ std::optional<Resolution> try_candidate(const Site &site, const Candidate &candi
         return evaluator.eval(v, llvm::ConstantInt::get(slice.leaf->getType(), b.zextOrTrunc(leaf_bits)));
     };
 
-    // The guards this candidate decides (the others filter nothing); a
-    // domain past max_cases is only worth enumerating with one.
-    std::vector<Guard> deciding;
-    for (const Guard &guard : site.guards)
-        if (llvm::isa_and_nonnull<llvm::ConstantInt>(evaluate_at(guard.first, candidate.range.getLower())))
-            deciding.push_back(guard);
+    // For each reaching clause, keep the guards this candidate decides. A
+    // domain past max_cases is only worth filtering if every clause has at
+    // least one deciding guard (an unconstrained clause lets everything pass).
+    std::vector<GuardClause> deciding_clauses;
+    deciding_clauses.reserve(site.guard_clauses.size());
+    bool all_clauses_decided = !site.guard_clauses.empty();
+    for (const GuardClause &clause : site.guard_clauses) {
+        GuardClause decided;
+        for (const Guard &guard : clause)
+            if (llvm::isa_and_nonnull<llvm::ConstantInt>(evaluate_at(guard.first, candidate.range.getLower())))
+                decided.push_back(guard);
+        if (decided.empty()) all_clauses_decided = false;
+        deciding_clauses.push_back(std::move(decided));
+    }
     const bool large = (candidate.range.getUpper() - candidate.range.getLower()).ugt(options.max_cases);
-    if (deciding.empty() && large) return std::nullopt;
+    if (!all_clauses_decided && large) return std::nullopt;
 
     llvm::KnownBits known = llvm::computeKnownBits(candidate.value, layout);
     std::vector<llvm::APInt> domain;
     if (large) {
         llvm::Value *input = candidate.pinned ? candidate.value : static_cast<llvm::Value *>(slice.leaf);
-        auto filtered = filtered_domain(candidate, known, deciding, input, leaf_bits, options.max_cases);
+        auto filtered = filtered_domain(candidate, known, deciding_clauses, input, leaf_bits, options.max_cases);
         if (!filtered) return std::nullopt;
         domain = std::move(*filtered);
     } else {
@@ -681,16 +920,22 @@ std::optional<Resolution> try_candidate(const Site &site, const Candidate &candi
     std::set<std::uint64_t> targets;
     std::uint64_t feasible = 0;
     for (const llvm::APInt &b : domain) {
-        // A value a guard rules out never reaches the jump. (A filtered
-        // domain passed FastProgram already; the full evaluation also
-        // decides guards FastProgram could not.)
-        bool reaches = true;
-        for (const auto &[condition, holds] : deciding)
-            if (auto *c = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate_at(condition, b));
-                c != nullptr && c->isOne() != holds) {
-                reaches = false;
+        // A value reaches the jump if at least one reaching clause is not
+        // ruled out by its decided guards.
+        bool reaches = deciding_clauses.empty();
+        for (const GuardClause &clause : deciding_clauses) {
+            bool clause_ok = true;
+            for (const auto &[condition, holds] : clause)
+                if (auto *c = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate_at(condition, b));
+                    c != nullptr && c->isOne() != holds) {
+                    clause_ok = false;
+                    break;
+                }
+            if (clause_ok) {
+                reaches = true;
                 break;
             }
+        }
         if (!reaches) continue;
         if (++feasible > options.max_cases) return std::nullopt;
         auto *out = llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate_at(site.target, b));
@@ -861,7 +1106,7 @@ Result<ResolvedJumps> resolve_jump_tables(const sem::Function &function,
 
         // The branch conditions on the way to the jump: they bound the
         // candidates' ranges and filter the values each enumerates.
-        site.guards = dominating_conditions(call->getParent(), dominators);
+        site.guard_clauses = reaching_guard_clauses(call->getParent(), dominators);
         for (const Candidate &candidate : gather_candidates(site, options))
             if (auto resolution = try_candidate(site, candidate, data_layout, image, options)) {
                 record(result, site.address, std::move(*resolution));

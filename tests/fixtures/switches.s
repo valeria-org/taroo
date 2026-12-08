@@ -1,5 +1,3 @@
-# NOTE: both shapes are not resolved yet (guards whose constants differ from the
-# index, and a dispatch reached by two guarded paths); kept as a known case.
 # MSVC-style switch tables: RVA entries off __ImageBase.
 # sw_rva: a 32-bit index (lea eax, [rcx-2]) range-checked, then used
 #   zero-extended (rax) to index the table.
