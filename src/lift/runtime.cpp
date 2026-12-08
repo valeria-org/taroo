@@ -3,10 +3,13 @@
 
 #include "taroo/lift/runtime.hpp"
 
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/ModRef.h>
 
+#include <charconv>
 #include <format>
 #include <string>
 
@@ -17,6 +20,99 @@ std::string write_name(unsigned bits) { return std::format("{}_{}", kWriteBytes,
 
 bool has_scalar_access(unsigned bits) noexcept {
     return bits == 8 || bits == 16 || bits == 32 || bits == 64;
+}
+
+bool is_call_to(const llvm::Function *callee, std::string_view name) noexcept {
+    return callee != nullptr && callee->getName() == llvm::StringRef(name.data(), name.size());
+}
+
+bool is_call_to(const llvm::Instruction &inst, std::string_view name) noexcept {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    return call != nullptr && is_call_to(call->getCalledFunction(), name);
+}
+
+bool is_runtime_call(const llvm::Function *callee) noexcept {
+    return callee != nullptr && callee->getName().starts_with(llvm::StringRef(kPrefix.data(), kPrefix.size()));
+}
+
+bool is_runtime_call(const llvm::Instruction &inst) noexcept {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    return call != nullptr && is_runtime_call(call->getCalledFunction());
+}
+
+bool is_opaque_op(const llvm::Function *callee) noexcept {
+    return callee != nullptr &&
+           callee->getName().starts_with(llvm::StringRef(kOpaqueOpPrefix.data(), kOpaqueOpPrefix.size()));
+}
+
+std::optional<std::string_view> opaque_op_name(const llvm::Function *callee) noexcept {
+    if (!is_opaque_op(callee)) return std::nullopt;
+    llvm::StringRef name = callee->getName();
+    return std::string_view(name.data(), name.size()).substr(kOpaqueOpPrefix.size());
+}
+
+namespace {
+
+std::optional<unsigned> parse_scalar_bits(std::string_view suffix) noexcept {
+    unsigned bits = 0;
+    auto [end, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), bits);
+    if (ec != std::errc{} || end != suffix.data() + suffix.size() || !has_scalar_access(bits))
+        return std::nullopt;
+    return bits;
+}
+
+} // namespace
+
+std::optional<MemoryAccess> match_scalar_access(const llvm::Instruction &inst) noexcept {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr) return std::nullopt;
+    const llvm::Function *callee = call->getCalledFunction();
+    if (callee == nullptr) return std::nullopt;
+    llvm::StringRef raw = callee->getName();
+    std::string_view name(raw.data(), raw.size());
+    if (name.starts_with(kReadPrefix)) {
+        auto bits = parse_scalar_bits(name.substr(kReadPrefix.size()));
+        if (!bits || call->arg_size() < 2) return std::nullopt;
+        return MemoryAccess{AccessKind::Read, *bits, *bits / 8, call->getArgOperand(kAddressArg)};
+    }
+    if (name.starts_with(kWritePrefix)) {
+        auto bits = parse_scalar_bits(name.substr(kWritePrefix.size()));
+        if (!bits || call->arg_size() < 3) return std::nullopt;
+        return MemoryAccess{AccessKind::Write, *bits, *bits / 8, call->getArgOperand(kAddressArg),
+                            call->getArgOperand(kValueArg)};
+    }
+    return std::nullopt;
+}
+
+std::optional<MemoryAccess> match_memory_access(const llvm::Instruction &inst) noexcept {
+    if (auto scalar = match_scalar_access(inst)) return scalar;
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr || call->arg_size() < 4) return std::nullopt;
+    const llvm::Function *callee = call->getCalledFunction();
+    const bool is_read = is_call_to(callee, kReadBytes);
+    const bool is_write = !is_read && is_call_to(callee, kWriteBytes);
+    if (!is_read && !is_write) return std::nullopt;
+    std::optional<std::uint64_t> bytes;
+    if (const auto *len = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(kLengthArg));
+        len != nullptr && len->getBitWidth() <= 64) {
+        bytes = len->getZExtValue();
+    }
+    return MemoryAccess{is_read ? AccessKind::ReadBytes : AccessKind::WriteBytes, 0, bytes,
+                        call->getArgOperand(kAddressArg), nullptr, call->getArgOperand(kBufferArg),
+                        call->getArgOperand(kLengthArg)};
+}
+
+bool is_return_site(const llvm::Instruction &inst) noexcept {
+    return is_call_to(inst, kReturnSite);
+}
+
+std::optional<std::uint64_t> return_site_function(const llvm::Instruction &inst) noexcept {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr || !is_call_to(call->getCalledFunction(), kReturnSite) || call->arg_size() < 2)
+        return std::nullopt;
+    const auto *fn_addr = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+    if (fn_addr == nullptr) return std::nullopt;
+    return fn_addr->getZExtValue();
 }
 
 namespace {

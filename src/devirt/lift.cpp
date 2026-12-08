@@ -53,13 +53,6 @@ std::map<std::uint32_t, std::uint64_t> concrete_registers(
 
 namespace {
 
-/// The fixed-width runtime accessors, `__taroo_read_<N>` and
-// `__taroo_write_<N>` (see taroo/lift/runtime.hpp), share these prefixes.
-constexpr llvm::StringLiteral kReadPrefix = "__taroo_read_";
-constexpr llvm::StringLiteral kWritePrefix = "__taroo_write_";
-
-llvm::StringRef runtime_name(std::string_view name) { return {name.data(), name.size()}; }
-
 // Optimize/rewrite rounds lift_region runs before it stops looking for a
 // fixpoint. Each round can only expose constants the previous one forwarded,
 // and real handlers settle in two or three.
@@ -78,13 +71,11 @@ std::size_t fold_image_reads(llvm::Function &fn, const image::BinaryImage &image
     std::vector<llvm::CallInst *> reads;
     for (llvm::BasicBlock &block : fn)
         for (llvm::Instruction &inst : block)
-            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                if (const llvm::Function *callee = call->getCalledFunction();
-                    callee && callee->getName().starts_with(kReadPrefix))
-                    reads.push_back(call);
+            if (auto access = lift::runtime::match_scalar_access(inst);
+                access && access->kind == lift::runtime::AccessKind::Read)
+                reads.push_back(llvm::cast<llvm::CallInst>(&inst));
     for (llvm::CallInst *call : reads) {
-        if (call->arg_size() < 2) continue;
-        auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+        auto *address = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(lift::runtime::kAddressArg));
         auto *type = llvm::dyn_cast<llvm::IntegerType>(call->getType());
         if (address == nullptr || type == nullptr) continue;
         const unsigned bits = type->getBitWidth();
@@ -113,7 +104,7 @@ std::size_t fold_image_reads(llvm::Function &fn, const image::BinaryImage &image
 
 // One runtime memory call that falls inside the stack window.
 struct WindowAccess {
-    enum class Kind { Read, Write, ReadBytes, WriteBytes };
+    using Kind = lift::runtime::AccessKind;
     llvm::CallInst *call = nullptr;
     Kind kind = Kind::Read;
     std::uint64_t offset = 0; // from the window's low end
@@ -136,30 +127,15 @@ struct RuntimeAccess {
 
 std::optional<RuntimeAccess> runtime_access(llvm::CallInst &call, const llvm::Value *window,
                                             const llvm::Value *snapshot) {
-    const llvm::Function *callee = call.getCalledFunction();
-    if (callee == nullptr) return std::nullopt;
-    const llvm::StringRef name = callee->getName();
-    RuntimeAccess access{&call};
-    if (name == runtime_name(lift::runtime::kReadBytes) || name == runtime_name(lift::runtime::kWriteBytes)) {
-        access.kind = name == runtime_name(lift::runtime::kWriteBytes) ? WindowAccess::Kind::WriteBytes
-                                                                       : WindowAccess::Kind::ReadBytes;
-        if (call.arg_size() != 4 || !call.getArgOperand(2)->getType()->isPointerTy()) return std::nullopt;
-        const llvm::Value *buffer = llvm::getUnderlyingObject(call.getArgOperand(2));
+    auto matched = lift::runtime::match_memory_access(call);
+    if (!matched) return std::nullopt;
+    if (matched->is_bytes()) {
+        if (!matched->buffer->getType()->isPointerTy()) return std::nullopt;
+        const llvm::Value *buffer = llvm::getUnderlyingObject(matched->buffer);
         if (buffer != nullptr && (buffer == window || buffer == snapshot)) return std::nullopt;
-        if (const auto *length = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
-            length != nullptr && length->getValue().getActiveBits() <= 64)
-            access.size = length->getZExtValue();
-    } else {
-        llvm::StringRef width = name;
-        if (width.consume_front(kWritePrefix)) access.kind = WindowAccess::Kind::Write;
-        else if (width.consume_front(kReadPrefix)) access.kind = WindowAccess::Kind::Read;
-        else return std::nullopt;
-        unsigned bits = 0;
-        if (width.getAsInteger(10, bits) || bits == 0 || bits % 8 != 0) return std::nullopt;
-        if (call.arg_size() < (access.writes() ? 3u : 2u)) return std::nullopt;
-        access.size = bits / 8;
     }
-    if (const auto *address = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(1)))
+    RuntimeAccess access{&call, matched->kind, std::nullopt, matched->bytes};
+    if (const auto *address = llvm::dyn_cast<llvm::ConstantInt>(matched->address))
         access.address = address->getZExtValue();
     return access;
 }
@@ -349,11 +325,8 @@ private:
         std::vector<llvm::CallInst *> seeds;
         for (llvm::Use &use : alloca.uses()) {
             auto *call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
-            const llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
-            // The seed is read_bytes(mem, low, alloca, size): the alloca only
-            // as its destination, argument 2.
-            if (callee == nullptr || callee->getName() != runtime_name(lift::runtime::kReadBytes) ||
-                use.getOperandNo() != 2)
+            if (call == nullptr || !lift::runtime::is_call_to(*call, lift::runtime::kReadBytes) ||
+                use.getOperandNo() != lift::runtime::kBufferArg)
                 return;
             seeds.push_back(call);
         }

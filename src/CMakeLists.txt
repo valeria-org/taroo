@@ -22,8 +22,9 @@ add_library(taroo_image STATIC
 add_library(taroo::image ALIAS taroo_image)
 target_link_libraries(taroo_image PUBLIC taroo::core PRIVATE taroo::llvm)
 
-# Register files of the supported architectures.
+# Register files and calling-convention tables of the supported architectures.
 add_library(taroo_arch STATIC
+    arch/abi.cpp
     arch/register_file.cpp
     arch/x86_64.cpp
     arch/aarch64.cpp)

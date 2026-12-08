@@ -14,7 +14,9 @@
 
 #include "taroo/analysis/signature.hpp"
 
+#include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/stack_pointer.hpp"
+#include "taroo/arch/abi.hpp"
 
 #include "taroo/lift/function.hpp"
 #include "taroo/lift/runtime.hpp"
@@ -38,56 +40,25 @@
 
 namespace taroo::analysis {
 
-std::string_view to_string(CallingConv cc) noexcept {
-    switch (cc) {
-    case CallingConv::Win64: return "win64";
-    case CallingConv::SysV64: return "sysv64";
-    case CallingConv::Aapcs64: return "aapcs64";
-    }
-    return "?";
-}
-
 CallingConv default_calling_convention(const image::BinaryImage &image) noexcept {
     if (image.arch() == Arch::AArch64) return CallingConv::Aapcs64;
     return image.format() == image::Format::PE ? CallingConv::Win64 : CallingConv::SysV64;
 }
 
-std::vector<std::uint32_t> argument_registers(CallingConv cc, const arch::RegisterFile &file) {
-    std::vector<std::string_view> names;
-    switch (cc) {
-    case CallingConv::Win64: names = {"rcx", "rdx", "r8", "r9"}; break;
-    case CallingConv::SysV64: names = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"}; break;
-    case CallingConv::Aapcs64: names = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"}; break;
-    }
-    std::vector<std::uint32_t> out;
-    for (std::string_view name : names) out.push_back(*file.find(name));
-    return out;
+std::vector<std::uint32_t> argument_registers(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).int_args;
 }
 
-std::uint32_t return_register(CallingConv cc, const arch::RegisterFile &file) {
-    return *file.find(cc == CallingConv::Aapcs64 ? "x0" : "rax");
+std::uint32_t return_register(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).int_return;
 }
 
-std::vector<std::uint32_t> float_argument_registers(CallingConv cc, const arch::RegisterFile &file) {
-    std::size_t count = cc == CallingConv::Win64 ? 4 : 8;
-    std::vector<std::uint32_t> out;
-    for (std::size_t i = 0; i < count; ++i)
-        out.push_back(*file.find(std::format("{}{}", cc == CallingConv::Aapcs64 ? "v" : "zmm", i)));
-    return out;
+std::vector<std::uint32_t> float_argument_registers(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).float_args;
 }
 
-std::vector<std::uint32_t> callee_saved_registers(CallingConv cc, const arch::RegisterFile &file) {
-    std::vector<std::string_view> names;
-    switch (cc) {
-    case CallingConv::Win64: names = {"rbx", "rbp", "rdi", "rsi", "r12", "r13", "r14", "r15"}; break;
-    case CallingConv::SysV64: names = {"rbx", "rbp", "r12", "r13", "r14", "r15"}; break;
-    case CallingConv::Aapcs64:
-        names = {"x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29"};
-        break;
-    }
-    std::vector<std::uint32_t> out;
-    for (std::string_view name : names) out.push_back(*file.find(name));
-    return out;
+std::vector<std::uint32_t> callee_saved_registers(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).callee_saved_gprs;
 }
 
 std::set<std::uint64_t> dispatch_thunks(const discover::Program &program) {
@@ -128,37 +99,19 @@ std::set<std::uint64_t> dispatch_thunks(const discover::Program &program) {
 }
 
 std::vector<std::pair<std::uint32_t, unsigned>> vector_callee_saved_registers(CallingConv cc,
-                                                                              const arch::RegisterFile &file) {
+                                                                              const arch::RegisterFile &) {
     std::vector<std::pair<std::uint32_t, unsigned>> out;
-    switch (cc) {
-    case CallingConv::Win64:
-        for (int i = 6; i <= 15; ++i) out.emplace_back(*file.find(std::format("zmm{}", i)), 128);
-        break;
-    case CallingConv::Aapcs64:
-        for (int i = 8; i <= 15; ++i)
-            if (auto reg = file.find(std::format("v{}", i))) out.emplace_back(*reg, 64);
-        break;
-    case CallingConv::SysV64: break;
-    }
+    for (const arch::PreservedVector &v : arch::Abi::get(cc).callee_saved_vectors)
+        out.emplace_back(v.reg, v.bits);
     return out;
 }
 
-std::vector<std::uint32_t> scratch_registers(CallingConv cc, const arch::RegisterFile &file) {
-    std::vector<std::string_view> names;
-    switch (cc) {
-    case CallingConv::Win64:
-    case CallingConv::SysV64: names = {"r10", "r11"}; break; // rax: the result register, tracked apart
-    case CallingConv::Aapcs64:
-        names = {"x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"};
-        break;
-    }
-    std::vector<std::uint32_t> out;
-    for (std::string_view name : names) out.push_back(*file.find(name));
-    return out;
+std::vector<std::uint32_t> scratch_registers(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).scratch_gprs;
 }
 
-std::uint32_t float_return_register(CallingConv cc, const arch::RegisterFile &file) {
-    return *file.find(cc == CallingConv::Aapcs64 ? "v0" : "zmm0");
+std::uint32_t float_return_register(CallingConv cc, const arch::RegisterFile &) {
+    return arch::Abi::get(cc).float_return;
 }
 
 namespace {
@@ -242,10 +195,7 @@ bool debug_abi() {
     return enabled;
 }
 
-// Whether `fn` is the runtime function (or marker) named `name`.
-bool is_named(const llvm::Function *fn, std::string_view name) {
-    return fn != nullptr && fn->getName() == llvm::StringRef(name.data(), name.size());
-}
+namespace rt = lift::runtime;
 
 // Register content along a path: the entry value, a value this function
 // stored since the last call (Set, with what it looks like), something
@@ -750,23 +700,12 @@ private:
         if (depth > kMaxAddressDepth || !seen.insert(v).second) return;
         for (const llvm::User *user : v->users()) {
             if (const auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
-                const llvm::Function *fn = call->getCalledFunction();
-                if (fn == nullptr || call->arg_size() < 2 || call->getArgOperand(1) != v) continue;
-                llvm::StringRef name = fn->getName();
-                if (is_named(fn, lift::runtime::kReadBytes) || is_named(fn, lift::runtime::kWriteBytes)) {
-                    pointer = true;
-                    continue;
-                }
-                unsigned bits = 0;
-                if (name.consume_front("__taroo_read_")) {
-                    if (name.getAsInteger(10, bits)) continue;
-                    pointer = true;
-                    if (exact) fields.push_back({offset, static_cast<std::uint16_t>(bits), true, false});
-                } else if (name.consume_front("__taroo_write_")) {
-                    if (name.getAsInteger(10, bits)) continue;
-                    pointer = true;
-                    if (exact) fields.push_back({offset, static_cast<std::uint16_t>(bits), false, true});
-                }
+                auto access = rt::match_memory_access(*call);
+                if (!access || access->address != v) continue;
+                pointer = true;
+                if (exact && access->is_scalar())
+                    fields.push_back({offset, static_cast<std::uint16_t>(access->scalar_bits),
+                                      access->is_read(), access->is_write()});
                 continue;
             }
             if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(user)) {
@@ -825,23 +764,9 @@ private:
         const llvm::Value *value = nullptr;
     };
     static std::optional<GuestAccess> guest_access(const llvm::Instruction &inst) {
-        const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        const llvm::Function *fn = call ? call->getCalledFunction() : nullptr;
-        if (fn == nullptr || call->arg_size() < 2) return std::nullopt;
-        llvm::StringRef name = fn->getName();
-        GuestAccess a;
-        if (name.consume_front("__taroo_read_")) {
-            a.write = false;
-        } else if (name.consume_front("__taroo_write_")) {
-            a.write = true;
-            if (call->arg_size() < 3) return std::nullopt;
-            a.value = call->getArgOperand(2);
-        } else {
-            return std::nullopt;
-        }
-        if (name.getAsInteger(10, a.bits)) return std::nullopt;
-        a.address = call->getArgOperand(1);
-        return a;
+        auto access = rt::match_scalar_access(inst);
+        if (!access) return std::nullopt;
+        return GuestAccess{access->is_write(), access->scalar_bits, access->address, access->value};
     }
 
     // Stack parameters, variadic prologues, save-area-only arguments, and -O0
@@ -994,8 +919,8 @@ private:
                 for (const llvm::User *buffer_user : buffer->users()) {
                     if (buffer_user == store) continue;
                     const auto *copy = llvm::dyn_cast<llvm::CallInst>(buffer_user);
-                    if (copy == nullptr || !is_named(copy->getCalledFunction(), lift::runtime::kWriteBytes) ||
-                        !stack_.offset(copy->getArgOperand(1)).is_const())
+                    if (copy == nullptr || !rt::is_call_to(copy->getCalledFunction(), rt::kWriteBytes) ||
+                        !stack_.offset(copy->getArgOperand(rt::kAddressArg)).is_const())
                         return false;
                 }
                 continue;
@@ -1280,22 +1205,16 @@ private:
     // through a local buffer, as 16-byte vector spills are lifted), with the
     // value written: what was stored to the buffer before the call.
     std::optional<GuestAccess> buffer_access(const llvm::Instruction &inst) const {
-        const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        const llvm::Function *fn = call ? call->getCalledFunction() : nullptr;
-        if (fn == nullptr || call->arg_size() < 4) return std::nullopt;
-        bool write = is_named(fn, lift::runtime::kWriteBytes);
-        bool read = is_named(fn, lift::runtime::kReadBytes);
-        const auto *size = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(3));
-        if ((!write && !read) || size == nullptr) return std::nullopt;
+        auto access = rt::match_memory_access(inst);
+        if (!access || !access->is_bytes() || !access->bytes) return std::nullopt;
         GuestAccess a;
-        a.write = write;
-        a.bits = static_cast<unsigned>(size->getZExtValue() * 8);
-        a.address = call->getArgOperand(1);
-        if (write) {
-            const llvm::Value *buffer = call->getArgOperand(2);
-            for (const llvm::Instruction *i = call->getPrevNode(); i != nullptr; i = i->getPrevNode())
+        a.write = access->is_write();
+        a.bits = static_cast<unsigned>(*access->bytes * 8);
+        a.address = access->address;
+        if (a.write) {
+            for (const llvm::Instruction *i = inst.getPrevNode(); i != nullptr; i = i->getPrevNode())
                 if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(i);
-                    store != nullptr && store->getPointerOperand() == buffer) {
+                    store != nullptr && store->getPointerOperand() == access->buffer) {
                     a.value = store->getValueOperand();
                     break;
                 }
@@ -1574,7 +1493,7 @@ private:
     // the callee's name in `callee`: empty for an indirect call.
     static bool is_guest_call(const llvm::CallInst &call, std::string &callee) {
         if (!StackPointerAnalysis::is_guest_call(call)) return false;
-        if (is_named(call.getCalledFunction(), lift::runtime::kCallIndirect))
+        if (rt::is_call_to(call.getCalledFunction(), rt::kCallIndirect))
             callee.clear();
         else
             callee = call.getCalledFunction()->getName().str();
@@ -1707,9 +1626,8 @@ private:
                         std::string callee;
                         if (is_guest_call(*call, callee)) {
                             transfer_guest_call(*call, callee, cur);
-                        } else if (is_named(call->getCalledFunction(), lift::runtime::kReturnSite)) {
-                            auto *owner = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-                            if (owner && owner->getZExtValue() == entry_) return_point(cur);
+                        } else if (auto owner = rt::return_site_function(*call); owner && *owner == entry_) {
+                            return_point(cur);
                         }
                     } else if (const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
                         // A guest call right before `ret` is a tail call: the
@@ -1846,8 +1764,7 @@ private:
     static bool is_tail_call(const llvm::CallInst &call) {
         for (const llvm::Instruction *next = call.getNextNode(); next != nullptr; next = next->getNextNode()) {
             if (llvm::isa<llvm::ReturnInst>(next)) return true;
-            const auto *marker = llvm::dyn_cast<llvm::CallInst>(next);
-            if (marker == nullptr || !is_named(marker->getCalledFunction(), lift::runtime::kReturnSite)) return false;
+            if (!rt::is_return_site(*next)) return false;
         }
         return false;
     }
@@ -1982,7 +1899,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
         if (fn == nullptr || fn->isDeclaration()) continue;
         by_name[lift::function_name(entry)] = entry;
         std::vector<std::uint64_t> frame_fields;
-        if (auto fp = file.find(cc == CallingConv::Aapcs64 ? "x29" : "rbp")) frame_fields.push_back(layout.offset_of(*fp));
+        if (auto fp = file.frame_pointer()) frame_fields.push_back(layout.offset_of(*fp));
         local[entry] = Scanner(*fn, entry, layout, tracked, vectors, {ret, fret}, file.stack_pointer(), cc,
                                frame_fields, [&image](std::uint64_t a) { return image.is_mapped(a); },
                                callee_saved_registers(cc, file), scratch_registers(cc, file),
@@ -2064,7 +1981,8 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
     auto never_returns = [&](const std::string &name) {
         if (auto callee = by_name.find(name); callee != by_name.end())
             return program.functions().at(callee->second).noreturn;
-        return name.starts_with("import.") && discover::is_noreturn_import(name.substr(7));
+        if (auto imp = parse_import_name(name)) return discover::is_noreturn_import(*imp);
+        return false;
     };
     for (bool changed = true; changed;) {
         changed = false;
@@ -2263,7 +2181,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
         };
         for (const auto &[entry, facts] : local) {
             for (const LocalFacts::Call &call : facts.calls) {
-                if (!call.callee.starts_with("import.")) continue;
+                if (!parse_import_name(call.callee)) continue;
                 Evidence &e = evidence[call.callee];
                 std::map<std::uint32_t, RegState> given = call.set;
                 if (call.tail)
@@ -2292,9 +2210,9 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                 }
             }
             for (const std::string &name : facts.result_used)
-                if (name.starts_with("import.")) evidence[name].result_used = true;
+                if (parse_import_name(name)) evidence[name].result_used = true;
             for (const std::string &name : facts.result_pointer)
-                if (name.starts_with("import.")) evidence[name].result_pointer = true;
+                if (parse_import_name(name)) evidence[name].result_pointer = true;
         }
         for (const auto &[name, e] : evidence) {
             Signature sig;
@@ -2469,7 +2387,7 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                         // Imports are assumed to return an integer.
                         std::optional<std::uint32_t> r;
                         if (callee == by_name.end()) {
-                            if (from.starts_with("import.") && reg == ret) r = ret;
+                            if (parse_import_name(from) && reg == ret) r = ret;
                         } else {
                             r = returns[callee->second];
                         }
@@ -2600,7 +2518,7 @@ Result<llvm::Function *> emit_native_wrapper(llvm::Module &module, std::uint64_t
         return make_error(ErrorCode::InvalidArgument,
                           std::format("{} is not defined", lift::function_name(entry)));
     llvm::LLVMContext &ctx = module.getContext();
-    Arch arch = signature.cc == CallingConv::Aapcs64 ? Arch::AArch64 : Arch::X86_64;
+    Arch arch = arch::arch_of(signature.cc);
     const arch::RegisterFile &file = arch::RegisterFile::get(arch);
     lift::StateLayout layout(ctx, file);
 

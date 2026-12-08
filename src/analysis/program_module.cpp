@@ -30,7 +30,12 @@
 namespace taroo::analysis {
 
 std::string import_function_name(std::string_view import_name) {
-    return std::format("import.{}", import_name);
+    return std::format("{}{}", kImportPrefix, import_name);
+}
+
+std::optional<std::string_view> parse_import_name(std::string_view name) noexcept {
+    if (!name.starts_with(kImportPrefix)) return std::nullopt;
+    return name.substr(kImportPrefix.size());
 }
 
 namespace {
@@ -103,10 +108,10 @@ std::size_t resolve_indirect_calls(llvm::Module &module, const image::BinaryImag
     std::size_t rewritten = 0;
     for (llvm::CallInst *call : calls) {
         auto *load = llvm::dyn_cast<llvm::CallInst>(call->getArgOperand(2));
-        if (load == nullptr || load->getCalledFunction() == nullptr ||
-            load->getCalledFunction()->getName() != lift::runtime::read_name(64))
-            continue;
-        auto *slot = llvm::dyn_cast<llvm::ConstantInt>(load->getArgOperand(1));
+        if (load == nullptr) continue;
+        auto access = lift::runtime::match_scalar_access(*load);
+        if (!access || access->kind != lift::runtime::AccessKind::Read || access->scalar_bits != 64) continue;
+        auto *slot = llvm::dyn_cast<llvm::ConstantInt>(access->address);
         if (slot == nullptr) continue;
         std::string name;
         if (const image::Import *import = image.import_at_slot(slot->getZExtValue())) {

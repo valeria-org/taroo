@@ -17,6 +17,7 @@
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
 #include "taroo/discover/program.hpp"
 #include "taroo/image/loader.hpp"
@@ -896,13 +897,13 @@ struct MachineRunner {
                 m.write(addr, b, 8);
             };
 
-            const std::uint64_t sp = arch == Arch::X86_64 ? kStackTop - 8 : kStackTop;
+            const std::uint64_t sp = arch::abi_entry_sp(arch, kStackTop);
             set_reg(file.stack_pointer(), sp);
             if (arch == Arch::X86_64) {
                 if (auto mxcsr = file.find("mxcsr")) set_reg(*mxcsr, 0x1f80); // round-to-nearest, all masked
                 write_u64(sp, kSentinelRet);
-            } else {
-                if (auto lr = file.find("x30")) set_reg(*lr, kSentinelRet);
+            } else if (auto lr = file.link_register()) {
+                set_reg(*lr, kSentinelRet);
             }
             // Write pointer buffers into guest memory.
             for (const auto &[idx, buf] : inputs.buffers) {
@@ -1419,7 +1420,7 @@ Result<AnalysisDiffReport> run_analysis_difftest(const AnalysisDiffOptions &opti
                                 lift::StateBuffer state(state_layout);
                                 JitMemory mem;
                                 mem.attach(*img);
-                                const std::uint64_t sp = arch == Arch::X86_64 ? kStackTop - 8 : kStackTop;
+                                const std::uint64_t sp = arch::abi_entry_sp(arch, kStackTop);
                                 state.set64(file.stack_pointer(), sp);
                                 if (arch == Arch::X86_64) {
                                     if (auto mxcsr = file.find("mxcsr")) state.set64(*mxcsr, 0x1f80);
@@ -1430,8 +1431,8 @@ Result<AnalysisDiffReport> run_analysis_difftest(const AnalysisDiffOptions &opti
                                 };
                                 if (arch == Arch::X86_64) {
                                     write_mem64(sp, kSentinelRet);
-                                } else {
-                                    if (auto lr = file.find("x30")) state.set64(*lr, kSentinelRet);
+                                } else if (auto lr = file.link_register()) {
+                                    state.set64(*lr, kSentinelRet);
                                 }
                                 for (const auto &[idx, buf] : inputs.buffers) {
                                     const auto *bytes = reinterpret_cast<const std::uint8_t *>(buf.data());

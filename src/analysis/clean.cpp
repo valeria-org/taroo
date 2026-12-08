@@ -57,14 +57,6 @@ namespace {
 
 namespace rt = lift::runtime;
 
-// x86-64 `call` pushes an 8-byte return address; AArch64 keeps it in x30.
-constexpr std::uint64_t kX86ReturnAddressBytes = 8;
-// The Win64 home space: 32 bytes above the return address that every caller
-// reserves for the callee's four register arguments.
-constexpr std::uint64_t kWin64HomeSpace = 0x20;
-// A Win64 callee's first stack argument: above the return address and the
-// home space.
-constexpr std::uint64_t kWin64FirstStackArg = kX86ReturnAddressBytes + kWin64HomeSpace;
 // Win64 TEB: gs:[0x30] holds the TEB's own linear address. LLVM's x86
 // backend maps address space 256 to the GS segment.
 constexpr std::uint64_t kTebSelfOffset = 0x30;
@@ -80,37 +72,8 @@ constexpr int kMaxProvenanceDepth = 16;
 // Bytes scanned for a NUL-terminated string when naming data.
 constexpr std::size_t kMaxStringScan = 512;
 // Stack frames are kept 16-byte aligned (x86-64 and AArch64 ABIs).
-constexpr std::uint64_t kStackAlign = 16;
+constexpr std::uint64_t kStackAlign = arch::stack_alignment(CallingConv::SysV64);
 std::uint64_t align_stack(std::uint64_t bytes) { return (bytes + kStackAlign - 1) & ~(kStackAlign - 1); }
-
-std::vector<std::uint32_t> named(const arch::RegisterFile &file, std::initializer_list<std::string_view> names) {
-    std::vector<std::uint32_t> out;
-    for (std::string_view name : names)
-        if (auto reg = file.find(name)) out.push_back(*reg);
-    return out;
-}
-
-// Registers a call leaves undefined (the caller cannot rely on them).
-std::vector<std::uint32_t> volatile_registers(CallingConv cc, const arch::RegisterFile &file) {
-    switch (cc) {
-    case CallingConv::Win64:
-        return named(file, {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4",
-                            "zmm5"});
-    case CallingConv::SysV64:
-        return named(file, {"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "zmm0", "zmm1", "zmm2",
-                            "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12",
-                            "zmm13", "zmm14", "zmm15"});
-    case CallingConv::Aapcs64: {
-        std::vector<std::uint32_t> out;
-        for (int i = 0; i <= 18; ++i)
-            if (auto reg = file.find(std::format("x{}", i))) out.push_back(*reg);
-        for (int i : {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31})
-            if (auto reg = file.find(std::format("v{}", i))) out.push_back(*reg);
-        return out;
-    }
-    }
-    return {};
-}
 
 class Cleaner {
 public:
@@ -119,11 +82,12 @@ public:
         : ctx_(ctx), image_(program.image()), facts_(facts), options_(options),
           module_(module), file_(arch::RegisterFile::get(image_.arch())), layout_(ctx, file_),
           cc_(default_calling_convention(image_)), x86_(image_.arch() == Arch::X86_64) {
-        int_args_ = argument_registers(cc_, file_);
-        fp_args_ = float_argument_registers(cc_, file_);
-        ret_ = return_register(cc_, file_);
-        fret_ = float_return_register(cc_, file_);
-        volatile_ = volatile_registers(cc_, file_);
+        const arch::Abi &abi = arch::Abi::get(cc_);
+        int_args_ = abi.int_args;
+        fp_args_ = abi.float_args;
+        ret_ = abi.int_return;
+        fret_ = abi.float_return;
+        volatile_ = abi.volatile_regs;
         // Image addresses are told apart from small integers only when the
         // image sits away from zero (not an ELF shared object at base 0).
         std::uint64_t low = ~0ull;
@@ -189,12 +153,12 @@ private:
     // by run(), so the native entries can take the names).
     void index_bodies() {
         for (llvm::Function &fn : module_) {
-            std::uint64_t entry = 0;
-            if (fn.isDeclaration() || !fn.getName().starts_with("sub_") ||
-                fn.getName().drop_front(4).getAsInteger(16, entry))
-                continue;
-            bodies_[entry] = &fn;
-            body_entry_[&fn] = entry;
+            if (fn.isDeclaration()) continue;
+            llvm::StringRef raw = fn.getName();
+            auto entry = lift::parse_function_name(std::string_view(raw.data(), raw.size()));
+            if (!entry) continue;
+            bodies_[*entry] = &fn;
+            body_entry_[&fn] = *entry;
         }
     }
 
@@ -663,8 +627,7 @@ private:
                     if (llvm::isa<llvm::SwitchInst>(inst)) continue;
                     auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
                     if (call && call->getCalledFunction() && call->getCalledFunction()->isIntrinsic()) continue;
-                    bool access = call && call->getCalledFunction() &&
-                                  call->getCalledFunction()->getName().starts_with("__taroo_");
+                    bool access = rt::is_runtime_call(inst);
                     for (llvm::Use &use : inst.operands()) {
                         auto *c = llvm::dyn_cast<llvm::ConstantInt>(use.get());
                         if (c == nullptr || c->getBitWidth() != 64 || keep.contains(&use)) continue;
@@ -766,7 +729,7 @@ private:
             registers.push_back(p);
         }
         // Stack slots are 8 bytes each.
-        std::int64_t next = static_cast<std::int64_t>(kWin64FirstStackArg);
+        std::int64_t next = first_stack_param_offset(cc_);
         for (const Param &p : stack) next = std::max(next, *p.stack_offset + 8);
         for (; next <= sig.variadic_stack_top; next += 8) {
             Param p;
@@ -782,15 +745,14 @@ private:
     // Stack bytes a native entry reserves above its entry stack pointer:
     // the return address (x86-64), home space (Win64), stack parameters.
     std::uint64_t above_entry(const Signature &sig) const {
-        std::uint64_t top = return_address_bytes();
-        if (cc_ == CallingConv::Win64) top = kWin64FirstStackArg;
+        std::uint64_t top = static_cast<std::uint64_t>(first_stack_param_offset(cc_));
         for (const Param &p : sig.params)
             if (p.stack_offset) top = std::max<std::uint64_t>(top, static_cast<std::uint64_t>(*p.stack_offset) + 8);
         return top;
     }
 
     // Bytes a call pushes for the return address (0 when it goes in a register).
-    std::uint64_t return_address_bytes() const { return x86_ ? kX86ReturnAddressBytes : 0; }
+    std::uint64_t return_address_bytes() const { return static_cast<std::uint64_t>(arch::return_address_bytes(cc_)); }
     // A function's frame below its entry stack pointer (FunctionFacts::frame_bytes, never negative).
     static std::uint64_t frame_of(const FunctionFacts &f) {
         return static_cast<std::uint64_t>(std::max<std::int64_t>(f.frame_bytes, 0));
@@ -814,10 +776,9 @@ private:
     // Stack bytes below `entry`'s own frame used by the state-passing
     // callees it reaches; see analysis::state_callee_stack.
     std::uint64_t state_callee_stack(std::uint64_t entry) {
-        const std::uint64_t home = cc_ == CallingConv::Win64 ? kWin64HomeSpace : 0;
         return analysis::state_callee_stack(
             facts_, entry, [this](std::uint64_t callee) { return stays_state_passing(callee); },
-            return_address_bytes() + home, callee_stack_);
+            static_cast<std::uint64_t>(first_stack_param_offset(cc_)), callee_stack_);
     }
 
     // The native entry `native` of `entry`:
@@ -899,7 +860,7 @@ private:
     // pops (x86-64; AArch64 returns through x30 and leaves SP alone).
     void pop_return_address(llvm::IRBuilderBase &b, llvm::Value *state, llvm::Value *sp) {
         if (!x86_) return;
-        b.CreateStore(b.CreateAdd(sp, b.getInt64(kX86ReturnAddressBytes)),
+        b.CreateStore(b.CreateAdd(sp, b.getInt64(return_address_bytes())),
                       layout_.pointer(b, state, file_.stack_pointer()));
     }
 
@@ -981,8 +942,7 @@ private:
                 auto native = natives_.find(entry);
                 if (native == natives_.end() || !conforming_[entry]) continue; // stays state-passing
                 rewrite_call(call, native_sigs_.at(entry), native->second);
-            } else if (name.starts_with("import.")) {
-                std::string import = name.drop_front(7).str();
+            } else if (auto import = parse_import_name(std::string_view(name.data(), name.size()))) {
                 Signature sig = default_signature();
                 if (auto it = facts_.import_signatures.find(name.str()); it != facts_.import_signatures.end())
                     sig = it->second;
@@ -997,9 +957,9 @@ private:
                 if (cc_ == CallingConv::Win64 && !sig.variadic) pad_register_params(sig);
                 llvm::FunctionType *type = native_type(sig);
                 if (sig.variadic) type = llvm::FunctionType::get(type->getReturnType(), type->params(), true);
-                llvm::FunctionCallee target = module_.getOrInsertFunction(import, type);
+                llvm::FunctionCallee target = module_.getOrInsertFunction(std::string(*import), type);
                 rewrite_call(call, sig, target);
-            } else if (name == call_indirect) {
+            } else if (rt::is_call_to(callee, rt::kCallIndirect)) {
                 rewrite_indirect(call);
             }
         }
@@ -1088,7 +1048,7 @@ private:
                 ob.CreateStore(icall_->getArg(static_cast<unsigned>(2 + i)),
                                ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, i));
             llvm::Value *stack_args =
-                ob.CreateIntToPtr(ob.CreateAdd(sp, ob.getInt64(kWin64FirstStackArg)), ptr_type());
+                ob.CreateIntToPtr(ob.CreateAdd(sp, ob.getInt64(first_stack_param_offset(cc_))), ptr_type());
             value = ob.CreateCall(foreign_call(), {ob.CreateIntToPtr(target, ptr_type()), regs, stack_args});
             fvalue = ob.CreateLoad(i64(), ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, kForeignArgRegs));
         } else {
@@ -1178,7 +1138,7 @@ private:
         llvm::Value *mem = call->getArgOperand(1);
         if (x86_) {
             llvm::Value *field = layout_.pointer(b, state, file_.stack_pointer());
-            b.CreateStore(b.CreateAdd(b.CreateLoad(i64(), field), b.getInt64(kX86ReturnAddressBytes)), field);
+            b.CreateStore(b.CreateAdd(b.CreateLoad(i64(), field), b.getInt64(return_address_bytes())), field);
         }
         if (!call->getType()->isVoidTy()) call->replaceAllUsesWith(mem);
         call->eraseFromParent();
@@ -1269,27 +1229,15 @@ private:
         return b.CreateGEP(b.getInt8Ty(), base, offset);
     }
 
-    // Every direct call in the module whose callee's name starts with one of
-    // `prefixes`, in module order.
-    std::vector<llvm::CallInst *> calls_named(std::initializer_list<std::string_view> prefixes) {
-        std::vector<llvm::CallInst *> out;
-        for (llvm::Function &fn : module_)
-            for (llvm::BasicBlock &block : fn)
-                for (llvm::Instruction &inst : block)
-                    if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
-                        if (llvm::Function *callee = call->getCalledFunction())
-                            if (std::ranges::any_of(prefixes, [&](std::string_view prefix) {
-                                    return callee->getName().starts_with(prefix);
-                                }))
-                                out.push_back(call);
-        return out;
-    }
-
     // The guest memory accesses (__taroo_read_*/write_*, read/write_bytes)
     // become loads, stores and memcpys at host(address); the taroo.ptr
     // placeholders become the host pointer of their guest value.
     void lower_memory() {
-        std::vector<llvm::CallInst *> accesses = calls_named({"__taroo_read", "__taroo_write"});
+        std::vector<llvm::CallInst *> accesses;
+        for (llvm::Function &fn : module_)
+            for (llvm::BasicBlock &block : fn)
+                for (llvm::Instruction &inst : block)
+                    if (rt::match_memory_access(inst)) accesses.push_back(llvm::cast<llvm::CallInst>(&inst));
         if (to_ptr_ != nullptr) {
             std::vector<llvm::CallInst *> conversions;
             for (llvm::User *user : to_ptr_->users())
@@ -1302,23 +1250,27 @@ private:
             to_ptr_->eraseFromParent();
             to_ptr_ = nullptr;
         }
-        const std::string read_bytes(rt::kReadBytes), write_bytes(rt::kWriteBytes);
         for (llvm::CallInst *call : accesses) {
+            auto access = rt::match_memory_access(*call);
             llvm::IRBuilder<> b(call);
-            llvm::StringRef name = call->getCalledFunction()->getName();
-            llvm::Value *address = call->getArgOperand(1);
-            if (name == read_bytes) {
-                // (mem, address, buffer, size): guest → buffer
-                b.CreateMemCpy(call->getArgOperand(2), llvm::MaybeAlign(1), host(b, address), llvm::MaybeAlign(1),
-                               call->getArgOperand(3));
-            } else if (name == write_bytes) {
-                b.CreateMemCpy(host(b, address), llvm::MaybeAlign(1), call->getArgOperand(2), llvm::MaybeAlign(1),
-                               call->getArgOperand(3));
-            } else if (name.starts_with("__taroo_read_")) {
+            llvm::Value *address = call->getArgOperand(rt::kAddressArg);
+            switch (access->kind) {
+            case rt::AccessKind::ReadBytes:
+                b.CreateMemCpy(call->getArgOperand(rt::kBufferArg), llvm::MaybeAlign(1), host(b, address),
+                               llvm::MaybeAlign(1), call->getArgOperand(rt::kLengthArg));
+                break;
+            case rt::AccessKind::WriteBytes:
+                b.CreateMemCpy(host(b, address), llvm::MaybeAlign(1), call->getArgOperand(rt::kBufferArg),
+                               llvm::MaybeAlign(1), call->getArgOperand(rt::kLengthArg));
+                break;
+            case rt::AccessKind::Read: {
                 llvm::Value *value = b.CreateAlignedLoad(call->getType(), host(b, address), llvm::MaybeAlign(1));
                 call->replaceAllUsesWith(value);
-            } else {
-                b.CreateAlignedStore(call->getArgOperand(2), host(b, address), llvm::MaybeAlign(1));
+                break;
+            }
+            case rt::AccessKind::Write:
+                b.CreateAlignedStore(call->getArgOperand(rt::kValueArg), host(b, address), llvm::MaybeAlign(1));
+                break;
             }
             call->eraseFromParent();
         }
@@ -1327,7 +1279,12 @@ private:
     // The runtime calls left: faults trap, environment reads take their
     // fallback, nothing unwinds, the block budget never runs out.
     void lower_leftovers() {
-        for (llvm::CallInst *call : calls_named({"__taroo_"})) {
+        std::vector<llvm::CallInst *> runtime_calls;
+        for (llvm::Function &fn : module_)
+            for (llvm::BasicBlock &block : fn)
+                for (llvm::Instruction &inst : block)
+                    if (rt::is_runtime_call(inst)) runtime_calls.push_back(llvm::cast<llvm::CallInst>(&inst));
+        for (llvm::CallInst *call : runtime_calls) {
             std::string_view name(call->getCalledFunction()->getName());
             llvm::IRBuilder<> b(call);
             if (name == rt::kFault || name == rt::kStop) {

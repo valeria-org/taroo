@@ -1,5 +1,8 @@
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
+#include "taroo/lift/function.hpp"
 #include "taroo/lift/module.hpp"
+#include "taroo/lift/runtime.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/sem/registers.hpp"
 
@@ -289,4 +292,97 @@ TEST(StateLayout, AArch64ScalarFpWriteZeroExtends) {
     expected[0] = 0xcafef00dull;
     EXPECT_EQ(buffer.get(v0), expected);
     EXPECT_EQ(buffer.get64(x1), 0xcafef00dull);
+}
+
+// ─── calling-convention tables & runtime IR matchers ───────────────────────
+
+TEST(Abi, CallingConventionTablesAreConsistent) {
+    using arch::Abi;
+    using arch::CallingConv;
+
+    const Abi &win64 = Abi::get(CallingConv::Win64);
+    EXPECT_EQ(win64.arch, Arch::X86_64);
+    EXPECT_TRUE(win64.positional_args);
+    EXPECT_EQ(arch::return_address_bytes(CallingConv::Win64), 8);
+    EXPECT_EQ(arch::home_space_bytes(CallingConv::Win64), 32);
+    EXPECT_EQ(arch::first_stack_param_offset(CallingConv::Win64), 40);
+    EXPECT_EQ(win64.int_args.size(), 4u);
+    EXPECT_EQ(win64.float_args.size(), 4u);
+    EXPECT_EQ(win64.callee_saved_vectors.size(), 10u);
+    EXPECT_EQ(win64.volatile_vectors.size(), 22u); // zmm0..5 + zmm16..31
+    EXPECT_EQ(win64.volatile_flags.size(), 6u);    // excludes DF
+    EXPECT_EQ(win64.frame_pointer, reg(x86(), "rbp"));
+
+    const Abi &sysv = Abi::get(CallingConv::SysV64);
+    EXPECT_EQ(sysv.arch, Arch::X86_64);
+    EXPECT_FALSE(sysv.positional_args);
+    EXPECT_EQ(arch::first_stack_param_offset(CallingConv::SysV64), 8);
+    EXPECT_EQ(sysv.int_args.size(), 6u);
+    EXPECT_EQ(sysv.float_args.size(), 8u);
+    EXPECT_TRUE(sysv.callee_saved_vectors.empty());
+    EXPECT_EQ(sysv.volatile_vectors.size(), 32u);
+
+    const Abi &aapcs = Abi::get(CallingConv::Aapcs64);
+    EXPECT_EQ(aapcs.arch, Arch::AArch64);
+    EXPECT_EQ(arch::return_address_bytes(CallingConv::Aapcs64), 0);
+    EXPECT_EQ(arch::first_stack_param_offset(CallingConv::Aapcs64), 0);
+    EXPECT_EQ(aapcs.int_args.size(), 8u);
+    EXPECT_EQ(aapcs.float_args.size(), 8u);
+    EXPECT_EQ(aapcs.callee_saved_vectors.size(), 8u);
+    EXPECT_EQ(aapcs.volatile_vectors.size(), 24u); // v0..7 + v16..31
+    EXPECT_EQ(aapcs.frame_pointer, reg(a64(), "x29"));
+    EXPECT_EQ(aapcs.link_register, reg(a64(), "x30"));
+    EXPECT_EQ(aapcs.volatile_flags.size(), 4u);
+}
+
+TEST(RuntimeMatchers, ClassifyMemoryAndMarkers) {
+    namespace rt = lift::runtime;
+    llvm::LLVMContext ctx;
+    llvm::Module mod("matcher_test", ctx);
+    llvm::Type *ptr = llvm::PointerType::getUnqual(ctx);
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr, ptr}, false),
+                                      llvm::Function::ExternalLinkage, "sub_1000", mod);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+    llvm::Value *state = fn->getArg(0);
+    llvm::Value *mem = fn->getArg(1);
+    llvm::Value *addr = b.getInt64(0x2000);
+    llvm::Value *buf = b.CreateAlloca(b.getInt64Ty());
+
+    auto *r32 = b.CreateCall(rt::read(mod, 32), {mem, addr});
+    auto *w16 = b.CreateCall(rt::write(mod, 16), {mem, addr, b.getInt16(0x1234)});
+    auto *rb = b.CreateCall(rt::read_bytes(mod), {mem, addr, buf, b.getInt64(16)});
+    auto *wb = b.CreateCall(rt::write_bytes(mod), {mem, addr, buf, b.getInt64(32)});
+    auto *rs = b.CreateCall(rt::return_site(mod), {state, b.getInt64(0x1000), b.getInt64(0x1020)});
+    b.CreateRetVoid();
+
+    auto m_r32 = rt::match_scalar_access(*r32);
+    ASSERT_TRUE(m_r32);
+    EXPECT_TRUE(m_r32->is_read() && m_r32->is_scalar());
+    EXPECT_EQ(m_r32->scalar_bits, 32u);
+    EXPECT_EQ(m_r32->bytes, 4u);
+    EXPECT_EQ(m_r32->address, addr);
+
+    auto m_w16 = rt::match_scalar_access(*w16);
+    ASSERT_TRUE(m_w16);
+    EXPECT_TRUE(m_w16->is_write() && m_w16->is_scalar());
+    EXPECT_EQ(m_w16->scalar_bits, 16u);
+    EXPECT_EQ(m_w16->bytes, 2u);
+    EXPECT_NE(m_w16->value, nullptr);
+
+    EXPECT_FALSE(rt::match_scalar_access(*rb));
+    auto m_rb = rt::match_memory_access(*rb);
+    ASSERT_TRUE(m_rb);
+    EXPECT_TRUE(m_rb->is_read() && m_rb->is_bytes());
+    EXPECT_EQ(m_rb->bytes, 16u);
+    EXPECT_EQ(m_rb->buffer, buf);
+
+    auto m_wb = rt::match_memory_access(*wb);
+    ASSERT_TRUE(m_wb);
+    EXPECT_TRUE(m_wb->is_write() && m_wb->is_bytes());
+    EXPECT_EQ(m_wb->bytes, 32u);
+
+    EXPECT_TRUE(rt::is_return_site(*rs));
+    EXPECT_EQ(rt::return_site_function(*rs), 0x1000ull);
+    EXPECT_EQ(lift::parse_function_name("sub_1000"), 0x1000ull);
+    EXPECT_FALSE(lift::parse_function_name("sub_xyz"));
 }

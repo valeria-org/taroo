@@ -29,6 +29,7 @@ std::uint32_t RegisterFile::add(std::string name, RegRole role, std::uint32_t ci
 void RegisterFile::finalize() {
     by_key_.clear();
     flags_.clear();
+    frame_pointer_.reset();
     link_register_.reset();
     for (std::uint32_t i = 0; i < registers_.size(); ++i) {
         const Register &reg = registers_[i];
@@ -36,6 +37,7 @@ void RegisterFile::finalize() {
         if (reg.cls == RegClass::Flag) flags_.push_back(i);
         if (reg.cls == RegClass::ProgramCounter) program_counter_ = i;
         if (reg.name == "rsp" || reg.name == "sp") stack_pointer_ = i;
+        if (reg.name == "rbp" || reg.name == "x29") frame_pointer_ = i;
         if (arch_ == Arch::AArch64 && reg.name == "x30") link_register_ = i;
     }
     std::ranges::sort(by_key_, {}, &std::pair<RegKey, std::uint32_t>::first);

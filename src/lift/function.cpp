@@ -22,6 +22,7 @@
 
 #include "taroo/lift/function.hpp"
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/translator.hpp"
 #include "taroo/sem/registers.hpp"
@@ -31,13 +32,23 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
+#include <charconv>
 #include <format>
 #include <map>
 #include <set>
 
 namespace taroo::lift {
 
-std::string function_name(std::uint64_t address) { return std::format("sub_{:x}", address); }
+std::string function_name(std::uint64_t address) { return std::format("{}{:x}", kFunctionPrefix, address); }
+
+std::optional<std::uint64_t> parse_function_name(std::string_view name) noexcept {
+    if (!name.starts_with(kFunctionPrefix)) return std::nullopt;
+    name.remove_prefix(kFunctionPrefix.size());
+    std::uint64_t address = 0;
+    auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), address, 16);
+    if (name.empty() || ec != std::errc{} || end != name.data() + name.size()) return std::nullopt;
+    return address;
+}
 
 namespace {
 
@@ -184,8 +195,7 @@ private:
     }
 
     bool is_abi_dead_flag(std::uint32_t reg) const {
-        const arch::Register &r = file_.at(reg);
-        return r.cls == arch::RegClass::Flag && r.name != "df";
+        return arch::is_abi_volatile_flag(file_, reg);
     }
 
     // Writes the local State back. At call and return boundaries the ABI

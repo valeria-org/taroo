@@ -121,15 +121,10 @@ struct Slice {
 // Whether `call` is the lifter's guest-memory read helper; `bits` receives
 // its width.
 bool is_guest_read(const llvm::CallInst *call, unsigned *bits) {
-    const llvm::Function *callee = call->getCalledFunction();
-    if (callee == nullptr) return false;
-    llvm::StringRef name = callee->getName();
-    for (unsigned n : {8u, 16u, 32u, 64u})
-        if (name == lift::runtime::read_name(n)) {
-            if (bits) *bits = n;
-            return true;
-        }
-    return false;
+    auto access = lift::runtime::match_scalar_access(*call);
+    if (!access || access->kind != lift::runtime::AccessKind::Read) return false;
+    if (bits) *bits = access->scalar_bits;
+    return true;
 }
 
 // Follows `v` backwards through side-effect-free computation and guest reads

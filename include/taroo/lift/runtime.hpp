@@ -50,15 +50,26 @@
 //        the promoted local State, which only holds the registers the
 //        function's own nodes touch
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace llvm {
+class CallInst;
+class Function;
 class FunctionCallee;
+class Instruction;
 class Module;
+class Value;
 } // namespace llvm
 
 namespace taroo::lift::runtime {
+
+inline constexpr std::string_view kPrefix = "__taroo_";
+inline constexpr std::string_view kReadPrefix = "__taroo_read_";
+inline constexpr std::string_view kWritePrefix = "__taroo_write_";
+inline constexpr std::string_view kOpaqueOpPrefix = "__taroo_op.";
 
 inline constexpr std::string_view kReadBytes = "__taroo_read";
 inline constexpr std::string_view kWriteBytes = "__taroo_write";
@@ -75,6 +86,16 @@ inline constexpr std::string_view kUnwind = "__taroo_unwind";
 inline constexpr std::string_view kJumpSite = "__taroo_jump_site";
 inline constexpr std::string_view kReturnSite = "__taroo_return_site";
 
+// Argument indices for memory-access runtime calls:
+//   scalar read:       (mem, address)
+//   scalar write:      (mem, address, value)
+//   byte read / write: (mem, address, buffer, length)
+inline constexpr unsigned kMemArg = 0;
+inline constexpr unsigned kAddressArg = 1;
+inline constexpr unsigned kValueArg = 2;
+inline constexpr unsigned kBufferArg = 2;
+inline constexpr unsigned kLengthArg = 3;
+
 // "__taroo_read_32" etc.
 std::string read_name(unsigned bits);
 std::string write_name(unsigned bits);
@@ -82,6 +103,44 @@ std::string write_name(unsigned bits);
 // Whether __taroo_read_<bits> / __taroo_write_<bits> exist (8, 16, 32, 64);
 // other widths go through the byte-buffer __taroo_read / __taroo_write.
 bool has_scalar_access(unsigned bits) noexcept;
+
+// Zero-allocation IR call predicates.
+bool is_call_to(const llvm::Function *callee, std::string_view name) noexcept;
+bool is_call_to(const llvm::Instruction &inst, std::string_view name) noexcept;
+bool is_runtime_call(const llvm::Function *callee) noexcept;
+bool is_runtime_call(const llvm::Instruction &inst) noexcept;
+bool is_opaque_op(const llvm::Function *callee) noexcept;
+std::optional<std::string_view> opaque_op_name(const llvm::Function *callee) noexcept;
+
+// Guest memory access classification shared by analysis, discover, and devirt.
+enum class AccessKind : std::uint8_t { Read, Write, ReadBytes, WriteBytes };
+
+struct MemoryAccess {
+    AccessKind kind = AccessKind::Read;
+    unsigned scalar_bits = 0;           // 8/16/32/64 for Read/Write; 0 for ReadBytes/WriteBytes
+    std::optional<std::uint64_t> bytes; // scalar_bits / 8, or constant length; nullopt if dynamic
+    const llvm::Value *address = nullptr;
+    const llvm::Value *value = nullptr;  // Write only (arg 2)
+    const llvm::Value *buffer = nullptr; // ReadBytes/WriteBytes only (arg 2)
+    const llvm::Value *length = nullptr; // ReadBytes/WriteBytes only (arg 3)
+
+    bool is_read() const noexcept { return kind == AccessKind::Read || kind == AccessKind::ReadBytes; }
+    bool is_write() const noexcept { return kind == AccessKind::Write || kind == AccessKind::WriteBytes; }
+    bool is_scalar() const noexcept { return kind == AccessKind::Read || kind == AccessKind::Write; }
+    bool is_bytes() const noexcept { return kind == AccessKind::ReadBytes || kind == AccessKind::WriteBytes; }
+};
+
+// Matches scalar (__taroo_read_<N> / __taroo_write_<N>) and byte-buffer
+// (__taroo_read / __taroo_write) guest memory calls, validating arity without
+// heap allocations.
+std::optional<MemoryAccess> match_memory_access(const llvm::Instruction &inst) noexcept;
+
+// Matches scalar-only (__taroo_read_<N> / __taroo_write_<N>) guest memory calls.
+std::optional<MemoryAccess> match_scalar_access(const llvm::Instruction &inst) noexcept;
+
+// Matches `__taroo_return_site(state, function, pc)`.
+bool is_return_site(const llvm::Instruction &inst) noexcept;
+std::optional<std::uint64_t> return_site_function(const llvm::Instruction &inst) noexcept;
 
 // Declarations of the functions above in `module` (created on first use,
 // with their attributes).

@@ -14,6 +14,7 @@
 
 #include "taroo/testing/jit_runtime.hpp"
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
 #include "taroo/discover/jump_tables.hpp"
 #include "taroo/image/image.hpp"
@@ -476,8 +477,7 @@ private:
             const arch::Register &reg = file_.at(i);
             // With the ABI assumption, status flags are dead at calls and
             // returns and deliberately not written back.
-            if (options_.abi_flags_dead && at_boundary && reg.cls == arch::RegClass::Flag &&
-                reg.name != "df")
+            if (options_.abi_flags_dead && at_boundary && arch::is_abi_volatile_flag(file_, i))
                 continue;
             std::vector<std::uint64_t> expected;
             try {

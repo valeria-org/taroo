@@ -93,29 +93,6 @@ std::vector<StringInfo> find_strings(const image::BinaryImage &image, std::size_
 
 namespace {
 
-bool is_runtime(const llvm::CallInst &call, std::string_view name) {
-    const llvm::Function *fn = call.getCalledFunction();
-    return fn != nullptr && fn->getName() == llvm::StringRef(name.data(), name.size());
-}
-
-// A guest memory access runtime call: its width in bits (0 for a byte copy
-// of unknown length), and in `write` whether it writes.
-std::optional<unsigned> access_bits(const llvm::CallInst &call, bool *write) {
-    const llvm::Function *fn = call.getCalledFunction();
-    if (fn == nullptr) return std::nullopt;
-    for (unsigned n : {8u, 16u, 32u, 64u}) {
-        if (fn->getName() == lift::runtime::read_name(n)) return *write = false, n;
-        if (fn->getName() == lift::runtime::write_name(n)) return *write = true, n;
-    }
-    if (is_runtime(call, lift::runtime::kReadBytes) || is_runtime(call, lift::runtime::kWriteBytes)) {
-        *write = is_runtime(call, lift::runtime::kWriteBytes);
-        if (auto *size = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3)))
-            return static_cast<unsigned>(size->getZExtValue() * 8);
-        return 0u;
-    }
-    return std::nullopt;
-}
-
 // One lifted function's IR facts: its stack-pointer delta, frame depth and
 // stack slots, memory xrefs at constant addresses, import calls, and
 // constants that are image addresses.
@@ -157,26 +134,26 @@ private:
 
     void scan_call(const llvm::CallInst &call, FunctionFacts &facts) {
         std::uint64_t pc = lift::guest_pc(call).value_or(0);
-        bool write = false;
-        if (auto bits = access_bits(call, &write)) {
-            const llvm::Value *address = call.getArgOperand(1);
-            if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(address)) {
-                facts.xrefs.push_back({pc, c->getZExtValue(), write ? XrefKind::Write : XrefKind::Read,
-                                       static_cast<std::uint16_t>(*bits), {}});
-            } else if (SpValue sp = sp_.offset(address); sp.is_const()) {
+        if (auto access = lift::runtime::match_memory_access(call)) {
+            const bool write = access->is_write();
+            const std::uint16_t bits = static_cast<std::uint16_t>(access->bytes ? *access->bytes * 8 : 0);
+            if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(access->address)) {
+                facts.xrefs.push_back({pc, c->getZExtValue(), write ? XrefKind::Write : XrefKind::Read, bits, {}});
+            } else if (SpValue sp = sp_.offset(access->address); sp.is_const()) {
                 frame(sp, facts);
                 auto &slot = facts.stack_slots[sp.value];
-                slot.bits = std::max<std::uint16_t>(slot.bits, static_cast<std::uint16_t>(*bits));
+                slot.bits = std::max<std::uint16_t>(slot.bits, bits);
                 (write ? slot.writes : slot.reads)++;
             }
             // A value written to memory can itself be an address reference.
-            if (write && call.arg_size() > 2) address_reference(call.getArgOperand(2), call, facts);
+            if (write && access->value != nullptr) address_reference(access->value, call, facts);
+            else if (write && access->buffer != nullptr) address_reference(access->buffer, call, facts);
             return;
         }
         const llvm::Function *callee = call.getCalledFunction();
         if (callee == nullptr) return;
         llvm::StringRef name = callee->getName();
-        if (name.starts_with("import.")) {
+        if (parse_import_name(std::string_view(name.data(), name.size()))) {
             facts.imports.insert(name.str());
             facts.xrefs.push_back({pc, 0, XrefKind::Call, 0, name.str()});
         }
@@ -317,8 +294,7 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
     const CallingConv cc = default_calling_convention(image);
     // Frame pointers, so frame-pointer-relative slots resolve too.
     std::vector<std::uint64_t> frame_fields;
-    if (auto fp = file.find(image.arch() == Arch::AArch64 ? "x29" : "rbp"))
-        frame_fields.push_back(layout.offset_of(*fp));
+    if (auto fp = file.frame_pointer()) frame_fields.push_back(layout.offset_of(*fp));
     ProgramFacts out;
     out.strings = find_strings(image);
 
@@ -346,8 +322,7 @@ ProgramFacts analyze(const discover::Program &program, const llvm::Module &modul
         if (auto it = out.functions.find(entry); it != out.functions.end()) add_signature_facts(sig, file, it->second);
     recognize_helpers(program, out);
     for (const auto &[name, sig] : out.import_signatures) {
-        std::string_view plain = name;
-        if (plain.starts_with("import.")) plain.remove_prefix(7);
+        std::string_view plain = parse_import_name(name).value_or(name);
         out.import_prototypes[name] = format_signature(sig, plain, file);
     }
     return out;

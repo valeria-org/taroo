@@ -106,7 +106,9 @@ struct FunctionOptions {
 inline constexpr const char *kExitMetadata = "taroo.exit";
 
 // "sub_140001000"
+inline constexpr std::string_view kFunctionPrefix = "sub_";
 std::string function_name(std::uint64_t address);
+std::optional<std::uint64_t> parse_function_name(std::string_view name) noexcept;
 
 // Translates `function` into `module`, defining `name` (function_name of the
 // entry address by default); an existing declaration of that name is filled

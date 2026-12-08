@@ -8,6 +8,8 @@
 
 #include "taroo/analysis/stack_pointer.hpp"
 
+#include "taroo/analysis/program_module.hpp"
+#include "taroo/lift/function.hpp"
 #include "taroo/lift/runtime.hpp"
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -41,13 +43,6 @@ namespace {
 constexpr int kMaxOffsetDepth = 32;
 constexpr int kMaxPreservesDepth = 8;
 constexpr int kMaxRounds = 64;
-
-// Whether `inst` calls the function named `name`.
-bool calls(const llvm::Instruction &inst, std::string_view name) {
-    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-    return call != nullptr && call->getCalledFunction() != nullptr &&
-           call->getCalledFunction()->getName() == llvm::StringRef(name.data(), name.size());
-}
 
 // Bytes [begin, end) of the State, as offsets from the State pointer; the
 // default is the whole State (a write at an unknown offset).
@@ -132,9 +127,10 @@ std::int64_t field_bytes(const llvm::Function &fn, std::uint64_t field, const ll
 bool StackPointerAnalysis::is_guest_call(const llvm::Instruction &inst) {
     const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
     if (call == nullptr || call->getCalledFunction() == nullptr) return false;
-    llvm::StringRef name = call->getCalledFunction()->getName();
-    return name.starts_with("sub_") || name.starts_with("import.") ||
-           calls(inst, lift::runtime::kCallIndirect);
+    llvm::StringRef raw = call->getCalledFunction()->getName();
+    std::string_view name(raw.data(), raw.size());
+    return name.starts_with(lift::kFunctionPrefix) || parse_import_name(name).has_value() ||
+           lift::runtime::is_call_to(call->getCalledFunction(), lift::runtime::kCallIndirect);
 }
 
 StackPointerAnalysis::StackPointerAnalysis(const llvm::Function &fn, std::uint64_t entry,
@@ -320,11 +316,9 @@ void StackPointerAnalysis::compute() {
                     // Callees pop the return address; frame registers are
                     // callee-saved.
                     cur[0] = cur[0].plus(callee_adjust_);
-                } else if (calls(inst, lift::runtime::kReturnSite)) {
-                    const auto *call = llvm::cast<llvm::CallInst>(&inst);
+                } else if (auto owner = lift::runtime::return_site_function(inst)) {
                     // Only this function's own returns (not inlined callees').
-                    auto *owner = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
-                    if (owner != nullptr && owner->getZExtValue() == entry_) returns_[call] = cur[0];
+                    if (*owner == entry_) returns_[llvm::cast<llvm::CallInst>(&inst)] = cur[0];
                 }
             }
             for (const llvm::BasicBlock *succ : llvm::successors(block)) {

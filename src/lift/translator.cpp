@@ -502,7 +502,7 @@ struct FragmentTranslator::Impl {
         if (!touches_memory) contract += "n";
         if (!is_volatile) contract += "p";
         if (will_return) contract += "w";
-        std::string name = std::format("__taroo_op.{}{}{}{}", node.op_name(), signature,
+        std::string name = std::format("{}{}{}{}", runtime::kOpaqueOpPrefix, node.op_name(), signature,
                                        contract.empty() ? "" : ".", contract);
         if (llvm::Function *existing = module.getFunction(name)) return existing;
 

@@ -139,6 +139,7 @@ public:
     // Indices of well-known registers, found by finalize().
     std::uint32_t stack_pointer() const noexcept { return stack_pointer_; }
     std::uint32_t program_counter() const noexcept { return program_counter_; }
+    std::optional<std::uint32_t> frame_pointer() const noexcept { return frame_pointer_; }
     std::optional<std::uint32_t> link_register() const noexcept { return link_register_; }
     std::span<const std::uint32_t> flags() const noexcept { return flags_; }
 
@@ -161,6 +162,7 @@ private:
     std::optional<RegKey> zero_register_;
     std::uint32_t stack_pointer_ = 0;
     std::uint32_t program_counter_ = 0;
+    std::optional<std::uint32_t> frame_pointer_;
     std::optional<std::uint32_t> link_register_;
 };
 

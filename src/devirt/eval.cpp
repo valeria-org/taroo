@@ -18,7 +18,9 @@
 #include "provenance.hpp"
 #include "native_entry.hpp"
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
+#include "taroo/lift/runtime.hpp"
 #include "symbolic.hpp"
 
 #include <llvm/IR/Constants.h>
@@ -1197,8 +1199,7 @@ private:
         // These are reads of concrete machine bits in the evaluator's model.
         if (llvm::isa<llvm::LoadInst>(inst)) return true;
         if (const auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
-            if (const auto *callee = call->getCalledFunction(); callee &&
-                callee->getName().starts_with("__taroo_read_")) return true;
+            if (auto access = lift::runtime::match_scalar_access(*call); access && access->is_read()) return true;
             if (const auto *intr = llvm::dyn_cast<llvm::IntrinsicInst>(call)) {
                 switch (intr->getIntrinsicID()) {
                 case llvm::Intrinsic::umin: case llvm::Intrinsic::umax:
@@ -1669,31 +1670,34 @@ private:
                  read_only.contains(import.name))
             kind = Kind::ReadOnlyResult;
         else return false;
+        const arch::Abi &abi = arch::Abi::get(arch::CallingConv::Win64);
         const auto &file = layout_.registers();
-        auto slot_of = [&](std::string_view name) -> std::optional<std::uint64_t> {
+        if (file.arch() != Arch::X86_64) return false;
+        auto df_reg = file.find("df");
+        if (!df_reg) return false;
+        auto slot_of = [&](std::uint32_t reg) { return options_.state_base + layout_.offset_of(reg); };
+        auto name_slot = [&](std::string_view name) -> std::optional<std::uint64_t> {
             auto reg = file.find(name);
             if (!reg) return std::nullopt;
-            return options_.state_base + layout_.offset_of(*reg);
+            return slot_of(*reg);
         };
-        for (std::string_view name : {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "rsp", "df"})
-            if (!slot_of(name)) return false;
-        const auto rsp = memory_.read(*slot_of("rsp"), 8);
+        const auto rsp = memory_.read(slot_of(abi.stack_pointer), 8);
         if (!rsp) return false;
         const auto ret = memory_.read(*rsp, 8);
         if (!ret || !memory_.image() || !memory_.image()->is_mapped(*ret)) return false;
-        auto concrete = [&](std::string_view name) { return memory_.read(*slot_of(name), 8); };
-        auto value = [&](std::string_view name) { return read_expression(*slot_of(name), 8); };
+        auto concrete = [&](std::uint32_t reg) { return memory_.read(slot_of(reg), 8); };
+        auto value = [&](std::uint32_t reg) { return read_expression(slot_of(reg), 8); };
         // Largest memory range a modelled library call may read or write.
         constexpr std::uint64_t max_bytes = 1u << 16;
-        const auto a = concrete("rcx"), b = concrete("rdx"), n = concrete("r8");
+        const auto a = concrete(abi.int_args[0]), b = concrete(abi.int_args[1]), n = concrete(abi.int_args[2]);
 
         auto call = std::make_shared<SemanticExternalCall>();
         call->function = std::format("{}!{}", import.module, import.name);
         call->slot = slot;
         call->stack_pointer = *rsp;
         call->return_address = *ret;
-        for (std::string_view name : {"rcx", "rdx", "r8", "r9"})
-            call->arguments.emplace_back(std::string(name), snapshot(value(name)));
+        for (std::uint32_t reg : abi.int_args)
+            call->arguments.emplace_back(std::string(file.at(reg).name), snapshot(value(reg)));
         const auto label = std::format("call{}", arena().external_calls++);
         auto call_value = [&](std::string_view what, const llvm::KnownBits &known) {
             auto e = arena().fresh(known);
@@ -1706,7 +1710,7 @@ private:
         switch (kind) {
         case Kind::Set: {
             if (!a || !n || *n > max_bytes) return false;
-            const auto byte = value("rdx").extract(0, 8);
+            const auto byte = value(abi.int_args[1]).extract(0, 8);
             for (std::uint64_t i = 0; i < *n; ++i) stores.emplace_back(*a + i, byte);
             call->writes.emplace_back(*a, *n);
             call->contract = "memset(dst, c, n): dst[0..n) = (uint8_t)c; returns dst";
@@ -1735,7 +1739,8 @@ private:
         case Kind::Opaque: {
             unsigned index = 0;
             for (const auto &[reg, bytes] : opaque_outputs->second) {
-                const auto at = concrete(reg);
+                const auto slot_addr = name_slot(reg);
+                const auto at = slot_addr ? memory_.read(*slot_addr, 8) : std::nullopt;
                 if (!at) return false;
                 auto written = call_value(std::format("out{}", index++), llvm::KnownBits(bytes * 8));
                 for (unsigned i = 0; i < bytes; ++i) stores.emplace_back(*at + i, written.extract(static_cast<std::uint16_t>(8 * i), 8));
@@ -1766,37 +1771,45 @@ private:
             write_expression(at, bytes, e);
         };
         for (const auto &[at, byte] : stores) assign(at, 1, byte);
-        assign(*slot_of("rax"), 8, result);
+        assign(slot_of(abi.int_return), 8, result);
         call->result = snapshot(result);
-        for (std::string_view name : {"rcx", "rdx", "r8", "r9", "r10", "r11"}) {
+        for (std::uint32_t reg : abi.volatile_gprs) {
+            if (reg == abi.int_return) continue;
+            std::string_view name = file.at(reg).name;
             auto clobbered = call_value(name, llvm::KnownBits(64));
-            assign(*slot_of(name), 8, clobbered);
+            assign(slot_of(reg), 8, clobbered);
             call->clobbered.emplace_back(std::string(name), snapshot(clobbered));
         }
-        for (std::string_view name : {"cf", "pf", "af", "zf", "sf", "of"}) {
-            auto reg = file.find(name);
-            if (!reg || layout_.store_size_of(*reg) != 1) continue;
+        for (std::uint32_t reg : abi.volatile_flags) {
+            if (layout_.store_size_of(reg) != 1) continue;
+            std::string_view name = file.at(reg).name;
             llvm::KnownBits flag(8);
             flag.Zero = llvm::APInt(8, 0xfe);
             auto clobbered = call_value(name, flag);
-            assign(options_.state_base + layout_.offset_of(*reg), 1, clobbered);
+            assign(slot_of(reg), 1, clobbered);
             call->clobbered.emplace_back(std::string(name), snapshot(clobbered));
         }
-        const auto df_bytes = static_cast<unsigned>(layout_.store_size_of(*file.find("df")));
-        assign(*slot_of("df"), df_bytes, arena().constant(llvm::APInt(df_bytes * 8, 0)));
-        for (unsigned i = 0; i < 32; ++i) {
-            auto reg = file.find(std::format("zmm{}", i));
-            if (!reg) continue;
-            const auto at = options_.state_base + layout_.offset_of(*reg);
-            const auto bytes = static_cast<unsigned>(layout_.store_size_of(*reg));
+        const auto df_bytes = static_cast<unsigned>(layout_.store_size_of(*df_reg));
+        assign(slot_of(*df_reg), df_bytes, arena().constant(llvm::APInt(df_bytes * 8, 0)));
+        for (std::uint32_t reg : abi.volatile_vectors) {
+            const auto bytes = static_cast<unsigned>(layout_.store_size_of(reg));
             if (bytes != 64) continue;
-            const bool preserved_low = i >= 6 && i <= 15;
-            auto high = call_value(std::format("zmm{}", i), llvm::KnownBits(preserved_low ? 384 : 512));
-            auto after = preserved_low ? high.concat(read_expression(at, 16)) : high;
-            assign(at, bytes, after);
-            call->clobbered.emplace_back(std::format("zmm{}", i), snapshot(high));
+            std::string_view name = file.at(reg).name;
+            auto clobbered = call_value(name, llvm::KnownBits(bytes * 8));
+            assign(slot_of(reg), bytes, clobbered);
+            call->clobbered.emplace_back(std::string(name), snapshot(clobbered));
         }
-        assign(*slot_of("rsp"), 8, arena().constant(llvm::APInt(64, *rsp + 8)));
+        for (const arch::PreservedVector &v : abi.callee_saved_vectors) {
+            const auto bytes = static_cast<unsigned>(layout_.store_size_of(v.reg));
+            if (bytes != 64 || v.bits >= bytes * 8) continue;
+            const auto at = slot_of(v.reg);
+            std::string_view name = file.at(v.reg).name;
+            auto high = call_value(name, llvm::KnownBits(bytes * 8 - v.bits));
+            assign(at, bytes, high.concat(read_expression(at, v.bits / 8)));
+            call->clobbered.emplace_back(std::string(name), snapshot(high));
+        }
+        assign(slot_of(abi.stack_pointer), 8,
+               arena().constant(llvm::APInt(64, *rsp + static_cast<std::uint64_t>(arch::return_address_bytes(abi.cc)))));
 
         if (options_.capture_semantics && options_.capture_memory_effects) {
             SemanticMemoryAccess event;
@@ -2125,9 +2138,8 @@ private:
             if (c && a && b) return c.select(a, b);
         }
         if (const auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
-            if (const auto *callee = call->getCalledFunction(); callee &&
-                callee->getName().starts_with("__taroo_read_") && width <= 64)
-                if (auto at = get(call->getArgOperand(1)))
+            if (auto access = lift::runtime::match_scalar_access(*call); access && access->is_read() && width <= 64)
+                if (auto at = get(access->address))
                     return read_expression(at->getLimitedValue(), (width + 7) / 8).trunc(width);
             if (const auto *intr = llvm::dyn_cast<llvm::IntrinsicInst>(call)) {
                 auto a = call->arg_empty() ? bw::Expr{} : expression(call->getArgOperand(0));
@@ -2594,9 +2606,8 @@ private:
             if (result) return K::makeConstant(llvm::APInt(1, *result));
         }
         if (const auto *call = llvm::dyn_cast<llvm::CallInst>(value)) {
-            const auto *callee = call->getCalledFunction();
-            if (callee && callee->getName().starts_with("__taroo_read_") && width <= 64)
-                if (auto at = get(call->getArgOperand(1)))
+            if (auto access = lift::runtime::match_scalar_access(*call); access && access->is_read() && width <= 64)
+                if (auto at = get(access->address))
                     return memory_.read_bits(at->getLimitedValue(), (width + 7) / 8)
                         .zextOrTrunc(width);
             if (const auto *intr = llvm::dyn_cast<llvm::IntrinsicInst>(call)) {
@@ -2921,10 +2932,8 @@ private:
         if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
             if (Val address = get(load->getPointerOperand())) from = address->getLimitedValue();
         } else if (const auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
-            if (const llvm::Function *callee = call->getCalledFunction();
-                callee != nullptr && callee->getName().starts_with("__taroo_read_") &&
-                call->arg_size() >= 2)
-                if (Val address = get(call->getArgOperand(1))) from = address->getLimitedValue();
+            if (auto access = lift::runtime::match_scalar_access(*call); access && access->is_read())
+                if (Val address = get(access->address)) from = address->getLimitedValue();
         }
         if (from)
             if (std::string_view source = memory_.source(*from); !source.empty())
@@ -3135,20 +3144,21 @@ private:
         }
         // Wide runtime accesses use an LLVM alloca as a transport buffer.
         // Its bytes belong to this evaluation, never to the guest snapshot.
-        if (name == "__taroo_read" || name == "__taroo_write") {
-            const auto count = get(call.getArgOperand(3));
-            const auto address = resolve_memory_address(call.getArgOperand(1));
+        namespace rt = lift::runtime;
+        if (auto access = rt::match_memory_access(call); access && access->is_bytes()) {
+            const auto count = get(access->length);
+            const auto address = resolve_memory_address(access->address);
             if (!count || count->isZero() || count->ugt(64) || !address) {
                 unsupported(call, "wide memory access with unresolved address or size");
                 return {};
             }
             const auto bytes = static_cast<unsigned>(count->getZExtValue());
-            const auto buffer = local_address(call.getArgOperand(2), bytes);
+            const auto buffer = local_address(access->buffer, bytes);
             if (!buffer || address->getLimitedValue() > UINT64_MAX - (bytes - 1)) {
                 unsupported(call, "wide memory access without a bounded local buffer");
                 return {};
             }
-            const bool writing = name == "__taroo_write";
+            const bool writing = access->is_write();
             const auto at = address->getLimitedValue();
             if (writing && !local_initialized(*buffer, bytes)) {
                 unsupported(call, "wide write from an uninitialized local buffer");
@@ -3165,7 +3175,7 @@ private:
             if (options_.capture_semantics && options_.capture_memory_effects) {
                 auto captured = snapshot(value);
                 out_.memory_trace_complete &= captured.exact();
-                out_.memory_accesses.push_back({writing, at, bytes, captured, pc_of(call), out_.steps});
+                out_.memory_accesses.push_back({writing, at, bytes, captured, pc_of(call), out_.steps, 0, {}});
             }
 #endif
             destination.write_bits(to, known, "wide runtime transfer");
@@ -3195,18 +3205,11 @@ private:
             return {};
         }
         // The runtime memory interface: the whole reason for a byte store.
-        const bool writing = name.starts_with("__taroo_write_");
-        const bool reading = name.starts_with("__taroo_read_");
-        if (reading || writing) {
-            llvm::StringRef width = name.drop_front(writing ? 14 : 13);
-            unsigned bits = 0;
-            if (width.getAsInteger(10, bits) || bits == 0 || bits % 8 != 0 || bits > 64) {
-                // read_bytes / write_bytes: a block move, not modelled yet.
-                unsupported(call, std::format("{}", name.str()));
-                return {};
-            }
+        if (auto access = rt::match_scalar_access(call)) {
+            const bool writing = access->is_write();
+            const unsigned bits = access->scalar_bits;
             const unsigned bytes = bits / 8;
-            Val address = resolve_memory_address(call.getArgOperand(1));
+            Val address = resolve_memory_address(access->address);
 #if TAROO_HAS_BITWRIGHT
             if (!address && replay_memory_address(call, address) && !address) return {};
 #endif
@@ -3223,14 +3226,14 @@ private:
                     out_.stop = EvalStop::Unknown;
                     out_.detail = std::format("a guest address the path does not determine, at {}",
                                               address_of(call));
-                    const auto known = this->bits(call.getArgOperand(1));
+                    const auto known = this->bits(access->address);
                     if (known.getBitWidth() <= 64)
                         out_.detail += std::format(" (known zero {:#x}, one {:#x})",
                                                   known.Zero.getZExtValue(), known.One.getZExtValue());
-                    out_.detail += ": " + explain(call.getArgOperand(1));
+                    out_.detail += ": " + explain(access->address);
 #if TAROO_HAS_BITWRIGHT
                     if (options_.trace_dispatch_dependencies)
-                        out_.unresolved_address = snapshot(expression(call.getArgOperand(1)));
+                        out_.unresolved_address = snapshot(expression(access->address));
 #endif
                     return {};
                 }
@@ -3243,22 +3246,22 @@ private:
                 }
 #if TAROO_HAS_BITWRIGHT
                 if (options_.capture_semantics)
-                    out_.semantic_writes.push_back({at, bytes, snapshot(expression(call.getArgOperand(2)))});
+                    out_.semantic_writes.push_back({at, bytes, snapshot(expression(access->value))});
                 if (options_.capture_semantics && options_.capture_memory_effects) {
-                    auto value = snapshot(expression(call.getArgOperand(2)));
+                    auto value = snapshot(expression(access->value));
                     out_.memory_trace_complete &= value.exact();
-                    out_.memory_accesses.push_back({true, at, bytes, value, pc_of(call), out_.steps});
+                    out_.memory_accesses.push_back({true, at, bytes, value, pc_of(call), out_.steps, 0, {}});
                 }
 #endif
-                Val value = get(call.getArgOperand(2));
+                Val value = get(access->value);
                 std::string why;
                 if (value) {
                     memory_.write(at, bytes, value->getLimitedValue());
                 } else {
-                    why = explain(call.getArgOperand(2));
-                    memory_.write_bits(at, this->bits(call.getArgOperand(2)), why);
+                    why = explain(access->value);
+                    memory_.write_bits(at, this->bits(access->value), why);
 #if TAROO_HAS_BITWRIGHT
-                    write_expression(at, bytes, expression(call.getArgOperand(2)));
+                    write_expression(at, bytes, expression(access->value));
 #endif
                     note_unknown(why);
                 }
@@ -3278,7 +3281,7 @@ private:
             if (options_.capture_semantics && options_.capture_memory_effects) {
                 auto value = snapshot(read_expression(at, bytes));
                 out_.memory_trace_complete &= value.exact();
-                out_.memory_accesses.push_back({false, at, bytes, value, pc_of(call), out_.steps});
+                out_.memory_accesses.push_back({false, at, bytes, value, pc_of(call), out_.steps, 0, {}});
             }
 #endif
             auto value = memory_.read(at, bytes);
@@ -3288,8 +3291,9 @@ private:
         // An architectural fault and a missing runtime model are different
         // blockers. Neither permits execution past the call or a fallback
         // environment value to be substituted for the real observation.
-        if (name.starts_with("__taroo_")) {
-            if (name == "__taroo_fault") {
+        if (rt::is_runtime_call(callee)) {
+            const auto op = rt::opaque_op_name(callee);
+            if (rt::is_call_to(callee, rt::kFault)) {
                 out_.stop = EvalStop::Fault;
                 out_.detail = name.str();
                 if (call.arg_size() == 4)
@@ -3312,25 +3316,25 @@ private:
                                     break;
                                 }
 #endif
-            } else if (name.starts_with("__taroo_op.x86.cpuid") && call.arg_size() == 3 &&
+            } else if (op && op->starts_with("x86.cpuid") && call.arg_size() == 3 &&
                        call.getType()->isStructTy() && call.getType()->getStructNumElements() == 4) {
                 cpuid(call);
-            } else if (name.starts_with("__taroo_op.x86.xgetbv") && call.arg_size() == 2 &&
+            } else if (op && op->starts_with("x86.xgetbv") && call.arg_size() == 2 &&
                        call.getType()->isIntegerTy(64)) {
                 xgetbv(call);
-            } else if (name == "__taroo_environment" && call.arg_size() == 4 && call.getType()->isIntegerTy(64) &&
+            } else if (rt::is_call_to(callee, rt::kEnvironment) && call.arg_size() == 4 && call.getType()->isIntegerTy(64) &&
                        get(call.getArgOperand(1)) == llvm::APInt(32, 3) && get(call.getArgOperand(2)) &&
                        get(call.getArgOperand(2))->ult(2)) {
                 timestamp(call, get(call.getArgOperand(2))->getZExtValue());
-            } else if (name == "__taroo_environment" || name.starts_with("__taroo_op.x86.cpuid") ||
-                       name.starts_with("__taroo_op.x86.xgetbv")) {
+            } else if (rt::is_call_to(callee, rt::kEnvironment) ||
+                       (op && (op->starts_with("x86.cpuid") || op->starts_with("x86.xgetbv")))) {
                 // Reads of the machine environment (time stamp, CPU identity,
                 // enabled state) without memory effects. Their result is no
                 // value recovery may assume: an unknown, so any use stays
                 // inexact, while protector junk that discards it is exact.
                 if (!call.getType()->isVoidTy()) set(&call, std::nullopt);
                 if (options_.capture_semantics) out_.environment_reads.push_back(address_of(call));
-            } else if (name == "__taroo_opaque" || name.starts_with("__taroo_op.")) {
+            } else if (rt::is_call_to(callee, rt::kOpaque) || op) {
                 unsupported(call, "intrinsic model required: " + name.str());
             } else {
                 unsupported(call, "runtime helper model required: " + name.str());
@@ -3519,7 +3523,7 @@ private:
             if (options_.capture_semantics && options_.capture_memory_effects) {
                 auto value = snapshot(expressions_[&call]);
                 out_.memory_trace_complete &= value.exact();
-                out_.memory_accesses.push_back({false, at, bytes, value, pc_of(call), out_.steps});
+                out_.memory_accesses.push_back({false, at, bytes, value, pc_of(call), out_.steps, 0, {}});
             }
 #endif
             return true;
@@ -3555,7 +3559,7 @@ private:
             if (actual_addresses.size() == 1) {
                 auto value = snapshot(selected);
                 out_.memory_trace_complete &= value.exact();
-                out_.memory_accesses.push_back({false, actual_addresses.front(), bytes, value, pc_of(call), out_.steps});
+                out_.memory_accesses.push_back({false, actual_addresses.front(), bytes, value, pc_of(call), out_.steps, 0, {}});
             } else {
                 // A joined value is sufficient for value recovery but does not
                 // identify the one memory operation that actually occurred.

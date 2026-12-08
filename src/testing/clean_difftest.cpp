@@ -22,6 +22,7 @@
 #include "taroo/analysis/clean.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/testing/jit_runtime.hpp"
 
@@ -97,10 +98,7 @@ constexpr std::size_t kReportedArgs = 3;
 constexpr std::size_t kMaxFailures = 50;
 constexpr std::size_t kMaxForeignCallFailures = 20;
 
-// The callee's ABI entry SP below `top`: on x86-64 just below a 16-byte
-// boundary (the call pushed the return address), so aligned frame accesses
-// (MOVAPS spills) cannot #GP.
-std::uint64_t abi_entry_sp(Arch arch, std::uint64_t top) { return arch == Arch::X86_64 ? top - 8 : top; }
+using arch::abi_entry_sp;
 
 // What one clean call leaves behind, written by the clean runtime hooks
 // below and by call_guarded. Runs are sequential, so one record serves the
@@ -534,12 +532,13 @@ Result<std::unique_ptr<llvm::orc::LLJIT>> build_state_jit(
     {
         const arch::RegisterFile &file = arch::RegisterFile::get(image.arch());
         lift::StateLayout layout(*state_context, file);
-        const analysis::CallingConv cc = analysis::default_calling_convention(image);
+        const arch::Abi &abi = arch::Abi::get(analysis::default_calling_convention(image));
         std::vector<std::uint64_t> arg_offsets;
-        for (std::uint32_t reg : analysis::argument_registers(cc, file)) arg_offsets.push_back(layout.offset_of(reg));
+        for (std::uint32_t reg : abi.int_args) arg_offsets.push_back(layout.offset_of(reg));
         // x86 pushes the return address; the callee's `ret` pops it.
-        stub_declarations(*lifted->module, true, layout.offset_of(analysis::return_register(cc, file)),
-                          layout.offset_of(file.stack_pointer()), image.arch() == Arch::X86_64 ? 8 : 0, arg_offsets);
+        stub_declarations(*lifted->module, true, layout.offset_of(abi.int_return),
+                          layout.offset_of(abi.stack_pointer),
+                          static_cast<std::uint64_t>(arch::return_address_bytes(image.arch())), arg_offsets);
     }
     auto state_jit = make_jit(std::move(lifted->module), std::move(state_context), true);
     if (!state_jit) return std::unexpected(state_jit.error());

@@ -53,7 +53,9 @@ struct ProgramModule {
 };
 
 // "import.ExitProcess"
+inline constexpr std::string_view kImportPrefix = "import.";
 std::string import_function_name(std::string_view import_name);
+std::optional<std::string_view> parse_import_name(std::string_view name) noexcept;
 
 // Lifts every discovered function of `program` into a new module in
 // `context`. Functions discovery could not decode, or that fail to

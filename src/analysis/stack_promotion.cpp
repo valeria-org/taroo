@@ -53,16 +53,7 @@ bool debug_promote() {
     return enabled;
 }
 
-bool is_named(const llvm::Function &fn, std::string_view name) {
-    return fn.getName() == llvm::StringRef(name.data(), name.size());
-}
-
-// __taroo_read / __taroo_write: a guest memory access of any size.
-bool is_byte_copy(const llvm::Function &fn) {
-    return is_named(fn, lift::runtime::kReadBytes) || is_named(fn, lift::runtime::kWriteBytes);
-}
-
-enum class Access { Read, Write, ReadBytes, WriteBytes };
+using Access = lift::runtime::AccessKind;
 
 struct StackAccess {
     llvm::CallInst *call;
@@ -70,27 +61,6 @@ struct StackAccess {
     std::int64_t offset; // from the entry stack pointer
     std::uint64_t size;  // bytes
 };
-
-// A guest memory access runtime call, with its size in bytes in `size`;
-// nullopt for any other call, or a byte copy of unknown length.
-std::optional<Access> access_kind(const llvm::CallInst &call, std::uint64_t *size) {
-    const llvm::Function *fn = call.getCalledFunction();
-    if (fn == nullptr) return std::nullopt;
-    llvm::StringRef name = fn->getName();
-    for (unsigned bits : {8u, 16u, 32u, 64u}) {
-        if (name == lift::runtime::read_name(bits)) return *size = bits / 8, Access::Read;
-        if (name == lift::runtime::write_name(bits)) return *size = bits / 8, Access::Write;
-    }
-    auto bytes = [&](Access kind) -> std::optional<Access> {
-        auto *n = llvm::dyn_cast<llvm::ConstantInt>(call.getArgOperand(3));
-        if (n == nullptr) return std::nullopt;
-        *size = n->getZExtValue();
-        return kind;
-    };
-    if (is_named(*fn, lift::runtime::kReadBytes)) return bytes(Access::ReadBytes);
-    if (is_named(*fn, lift::runtime::kWriteBytes)) return bytes(Access::WriteBytes);
-    return std::nullopt;
-}
 
 // How far above the stack pointer at a guest call its callee may access
 // guest memory (bytes); nullopt when unknown.
@@ -301,12 +271,11 @@ private:
         if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&user))
             return store->getValueOperand() == &value && sp_.tracked_field(store->getPointerOperand());
         if (auto *call = llvm::dyn_cast<llvm::CallInst>(&user)) {
-            std::uint64_t size = 0;
-            auto kind = access_kind(*call, &size);
-            if (!kind || call->getArgOperand(1) != &value) return false; // escapes as a value
+            auto access = lift::runtime::match_memory_access(*call);
+            if (!access || !access->bytes || access->address != &value) return false; // escapes as a value
             for (unsigned i = 2; i < call->arg_size(); ++i)
                 if (call->getArgOperand(i) == &value) return false; // stored as data
-            accesses_.push_back({call, *kind, sp_.offset(&value).value, size});
+            accesses_.push_back({call, access->kind, sp_.offset(&value).value, *access->bytes});
             return true;
         }
         return false;
@@ -337,16 +306,13 @@ ReachSummary summarize_reach(const llvm::Function &fn, const StackPointerAnalysi
     ReachSummary out;
     for (const llvm::BasicBlock &block : fn)
         for (const llvm::Instruction &inst : block) {
-            const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
-            if (call == nullptr || call->getCalledFunction() == nullptr || call->arg_size() < 2) continue;
-            std::uint64_t size = 0;
-            std::optional<Access> kind = access_kind(*call, &size);
-            if (!kind && !is_byte_copy(*call->getCalledFunction())) continue;
-            SpValue at = sp.offset(call->getArgOperand(1));
+            auto access = lift::runtime::match_memory_access(inst);
+            if (!access) continue;
+            SpValue at = sp.offset(access->address);
             // A stack access at an unknown offset, or of unknown length.
-            if (at.kind == SpValue::Bottom || (at.is_const() && !kind)) return {std::nullopt, {}};
+            if (at.kind == SpValue::Bottom || (at.is_const() && !access->bytes)) return {std::nullopt, {}};
             if (at.is_const() && out.own)
-                out.own = std::max(*out.own, wrapping_add(at.value, static_cast<std::int64_t>(size)));
+                out.own = std::max(*out.own, wrapping_add(at.value, static_cast<std::int64_t>(*access->bytes)));
         }
     for (const auto &[call, at] : sp.at_calls())
         out.calls.emplace_back(call->getCalledFunction(), at.is_const() ? std::optional(at.value) : std::nullopt);
@@ -409,22 +375,22 @@ StackPromotionStats promote_stack(llvm::Module &module, const discover::Program 
     lift::StateLayout layout(module.getContext(), file);
     // The return address a call pushes (x86-64), and the home space (Win64)
     // above it: the least each callee reaches above the SP at its call.
-    std::int64_t adjust = image.arch() == Arch::X86_64 ? 8 : 0;
-    std::int64_t outgoing = adjust + home_space_bytes(cc);
+    std::int64_t adjust = return_address_bytes(cc);
+    std::int64_t outgoing = first_stack_param_offset(cc);
 
     // Frame pointers, tracked as callee-saved holders of stack addresses.
-    std::vector<std::uint64_t> frame_fields{
-        layout.offset_of(*file.find(image.arch() == Arch::X86_64 ? "rbp" : "x29"))};
+    std::vector<std::uint64_t> frame_fields;
+    if (auto fp = file.frame_pointer()) frame_fields.push_back(layout.offset_of(*fp));
     // What each lifted function reaches above its entry SP, from before any
     // frame is rewritten. A callee not lifted here (an import, an indirect
     // call) is assumed to read its first stack arguments.
     std::map<const llvm::Function *, ReachSummary> summaries;
     for (const llvm::Function &fn : module) {
-        std::uint64_t fn_entry = 0;
-        if (fn.isDeclaration() || !fn.getName().starts_with("sub_") ||
-            fn.getName().drop_front(4).getAsInteger(16, fn_entry))
-            continue;
-        StackPointerAnalysis fn_sp(fn, fn_entry, layout.offset_of(file.stack_pointer()), adjust, frame_fields);
+        if (fn.isDeclaration()) continue;
+        llvm::StringRef raw = fn.getName();
+        auto fn_entry = lift::parse_function_name(std::string_view(raw.data(), raw.size()));
+        if (!fn_entry) continue;
+        StackPointerAnalysis fn_sp(fn, *fn_entry, layout.offset_of(file.stack_pointer()), adjust, frame_fields);
         summaries.emplace(&fn, summarize_reach(fn, fn_sp));
     }
     const std::map<const llvm::Function *, std::optional<std::int64_t>> reach = stack_reach(summaries, outgoing);

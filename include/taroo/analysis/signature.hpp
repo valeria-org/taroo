@@ -14,6 +14,7 @@
 // facts.hpp reports the result; clean.hpp builds native-callable modules
 // from it with emit_native_wrapper.
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/arch/register_file.hpp"
 #include "taroo/core/error.hpp"
 #include "taroo/discover/program.hpp"
@@ -34,42 +35,25 @@ class Module;
 
 namespace taroo::analysis {
 
-// The calling conventions recovered signatures follow (Microsoft x64,
-// System V AMD64, AArch64 procedure call standard).
-enum class CallingConv { Win64, SysV64, Aapcs64 };
-std::string_view to_string(CallingConv cc) noexcept;
+// Re-export the shared ABI types and stack-layout helpers from taroo::arch.
+using arch::CallingConv;
+using arch::first_stack_param_offset;
+using arch::home_space_bytes;
+using arch::return_address_bytes;
+using arch::to_string;
 
 // Win64 for PE x86-64, SysV for other x86-64, AAPCS64 for AArch64.
 CallingConv default_calling_convention(const image::BinaryImage &image) noexcept;
 
-// Integer argument registers of `cc`, in order (parent register indices).
+// Thin accessors delegating to arch::Abi::get(cc).
 std::vector<std::uint32_t> argument_registers(CallingConv cc, const arch::RegisterFile &file);
-// The integer result register (rax, x0).
 std::uint32_t return_register(CallingConv cc, const arch::RegisterFile &file);
-// Floating-point / vector argument registers (xmm0-3, xmm0-7, v0-7) and the
-// FP return register (xmm0, v0), as parent registers (zmm*, v*).
 std::vector<std::uint32_t> float_argument_registers(CallingConv cc, const arch::RegisterFile &file);
 std::uint32_t float_return_register(CallingConv cc, const arch::RegisterFile &file);
-// General-purpose registers a callee must preserve (the stack pointer is
-// checked through the stack delta; vector callee-saved registers are not
-// checked yet), and the volatile ones that carry no argument.
 std::vector<std::uint32_t> callee_saved_registers(CallingConv cc, const arch::RegisterFile &file);
-// Vector registers whose low bits are callee-saved, with how many bits
-// (Win64: xmm6..xmm15, 128; AAPCS64: v8..v15, 64; SysV: none).
 std::vector<std::pair<std::uint32_t, unsigned>> vector_callee_saved_registers(CallingConv cc,
                                                                               const arch::RegisterFile &file);
 std::vector<std::uint32_t> scratch_registers(CallingConv cc, const arch::RegisterFile &file);
-
-// The stack at a call, above the callee's entry stack pointer: the return
-// address the call pushed (x86-64: 8 bytes; AArch64 keeps it in x30: 0),
-// then the home space for the register arguments (Win64: 32 bytes), then
-// the stack arguments, the first of them at first_stack_param_offset (Win64
-// 0x28, SysV 8, AAPCS64 0).
-constexpr std::int64_t return_address_bytes(CallingConv cc) noexcept { return cc == CallingConv::Aapcs64 ? 0 : 8; }
-constexpr std::int64_t home_space_bytes(CallingConv cc) noexcept { return cc == CallingConv::Win64 ? 32 : 0; }
-constexpr std::int64_t first_stack_param_offset(CallingConv cc) noexcept {
-    return return_address_bytes(cc) + home_space_bytes(cc);
-}
 
 enum class ParamKind : std::uint8_t {
     Int,    // iN in a general-purpose register
