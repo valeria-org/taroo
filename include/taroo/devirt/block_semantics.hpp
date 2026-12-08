@@ -64,9 +64,5 @@ struct BlockSemanticOptions {
 Result<BlockSemantics> recover_block_semantics(const HandlerEvaluator &evaluate_handler,
     const image::BinaryImage &image, std::span<const std::uint64_t> handlers,
     ByteStore entry, const BlockSemanticOptions &options = {});
-// Legacy self-contained v1 is the default. Shared mode emits v2 with a
-// row-local expression_table of complete v1 DAGs and ref.v1/index values.
-std::string block_semantics_json(const BlockSemantics &semantics, bool shared_expressions = false);
-void write_block_semantics_json(const BlockSemantics &semantics, llvm::json::OStream &json,
-                               bool shared_expressions = false);
+
 } // namespace taroo::devirt

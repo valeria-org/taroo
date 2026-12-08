@@ -355,15 +355,13 @@ void ByteStore::write_bits(std::uint64_t address, const llvm::KnownBits &value,
     }
 }
 
-bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *watch,
-                          ByteStoreAllocationDiagnostic *allocations, unsigned finite_word_values,
-                          const std::function<bool(std::uint64_t)> *pointer_like,
-                          unsigned data_word_values) {
+bool ByteStore::widen_with(const ByteStore &other, unsigned finite_word_values,
+                           const std::function<bool(std::uint64_t)> *pointer_like,
+                           unsigned data_word_values) {
     if (!finite_word_values || finite_word_values > 256)
         throw std::invalid_argument("finite word value limit must be in 1..256");
     if (!data_word_values || data_word_values > finite_word_values)
         throw std::invalid_argument("data word value limit must be in 1..finite word value limit");
-    if (allocations) *allocations = {};
     // Past both incoming paths' time-stamp reads, so a later read on the
     // joined path is new to both. This is not a loss of precision.
     timestamp_reads_ = std::max(timestamp_reads_, other.timestamp_reads_);
@@ -413,17 +411,9 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     if (!symbolic_arena_) symbolic_arena_ = other.symbolic_arena_;
     if (!symbolic_arena_) symbolic_arena_ = std::make_shared<SymbolicArena>();
     auto &arena = *symbolic_arena_;
-    if (allocations) allocations->nodes_before = allocations->nodes_after = arena.context.size();
-    auto measured = [&](ByteStoreAllocationDiagnostic::Stage stage, auto &&operation) {
-        if (!allocations) return operation();
-        return allocations->measure(stage, [&] { return arena.context.size(); }, operation);
-    };
-    using Allocation = ByteStoreAllocationDiagnostic;
-    auto word_expr = [&](const ByteStore &store, std::uint64_t at, bw::Expr *raw,
-                         Allocation::Operand operand) -> bw::Expr {
-        if (allocations) allocations->last_operand = operand;
+    auto word_expr = [&](const ByteStore &store, std::uint64_t at, bw::Expr *raw) -> bw::Expr {
         bool concrete = false;
-        auto result = measured(Allocation::Reconstruct, [&]() -> bw::Expr {
+        auto result = [&]() -> bw::Expr {
             if (auto value = store.read(at, 8)) {
                 concrete = true;
                 return arena.context.constant(64, *value);
@@ -462,14 +452,12 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
                 i += bytes;
             }
             return result;
-        });
+        }();
         // Concrete words formerly returned before specialization/simplification.
         if (!result || concrete) { if (raw) *raw = result; return result; }
-        result = measured(Allocation::Specialize, [&] {
-            return arena.specialize(result, store.symbolic_bindings_, store.symbolic_masks_);
-        });
+        result = arena.specialize(result, store.symbolic_bindings_, store.symbolic_masks_);
         if (raw) *raw = result;
-        return measured(Allocation::Simplify, [&] { return arena.simplify(result); });
+        return arena.simplify(result);
     };
     auto span_expr = [&](const ByteStore &store, std::uint64_t at, unsigned bytes) -> bw::Expr {
         if (auto concrete = store.read(at, bytes)) return arena.context.constant(bytes * 8, *concrete);
@@ -573,28 +561,26 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     auto functional_choice = [&](std::uint64_t at, bw::Expr a, bw::Expr b,
                                   const std::vector<std::uint64_t> &domain) -> bw::Expr {
         if (functional_bases.empty()) return {};
-        return measured(Allocation::Choice, [&]() -> bw::Expr {
-            for (const auto &base : functional_bases | std::views::reverse) {
-                if (base.address == at || base.values.size() < domain.size()) continue;
-                const auto av = arena.finite_function(base.left, a), bv = arena.finite_function(base.right, b);
-                if (!av || !bv) continue;
-                auto function = *av;
-                bool compatible = true;
-                for (auto [x, y] : *bv) {
-                    auto [found, inserted] = function.emplace(x, y);
-                    if (!inserted && found->second != y) { compatible = false; break; }
-                }
-                if (!compatible || !std::ranges::all_of(base.values, [&](auto x) {
-                    return function.contains(x) && std::ranges::binary_search(domain, function.at(x));
-                })) continue;
-                auto result = arena.context.constant(64, function.at(base.values.back()));
-                for (std::size_t i = base.values.size() - 1; i-- > 0;)
-                    result = base.merged.eq(base.merged.constant(base.values[i])).select(
-                        arena.context.constant(64, function.at(base.values[i])), result);
-                return result;
+        for (const auto &base : functional_bases | std::views::reverse) {
+            if (base.address == at || base.values.size() < domain.size()) continue;
+            const auto av = arena.finite_function(base.left, a), bv = arena.finite_function(base.right, b);
+            if (!av || !bv) continue;
+            auto function = *av;
+            bool compatible = true;
+            for (auto [x, y] : *bv) {
+                auto [found, inserted] = function.emplace(x, y);
+                if (!inserted && found->second != y) { compatible = false; break; }
             }
-            return {};
-        });
+            if (!compatible || !std::ranges::all_of(base.values, [&](auto x) {
+                return function.contains(x) && std::ranges::binary_search(domain, function.at(x));
+            })) continue;
+            auto result = arena.context.constant(64, function.at(base.values.back()));
+            for (std::size_t i = base.values.size() - 1; i-- > 0;)
+                result = base.merged.eq(base.merged.constant(base.values[i])).select(
+                    arena.context.constant(64, function.at(base.values[i])), result);
+            return result;
+        }
+        return {};
     };
     // A VM register can be unchanged while a derived temporary is rejoined.
     // Identical expressions in both predecessors are stable anchors too.
@@ -608,8 +594,8 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     for (const auto &[large, at] : stable_candidates) {
         if (!stable_base_work--) break;
         const auto &values = joined_words_.at(at);
-        const auto a = word_expr(*this, at, nullptr, Allocation::Left);
-        const auto b = word_expr(other, at, nullptr, Allocation::Right);
+        const auto a = word_expr(*this, at, nullptr);
+        const auto b = word_expr(other, at, nullptr);
         if (!a || a != b) continue;
         const auto complete = arena.finite(a, finite_word_values);
         if (complete && std::ranges::includes(values, *complete)) remember_base(at, a, b, a, values);
@@ -637,8 +623,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         return result;
     };
     auto forget_shared_inputs = [&](std::uint64_t address, bw::Expr before, bw::Expr incoming,
-                                    unsigned subject_bit = UINT_MAX) {
-        return measured(Allocation::Finite, [&]() {
+                                    unsigned subject_bit = UINT_MAX) -> bool {
         // Domain inclusion alone does not cover a predecessor that changes a
         // relation to another word. Inspect immutable symbolic dependencies;
         // only a complete proof of no shared input permits the scalar shortcut.
@@ -711,43 +696,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
             }
         }
         return false;
-        });
     };
-    auto snapshot_bytes = [&](const ByteStore &store, std::uint64_t at, auto &out) {
-        for (unsigned i = 0; i < 8; ++i) {
-            const auto known = store.read_bits(at + i, 1);
-            auto &byte = out[i];
-            byte.value = store.read(at + i, 1);
-            byte.known_zero = known.Zero.getZExtValue(); byte.known_one = known.One.getZExtValue();
-            byte.source = std::string(store.source(at + i).substr(0, 160));
-            if (auto def = store.symbolic_bytes_.find(at + i); def != store.symbolic_bytes_.end()) {
-                byte.expression = SemanticExpression(store.symbolic_arena_, def->second.expression);
-                byte.offset = def->second.offset;
-            }
-        }
-    };
-    std::vector<ByteStoreJoinRelatedWord> related_words;
-    bool related_truncated = false;
-    if (watch && watch->observe && watch->bytes) {
-        std::set<std::uint64_t> seen;
-        related_truncated = watch->related_addresses.size() > 16;
-        for (std::size_t i = 0; i < std::min<std::size_t>(16, watch->related_addresses.size()); ++i) {
-            const auto at = watch->related_addresses[i];
-            if ((at & 7) || at > UINT64_MAX - 7 || !seen.insert(at).second) { related_truncated = true; continue; }
-            auto &word = related_words.emplace_back();
-            word.address = at;
-            word.left = read_bits(at, 8); word.right = other.read_bits(at, 8);
-            snapshot_bytes(*this, at, word.left_bytes); snapshot_bytes(other, at, word.right_bytes);
-            auto domain = [&](const ByteStore &store, auto &out, auto &count) {
-                if (auto found = store.joined_words_.find(at); found != store.joined_words_.end()) {
-                    count = found->second.size();
-                    out.assign(found->second.begin(), found->second.begin() + std::min<std::size_t>(16, found->second.size()));
-                }
-            };
-            domain(*this, word.left_joined_values, word.left_joined_values_count);
-            domain(other, word.right_joined_values, word.right_joined_values_count);
-        }
-    }
     const bool drop_bindings = (symbolic_bindings_ != other.symbolic_bindings_ && !symbolic_bindings_.empty()) ||
         (symbolic_masks_ != other.symbolic_masks_ && !symbolic_masks_.empty());
     std::set<std::uint64_t> words;
@@ -791,11 +740,11 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
     }
     std::ranges::sort(base_candidates);
     for (const auto &[large, at] : base_candidates) {
-        auto a = word_expr(*this, at, nullptr, Allocation::Left);
-        auto b = word_expr(other, at, nullptr, Allocation::Right);
+        auto a = word_expr(*this, at, nullptr);
+        auto b = word_expr(other, at, nullptr);
         if (!a || !b) continue;
-        const auto av = measured(Allocation::Finite, [&] { return arena.finite(a, finite_word_values); });
-        const auto bv = measured(Allocation::Finite, [&] { return arena.finite(b, finite_word_values); });
+        const auto av = arena.finite(a, finite_word_values);
+        const auto bv = arena.finite(b, finite_word_values);
         if (!av || !bv) continue;
         std::set<std::uint64_t> values(av->begin(), av->end());
         values.insert(bv->begin(), bv->end());
@@ -806,7 +755,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         auto merged = a;
         if (drop_bindings || joined != left || !std::ranges::includes(*av, *bv) || forget_shared_inputs(at, a, b)) {
             merged = functional_choice(at, a, b, domain);
-            if (!merged) merged = measured(Allocation::Choice, [&] { return choice_expr(domain); });
+            if (!merged) merged = choice_expr(domain);
         }
         const auto key = std::pair{a.raw(), b.raw()};
         if (auto found = shared_choices.find(key); found != shared_choices.end() && found->second.values == domain &&
@@ -835,7 +784,6 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         return true;
     };
     for (auto at : words) {
-        if (allocations) allocations->word_address = at;
         if (!full_scan && identical(at)) continue;
         // A slot neither path has written still holds the loader's value in
         // both: rejoining it would only drop its import identity.
@@ -843,32 +791,20 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         const auto left = read_bits(at, 8), right = other.read_bits(at, 8);
         auto joined = left.intersectWith(right);
         if (left.isConstant() && joined == left) continue;
-        const bool watched = watch && watch->observe && watch->bytes &&
-            (at <= watch->address ? watch->address - at < 8 : at - watch->address < watch->bytes);
         bool has_expression = false;
         for (unsigned i = 0; i < 8; ++i) has_expression |= symbolic_bytes_.contains(at + i);
         // A bit-fact-only word already covers the incoming state; constructing
         // and simplifying expressions cannot affect this existing join result.
         if (!drop_bindings && joined == left && !has_expression) continue;
         bw::Expr raw_a, raw_b;
-        auto a = word_expr(*this, at, &raw_a, Allocation::Left),
-             b = word_expr(other, at, &raw_b, Allocation::Right);
+        auto a = word_expr(*this, at, &raw_a),
+             b = word_expr(other, at, &raw_b);
         if (!drop_bindings && joined == left && a && b && a == b) continue;
-        if (allocations) allocations->last_operand = Allocation::Left;
-        auto normalized_av = measured(Allocation::Finite, [&] { return finite(a, left); });
-        if (allocations) allocations->last_operand = Allocation::Right;
-        auto normalized_bv = measured(Allocation::Finite, [&] { return finite(b, right); });
+        auto normalized_av = finite(a, left);
+        auto normalized_bv = finite(b, right);
         std::optional<std::vector<std::uint64_t>> raw_av, raw_bv;
-        const bool raw_a_evaluated = raw_a && a && raw_a != a;
-        const bool raw_b_evaluated = raw_b && b && raw_b != b;
-        if (raw_a_evaluated) {
-            if (allocations) allocations->last_operand = Allocation::Left;
-            raw_av = measured(Allocation::Finite, [&] { return arena.finite(raw_a, finite_word_values); });
-        }
-        if (raw_b_evaluated) {
-            if (allocations) allocations->last_operand = Allocation::Right;
-            raw_bv = measured(Allocation::Finite, [&] { return arena.finite(raw_b, finite_word_values); });
-        }
+        if (raw_a && a && raw_a != a) raw_av = arena.finite(raw_a, finite_word_values);
+        if (raw_b && b && raw_b != b) raw_bv = arena.finite(raw_b, finite_word_values);
         auto stored_domain = [at](const ByteStore &store)
             -> std::optional<std::vector<std::uint64_t>> {
             if (auto found = store.joined_words_.find(at); found != store.joined_words_.end())
@@ -917,7 +853,6 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
             const bool pointers = !pointer_like || std::ranges::all_of(values, *pointer_like);
             if (values.size() <= (pointers ? finite_word_values : data_word_values)) {
                 finite_domain.assign(values.begin(), values.end());
-                if (allocations) allocations->last_operand = Allocation::Merged;
                 const auto key = std::pair{a ? a.raw() : 0, b ? b.raw() : 0};
                 if (a && b) if (auto found = shared_choices.find(key); found != shared_choices.end()) {
                     const auto &choice = found->second;
@@ -929,7 +864,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
                     // proves the same function in both predecessor states.
                     // The marginal sets alone never justify pairing values.
                     merged = functional_choice(at, a, b, finite_domain);
-                    if (!merged) merged = measured(Allocation::Choice, [&] { return choice_expr(finite_domain); });
+                    if (!merged) merged = choice_expr(finite_domain);
                     if (a && b) shared_choices.try_emplace(key, SharedChoice{merged, finite_domain,
                         joined.Zero.getZExtValue(), joined.One.getZExtValue()});
                 }
@@ -939,7 +874,7 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
         if (!merged && a && b && a == b) merged = a;
         std::array<bw::Expr, 8> byte_results{};
         bool partial = false, partial_unchanged = false;
-        if (!merged) measured(Allocation::Choice, [&] {
+        if (!merged) {
             // No store writes occur during this word's partial merge. Cache
             // each side separately and discard the spans before write_bits.
             std::array<std::array<bw::Expr, 8>, 2> spans{};
@@ -1062,31 +997,8 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
                 }
                 partial_unchanged = same;
             }
-            return 0;
-        });
-        if (partial_unchanged) continue;
-        std::optional<ByteStoreJoinObservation> observation;
-        if (watched) {
-            observation.emplace();
-            auto &event = *observation;
-            event.address = at;
-            event.left = left; event.right = right; event.joined = joined;
-            auto expression = [&](bw::Expr value) { return value ? SemanticExpression(symbolic_arena_, value.raw()) : SemanticExpression{}; };
-            event.left_raw = expression(raw_a); event.left_normalized = expression(a);
-            event.right_raw = expression(raw_b); event.right_normalized = expression(b);
-            event.result = !joined.isConstant() ? expression(merged) : SemanticExpression{};
-            event.left_values = av; event.right_values = bv; event.result_values = finite_domain;
-            event.left_normalized_values = normalized_av; event.right_normalized_values = normalized_bv;
-            event.left_raw_values = raw_av; event.right_raw_values = raw_bv;
-            event.left_stored_values = stored_av; event.right_stored_values = stored_bv;
-            event.left_raw_finite_evaluated = raw_a_evaluated; event.right_raw_finite_evaluated = raw_b_evaluated;
-            event.related_words = related_words; event.related_words_truncated = related_truncated;
-            event.drop_bindings = drop_bindings;
-            event.left_expression_dropped = has_expression && !event.result && !joined.isConstant();
-            event.finite_domain_dropped = (joined_words_.contains(at) || av.has_value()) && finite_domain.empty() && !joined.isConstant();
-            event.decision = !finite_domain.empty() ? "finite_union" : merged ? "same_expression" : partial ? "partial_bits" : "bit_facts";
-            snapshot_bytes(*this, at, event.left_bytes); snapshot_bytes(other, at, event.right_bytes);
         }
+        if (partial_unchanged) continue;
         // Unknown symbolic data widens to bit facts; finite pointer alternatives
         // retain whole-word expressions until their finite-set bound is exceeded.
         write_bits(at, joined, "guest CFG join");
@@ -1098,7 +1010,6 @@ bool ByteStore::widen_with(const ByteStore &other, const ByteStoreJoinWatch *wat
             if (byte_results[byte] && !byte_results[byte].value()) symbolic_bytes_[at + byte] = {byte_results[byte].raw(), 0};
         if (!finite_domain.empty() && !joined.isConstant()) joined_words_[at] = std::move(finite_domain);
         changed = true;
-        if (observation) watch->observe(*observation);
     }
 #else
     for (auto at : addresses) {
@@ -1149,10 +1060,6 @@ public:
         : native_entry_(native_entry), fn_(fn), layout_(layout), memory_(memory), options_(options) {}
 
     Result<EvalResult> run() {
-        if (options_.allocation_profile)
-            options_.allocation_profile->nodes_before = options_.allocation_profile->nodes_after = memory_.symbolic_node_count();
-        {
-        AllocationScope allocation(memory_, options_.allocation_profile, EvalAllocationDiagnostic::Initialize);
 #if TAROO_HAS_BITWRIGHT
         if (!memory_.symbolic_arena_) memory_.symbolic_arena_ = std::make_shared<SymbolicArena>();
         locals_.symbolic_arena_ = memory_.symbolic_arena_;
@@ -1173,7 +1080,6 @@ public:
         set(fn_.getArg(0), llvm::APInt(64, options_.state_base));
         // The memory token is not an address; nothing may dereference it.
         set(fn_.getArg(1), llvm::APInt(64, 0));
-        }
 
         const llvm::BasicBlock *block = &fn_.getEntryBlock();
         const llvm::BasicBlock *from = nullptr;
@@ -1194,52 +1100,8 @@ public:
 
 private:
     const llvm::BasicBlock *native_entry_ = nullptr;
-    class AllocationScope {
-    public:
-        AllocationScope(ByteStore &memory, EvalAllocationDiagnostic *profile,
-                        EvalAllocationDiagnostic::Stage stage,
-                        std::optional<EvalAllocationDiagnostic::InstructionRecord> instruction = {})
-            : memory_(memory), profile_(profile), stage_(stage), instruction_(instruction) {
-            if (!profile_) return;
-            before_ = memory_.symbolic_node_count();
-            exceptions_ = std::uncaught_exceptions();
-            started_ = std::chrono::steady_clock::now();
-            profile_->last_stage = stage;
-            if (instruction_) profile_->last_instruction = instruction_;
-        }
-        ~AllocationScope() {
-            if (!profile_) return;
-            const auto after = memory_.symbolic_node_count();
-            const auto delta = after - before_;
-            auto &counter = profile_->stages[stage_];
-            ++counter.calls;
-            counter.nodes += delta;
-            counter.peak_call_nodes = std::max(counter.peak_call_nodes, delta);
-            counter.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
-            profile_->nodes_after = after;
-            const bool failed = std::uncaught_exceptions() > exceptions_;
-            profile_->failed |= failed;
-            if (instruction_) {
-                instruction_->nodes_before = before_;
-                instruction_->nodes_after = after;
-                instruction_->failed = failed;
-                ++profile_->instructions_observed;
-                profile_->last_instruction = instruction_;
-                profile_->retain(*instruction_);
-            }
-        }
-    private:
-        ByteStore &memory_;
-        EvalAllocationDiagnostic *profile_;
-        EvalAllocationDiagnostic::Stage stage_;
-        std::optional<EvalAllocationDiagnostic::InstructionRecord> instruction_;
-        std::uint64_t before_ = 0;
-        int exceptions_ = 0;
-        std::chrono::steady_clock::time_point started_;
-    };
 
     Result<EvalResult> finish() {
-        AllocationScope allocation(memory_, options_.allocation_profile, EvalAllocationDiagnostic::Finalize);
         out_.memory_trace_complete &= out_.semantic_gaps.empty() &&
             (out_.stop == EvalStop::Dispatch || out_.stop == EvalStop::Returned);
         const std::size_t count = layout_.registers().registers().size();
@@ -2855,25 +2717,6 @@ private:
                     parallel_phis.emplace_back(&phi, phi_incoming(phi, from));
         for (const llvm::Instruction &inst : block) {
             ++out_.steps;
-            std::optional<EvalAllocationDiagnostic::InstructionRecord> allocation_instruction;
-            if (options_.allocation_profile) {
-                using Diagnostic = EvalAllocationDiagnostic;
-                Diagnostic::Category category = Diagnostic::Ordinary;
-                if (llvm::isa<llvm::ReturnInst>(inst)) category = Diagnostic::Return;
-                else if (llvm::isa<llvm::BranchInst>(inst)) category = Diagnostic::Branch;
-                else if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-                    category = Diagnostic::Call;
-                    if (const auto *callee = call->getCalledFunction()) {
-                        if (callee->getName().starts_with("__taroo_read_")) category = Diagnostic::Read;
-                        else if (callee->getName().starts_with("__taroo_write_")) category = Diagnostic::Write;
-                        else if (callee->isIntrinsic()) category = Diagnostic::Intrinsic;
-                    }
-                }
-                allocation_instruction = Diagnostic::InstructionRecord{out_.steps, 0, 0,
-                    pc_of(inst), inst.getOpcodeName(), category, false};
-            }
-            AllocationScope allocation(memory_, options_.allocation_profile,
-                EvalAllocationDiagnostic::Instruction, allocation_instruction);
             if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
                 const auto parallel = std::ranges::find(parallel_phis, phi, &ParallelPhi::first);
                 assign_phi(*phi, from, parallel != parallel_phis.end() ? parallel->second : phi_incoming(*phi, from));
@@ -4047,17 +3890,12 @@ Result<EvalResult> detail::evaluate_native_entry(const llvm::Function &fn, const
     Evaluator evaluator(fn, layout, memory, options, entry);
 #if TAROO_HAS_BITWRIGHT
     try {
-        auto result = evaluator.run();
-        if (!result && options.allocation_profile) options.allocation_profile->mark_failed();
-        return result;
+        return evaluator.run();
     } catch (const bw::Error &error) {
-        if (options.allocation_profile) options.allocation_profile->mark_failed();
         return make_error(ErrorCode::Unsupported, std::format("symbolic evaluation: {}", error.what()));
     }
 #else
-    auto result = evaluator.run();
-    if (!result && options.allocation_profile) options.allocation_profile->mark_failed();
-    return result;
+    return evaluator.run();
 #endif
 }
 
@@ -4069,29 +3907,10 @@ std::uint64_t ByteStore::symbolic_node_count() const noexcept {
 #endif
 }
 
-void EvalAllocationDiagnostic::retain(InstructionRecord record) noexcept {
-    try {
-        if (auto existing = std::ranges::find(instructions, record.step, &InstructionRecord::step);
-            existing != instructions.end()) { *existing = record; return; }
-        if (instructions.size() < 32) { instructions.push_back(record); return; }
-        instructions_truncated = true;
-        auto least = instructions.end();
-        for (auto it = instructions.begin(); it != instructions.end(); ++it) {
-            if (it->failed) continue;
-            if (least == instructions.end() || it->nodes_after - it->nodes_before < least->nodes_after - least->nodes_before)
-                least = it;
-        }
-        if (least != instructions.end() && (record.failed || record.nodes_after - record.nodes_before > least->nodes_after - least->nodes_before))
-            *least = record;
-    } catch (...) { instructions_truncated = true; }
-}
-
-void EvalAllocationDiagnostic::mark_failed() noexcept {
-    failed = true;
-    if (last_stage == Instruction && last_instruction) {
-        last_instruction->failed = true;
-        retain(*last_instruction);
-    }
+std::optional<std::vector<std::uint64_t>> ByteStore::finite_word_values(std::uint64_t address) const {
+    if (auto found = joined_words_.find(address & ~7ull); found != joined_words_.end())
+        return found->second;
+    return std::nullopt;
 }
 
 } // namespace taroo::devirt

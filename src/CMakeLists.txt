@@ -79,22 +79,24 @@ add_library(taroo::analysis ALIAS taroo_analysis)
 target_link_libraries(taroo_analysis PUBLIC taroo::core taroo::image taroo::discover taroo::arch
     PRIVATE taroo::lift taroo::sem taroo::llvm taroo::bitwright)
 
-# Static devirtualization of VM-protected code.
-add_library(taroo_devirt STATIC
-    devirt/region.cpp
-    devirt/lift.cpp
-    devirt/eval.cpp
-    devirt/expression.cpp
-    devirt/normalize.cpp
-    devirt/prove_constants.cpp
-    devirt/block_semantics.cpp
-    devirt/explore.cpp
-    devirt/export.cpp
-    devirt/guest_cfg.cpp
-    devirt/summary.cpp)
-add_library(taroo::devirt ALIAS taroo_devirt)
-target_link_libraries(taroo_devirt PUBLIC taroo::core taroo::image taroo::sem taroo::lift
-    PRIVATE taroo::arch taroo::analysis taroo::llvm taroo::bitwright taroo::z3)
+if(TAROO_BUILD_DEVIRT)
+    # Static devirtualization of VM-protected code.
+    add_library(taroo_devirt STATIC
+        devirt/region.cpp
+        devirt/lift.cpp
+        devirt/eval.cpp
+        devirt/expression.cpp
+        devirt/normalize.cpp
+        devirt/prove_constants.cpp
+        devirt/block_semantics.cpp
+        devirt/explore.cpp
+        devirt/export.cpp
+        devirt/guest_cfg.cpp
+        devirt/summary.cpp)
+    add_library(taroo::devirt ALIAS taroo_devirt)
+    target_link_libraries(taroo_devirt PUBLIC taroo::core taroo::image taroo::sem taroo::lift
+        PRIVATE taroo::arch taroo::analysis taroo::llvm taroo::bitwright taroo::z3)
+endif()
 
 # Differential testing against archsem's reference machine (JIT-executed).
 add_library(taroo_testing STATIC

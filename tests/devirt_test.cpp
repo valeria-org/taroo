@@ -1,5 +1,6 @@
 ﻿#include "taroo/devirt/eval.hpp"
 #include "taroo/devirt/explore.hpp"
+#include "taroo/devirt/export.hpp"
 #include "taroo/devirt/guest_cfg.hpp"
 #include "taroo/devirt/block_semantics.hpp"
 #include "taroo/devirt/lift.hpp"
@@ -1109,12 +1110,8 @@ TEST(Devirt, ExplorationReplaysOnlyTheForkingHandlerFromItsEntrySnapshot) {
             EXPECT_EQ(result->paths[*leaf.path].indexed_choices[0], index);
         }
     }
-    auto json = llvm::json::parse(devirt::exploration_json(*result));
-    ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
-    ASSERT_TRUE(json->getAsObject());
-    EXPECT_EQ(json->getAsObject()->getString("schema"), "taroo.exploration.v1");
-    EXPECT_EQ(json->getAsObject()->getArray("nodes")->size(), 5u);
-    EXPECT_EQ(json->getAsObject()->getArray("paths")->size(), 3u);
+    EXPECT_EQ(result->nodes.size(), 5u);
+    EXPECT_EQ(result->paths.size(), 3u);
     EXPECT_NE(devirt::exploration_dot(*result).find("n0 -> n1 [label=\"false\"]"), std::string::npos);
     for (const auto &path : result->paths) {
         EXPECT_EQ(path.handlers, 3u);
@@ -1443,9 +1440,6 @@ TEST(Devirt, CapturesNativePredicatesAndExecutableOutputExpressions) {
         ASSERT_EQ(result->semantic_writes.size(), 1u);
         auto output = path.semantic_value(8192, 8);
         EXPECT_TRUE(output.exact());
-        auto json = llvm::json::parse(output.json());
-        ASSERT_TRUE(static_cast<bool>(json));
-        EXPECT_TRUE(json->getAsObject()->getBoolean("exact").value_or(false));
         for (auto seed : {0ull, 9ull, 10ull, 0xffffffffffffffffull}) {
             auto bind = [&](const auto &expression) {
                 std::map<std::uint64_t, llvm::APInt> inputs;
@@ -1549,7 +1543,7 @@ TEST(Devirt, IndexedAddressConstraintsRetainCorrelatedReadsAndUnconstrainedBits)
             options.indexed_choices = {choice};
             auto result = evaluate_ir(ir, path, options);
             ASSERT_TRUE(result) << result.error().message;
-            EXPECT_EQ(result->next, 100u) << result->detail << '\n' << fork->fork_expression.json();
+            EXPECT_EQ(result->next, 100u) << result->detail << '\n' << fork->fork_expression.text();
             EXPECT_EQ(result->indexed_choices_taken, 1u);
             EXPECT_TRUE(result->memory_trace_complete);
             ASSERT_EQ(result->guards.size(), 1u);
@@ -1961,12 +1955,8 @@ TEST(Devirt, BlockSemanticsComposeHandlersAndOverlappingWrites) {
             EXPECT_EQ(actual->getZExtValue(), sum < 100 ? (sum & ~0xff00ull) | 0x2a00ull : sum);
         }
     }
-    auto exported = llvm::json::parse(devirt::block_semantics_json(*semantics));
-    ASSERT_TRUE(static_cast<bool>(exported));
-    auto *outcomes = exported->getAsObject()->getArray("outcomes");
-    ASSERT_NE(outcomes, nullptr);
-    EXPECT_TRUE((*outcomes)[0].getAsObject()->getBoolean("memory_trace_complete").value_or(false));
-    EXPECT_NE((*outcomes)[0].getAsObject()->getArray("memory_accesses"), nullptr);
+    EXPECT_TRUE(semantics->outcomes[0].memory_trace_complete);
+    EXPECT_FALSE(semantics->outcomes[0].memory_accesses.empty());
 }
 
 TEST(Devirt, LoopBlockSemanticsUseLocalInputsAndRecoverTheExitPredicate) {

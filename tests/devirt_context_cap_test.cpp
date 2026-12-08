@@ -26,7 +26,6 @@ devirt::EvalResult transfer(std::uint64_t target) {
 devirt::GuestRecoveryOptions cap_options(std::size_t cap) {
     devirt::GuestRecoveryOptions options;
     options.max_pointer_contexts_per_location = cap;
-    options.profile_states = true;
     options.eval.seed_return_address = false;
     return options;
 }
@@ -107,9 +106,10 @@ TEST(DevirtContextCap, DisabledKeepsExactContextsAndEnabledBoundsPartitions) {
     ASSERT_EQ(capped_entries.size(), 3u);
     EXPECT_EQ(plain->instructions.size(), capped->instructions.size());
     EXPECT_EQ(plain->instructions[0].edges.size(), capped->instructions[0].edges.size());
-    EXPECT_EQ(capped->state_profile[1].partitions, 3u);
-    EXPECT_EQ(capped->state_profile[1].overflow_merges, 2u);
-    EXPECT_EQ(plain->state_profile[1].overflow_merges, 0u);
+    EXPECT_EQ(capped->state_partitions, 4u);
+    EXPECT_EQ(plain->state_partitions, 6u);
+    EXPECT_GT(capped->widened_states, 0u);
+    EXPECT_EQ(plain->widened_states, 0u);
     for (unsigned i = 0; i < 5; ++i) {
         EXPECT_EQ(plain_entries[i].read(0x8000, 8), 0x1800u + 8 * i);
         EXPECT_TRUE(std::ranges::any_of(capped_entries, [&](const auto &entry) {
@@ -209,9 +209,8 @@ TEST(DevirtContextCap, ConcreteNativeFramesStaySeparateWhileEachFrameWidens) {
         EXPECT_EQ(capped->state_partitions, 5u);
         ASSERT_EQ(entries.size(), 4u);
         ASSERT_EQ(capped->instructions.size(), 2u);
-        EXPECT_EQ(capped->state_profile[1].partitions, 4u);
-        EXPECT_EQ(capped->state_profile[1].overflow_merges, 2u);
-        EXPECT_EQ(capped->state_profile[1].widenings, 2u);
+        EXPECT_EQ(capped->state_partitions, 5u);
+        EXPECT_EQ(capped->widened_states, 2u);
         for (unsigned frame = 0; frame < 2; ++frame) {
             unsigned exact = 0, joined = 0;
             for (const auto &entry : entries) {
@@ -259,12 +258,8 @@ TEST(DevirtContextCap, OverflowIdentitySurvivesWideningAndRequeuesToFixedPoint) 
     }, image, 0x1100, std::move(initial), cap_options(1));
     ASSERT_TRUE(cfg);
     EXPECT_TRUE(cfg->exploration_complete);
-    ASSERT_EQ(cfg->state_profile.size(), 2u);
-    const auto &loop = cfg->state_profile[0];
-    EXPECT_EQ(loop.partitions, 2u);
-    EXPECT_EQ(loop.epochs, 3u);
-    EXPECT_GE(loop.overflow_merges, 2u);
-    EXPECT_EQ(loop.widenings, 1u);
+    EXPECT_EQ(cfg->state_partitions, 3u);
+    EXPECT_EQ(cfg->widened_states, 1u);
     EXPECT_LT(cfg->evaluations, 10u);
     EXPECT_EQ(cfg->instructions[0].edges.size(), 2u);
 }
@@ -306,7 +301,7 @@ TEST(DevirtContextCap, UnknownFaultAndSparseEntryContractsRemainExplicit) {
         EXPECT_FALSE(cfg->exploration_complete);
         ASSERT_FALSE(cfg->unresolved.empty());
         EXPECT_NE(cfg->unresolved.back().find(devirt::to_string(stop)), std::string::npos);
-        EXPECT_EQ(cfg->state_profile[1].partitions, 2u);
+        EXPECT_EQ(cfg->state_partitions, 3u);
     }
     if (!devirt::symbolic_evaluation_available()) return;
     // Sparse entry domains are retained only with explicit membership guards.
@@ -398,6 +393,5 @@ TEST(DevirtContextCap, ArenaFailureStopsFurtherReplayAndSemanticEntryExport) {
     EXPECT_NE(cfg->unresolved[0].find("node limit exhaustion"), std::string::npos);
     EXPECT_EQ(later_handler_calls, 0u);
     EXPECT_TRUE(cfg->block_entries.empty());
-    EXPECT_EQ(cfg->state_profile[2].epochs, 0u);
 #endif
 }

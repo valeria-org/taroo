@@ -9,7 +9,6 @@ TEST(DevirtWorklistScheduling, CoalescesForwardReplayBeforeAdvancingLongSuffix) 
     devirt::GuestRecoveryOptions options;
     options.eval.seed_return_address = false;
     options.max_evaluations = 1000;
-    options.profile_states = true;
     llvm::KnownBits final(64);
     auto cfg = devirt::recover_guest_cfg([&](auto at, auto &memory, const auto &eval)
         -> Result<devirt::EvalResult> {

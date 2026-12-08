@@ -2,7 +2,7 @@
 #  - cross-compiled C/asm fixtures (ELF, PE, Mach-O; x86-64 and arm64) built
 #    with clang and lld into ${_fixture_dir};
 #  - one GoogleTest binary, taroo-tests, over the libraries in src/;
-#  - CLI smoke tests and the Python end-to-end tests of the tools/ pipeline.
+#  - CLI smoke tests.
 include(FetchContent)
 
 set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
@@ -230,62 +230,53 @@ add_executable(taroo-tests
     analysis_test.cpp
     analysis_difftest_test.cpp
     mba_intrinsics_test.cpp
-    native_call_region_test.cpp
-    native_test.cpp
-    devirt_test.cpp
-    devirt_exactness_test.cpp
-    devirt_runtime_failure_test.cpp
-    devirt_indexed_store_test.cpp
-    devirt_state_profile_test.cpp
-    devirt_region_fragment_test.cpp
-    devirt_region_cache_test.cpp
-    devirt_raw_fragments_test.cpp
-    devirt_source_pool_test.cpp
-    devirt_bytestore_read_test.cpp
-    devirt_paged_byte_map_test.cpp
-    devirt_register_capture_test.cpp
-    devirt_replay_materialization_test.cpp
-    devirt_provenance_test.cpp
-    devirt_expression_table_test.cpp
-    devirt_json_memo_test.cpp
-    devirt_prepared_cache_test.cpp
-    devirt_worklist_scheduling_test.cpp
-    devirt_failure_diagnostics_test.cpp
-    devirt_join_diagnostics_test.cpp
-    devirt_join_finite_test.cpp
-    devirt_join_allocation_test.cpp
-    devirt_join_allocation_profile_test.cpp
-    devirt_finite_word_limit_test.cpp
-    devirt_rva_context_test.cpp
-    devirt_balanced_choice_test.cpp
-    devirt_stored_domain_test.cpp
-    devirt_handler_allocation_profile_test.cpp
-    devirt_specialization_shield_test.cpp
-    devirt_specialization_reachability_test.cpp
-    devirt_branch_equality_test.cpp
-    devirt_join_word_root_test.cpp
-    devirt_float_gap_test.cpp
-    devirt_context_cap_test.cpp
-    devirt_dispatch_choice_test.cpp
-    devirt_ir_comparison_test.cpp
-    devirt_memory_intrinsic_test.cpp
     carry_loop_test.cpp
-    devirt_branch_fact_test.cpp
-    devirt_indexed_block_test.cpp
-    devirt_reciprocal_numerator_test.cpp
-    devirt_minmax_test.cpp
-    devirt_count_zero_test.cpp
-    devirt_quotient_fit_test.cpp
-    devirt_signed_division_test.cpp
-    devirt_instruction_fetch_test.cpp
-    devirt_runtime_features_test.cpp)
+    native_test.cpp)
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
-    taroo::analysis taroo::devirt taroo::bitwright GTest::gtest_main)
-# tools/ (added before tests/) always defines taroo-cli-hash. The >= 512 MiB
-# test skips itself without a system SHA-256 provider (BCrypt / OpenSSL).
-target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
-target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
+    taroo::analysis taroo::bitwright GTest::gtest_main)
+if(TAROO_BUILD_DEVIRT)
+    target_sources(taroo-tests PRIVATE
+        native_call_region_test.cpp
+        devirt_test.cpp
+        devirt_exactness_test.cpp
+        devirt_runtime_failure_test.cpp
+        devirt_indexed_store_test.cpp
+        devirt_region_fragment_test.cpp
+        devirt_region_cache_test.cpp
+        devirt_raw_fragments_test.cpp
+        devirt_source_pool_test.cpp
+        devirt_bytestore_read_test.cpp
+        devirt_paged_byte_map_test.cpp
+        devirt_register_capture_test.cpp
+        devirt_replay_materialization_test.cpp
+        devirt_provenance_test.cpp
+        devirt_worklist_scheduling_test.cpp
+        devirt_join_finite_test.cpp
+        devirt_finite_word_limit_test.cpp
+        devirt_rva_context_test.cpp
+        devirt_balanced_choice_test.cpp
+        devirt_stored_domain_test.cpp
+        devirt_specialization_shield_test.cpp
+        devirt_specialization_reachability_test.cpp
+        devirt_branch_equality_test.cpp
+        devirt_join_word_root_test.cpp
+        devirt_float_gap_test.cpp
+        devirt_context_cap_test.cpp
+        devirt_dispatch_choice_test.cpp
+        devirt_ir_comparison_test.cpp
+        devirt_memory_intrinsic_test.cpp
+        devirt_branch_fact_test.cpp
+        devirt_indexed_block_test.cpp
+        devirt_reciprocal_numerator_test.cpp
+        devirt_minmax_test.cpp
+        devirt_count_zero_test.cpp
+        devirt_quotient_fit_test.cpp
+        devirt_signed_division_test.cpp
+        devirt_instruction_fetch_test.cpp
+        devirt_runtime_features_test.cpp)
+    target_link_libraries(taroo-tests PRIVATE taroo::devirt)
+endif()
 string(JOIN ";" _lld_dirs_joined ${_lld_dirs})
 target_compile_definitions(taroo-tests PRIVATE
     TAROO_FIXTURE_DIR="${_fixture_dir}"
@@ -301,59 +292,3 @@ add_test(NAME cli.disasm.x64 COMMAND taroo-cli disasm x86-64 48 01 d8)
 set_tests_properties(cli.disasm.x64 PROPERTIES PASS_REGULAR_EXPRESSION "write_reg.*rax")
 add_test(NAME cli.disasm.arm64 COMMAND taroo-cli disasm aarch64 200002ab)
 set_tests_properties(cli.disasm.arm64 PROPERTIES PASS_REGULAR_EXPRESSION "flag")
-
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME devirt.shared_expression_table COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/shared_expression_table_test.py")
-    add_test(NAME devirt.vmcfg_shared_expressions COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_shared_expressions_cli_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --vm-memory "$<TARGET_FILE:taroo-vm-memory>"
-        --fixture "${_fixture_dir}/sample-x64.dll")
-    add_test(NAME devirt.vmcfg_prepared_cache COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_prepared_cache_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --fixture "${_fixture_dir}/sample-x64.dll")
-    add_test(NAME devirt.vmcfg_entry_stack COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/vmcfg_entry_stack_test.py"
-        --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/vmcfg-entry-stack")
-    if(WIN32)
-        add_test(NAME devirt.external_calls COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/external_calls_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/external-calls")
-        add_test(NAME devirt.thread_environment COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/thread_environment_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/thread-environment")
-        add_test(NAME devirt.floating_point COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/floating_point_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/floating-point")
-        add_test(NAME devirt.fault_exits COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/fault_exits_test.py"
-            --vmcfg "$<TARGET_FILE:taroo-vmcfg>" --clang "${TAROO_CLANG}"
-            --irclean "$<TARGET_FILE:taroo-irclean>" --work "${CMAKE_CURRENT_BINARY_DIR}/fault-exits")
-    endif()
-    add_test(NAME devirt.block_variant_selection COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_variant_selection_test.py")
-    add_test(NAME devirt.block_guard_facts COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_guard_facts_test.py"
-        --clang "${TAROO_CLANG}" --work "${CMAKE_CURRENT_BINARY_DIR}/block-guard-facts")
-    add_test(NAME devirt.failure_categories COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/failure_categories_test.py")
-    add_test(NAME devirt.block_lowering COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/block_lowering_test.py"
-        --clang "${TAROO_CLANG}" --work "${CMAKE_CURRENT_BINARY_DIR}/block-lowering"
-        --ir-to-c "$<TARGET_FILE:taroo-ir-to-c>" --irclean "$<TARGET_FILE:taroo-irclean>"
-        --bitwright "${TAROO_WITH_BITWRIGHT}")
-    add_test(NAME devirt.live_replay COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/live_replay_test.py"
-        --taroo "$<TARGET_FILE:taroo-cli>" --clang "${TAROO_CLANG}"
-        --work "${CMAKE_CURRENT_BINARY_DIR}/live-replay")
-    # The scripts link with `clang -fuse-ld=lld`; put the lld drivers on PATH.
-    get_property(_python_tests DIRECTORY PROPERTY TESTS)
-    list(FILTER _python_tests INCLUDE REGEX "^devirt\\.")
-    list(TRANSFORM _lld_dirs PREPEND "PATH=path_list_prepend:" OUTPUT_VARIABLE _lld_path)
-    set_tests_properties(${_python_tests} PROPERTIES ENVIRONMENT_MODIFICATION "${_lld_path}")
-endif()

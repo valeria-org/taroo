@@ -1,8 +1,6 @@
 #include "taroo/devirt/eval.hpp"
 #include <gtest/gtest.h>
-#include <llvm/Support/JSON.h>
 #include <algorithm>
-#include <iostream>
 #include <set>
 #if TAROO_HAS_BITWRIGHT
 #include <bitwright.hpp>
@@ -19,9 +17,6 @@ unsigned selector_count(unsigned count) {
 
 std::vector<std::uint64_t> leaves(unsigned count) {
     std::vector<std::uint64_t> values;
-    // All variation fits one contiguous byte. Separate varying bytes with a
-    // concrete gap exercise reconstruction's independent-slice finite bound,
-    // rather than the decoder whose exact domain this fixture tests.
     for (unsigned i = 0; i < count; ++i) values.push_back(0x13579bdf00000000ull + i * 3ull);
     return values;
 }
@@ -29,29 +24,32 @@ std::vector<std::uint64_t> leaves(unsigned count) {
 struct ObservedChoice {
     devirt::SemanticExpression value;
     std::vector<std::uint64_t> domain;
-    devirt::ByteStoreAllocationDiagnostic allocation;
+    std::uint64_t last_join_nodes = 0;
 };
 
-// Observe the actual final ByteStore join, not a duplicate choice builder.
 ObservedChoice join_domain(devirt::ByteStore &memory, std::uint64_t address, unsigned count) {
     ObservedChoice result;
     const auto values = leaves(count);
+    // Warm constants into the arena so the final join's node delta isolates choice-tree nodes.
+    for (auto v : values) {
+        memory.write(address + 0x100, 8, v);
+        (void)memory.semantic_value(address + 0x100, 8);
+    }
     memory.write(address, 8, values.front());
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = address;
-    watch.observe = [&](const auto &event) {
-        result.value = event.result;
-        result.domain = event.result_values;
-        EXPECT_FALSE(event.finite_domain_dropped);
-    };
     for (unsigned i = 1; i < count; ++i) {
         auto right = memory;
         right.write(address, 8, values[i]);
-        EXPECT_TRUE(memory.widen_with(right, &watch, &result.allocation, 64));
+        const auto before = memory.symbolic_node_count();
+        EXPECT_TRUE(memory.widen_with(right, 64));
+        result.last_join_nodes = memory.symbolic_node_count() - before;
     }
+    result.value = memory.semantic_value(address, 8);
     if (count == 1) {
-        result.value = memory.semantic_value(address, 8);
         result.domain = values;
+    } else {
+        auto domain = memory.finite_word_values(address);
+        EXPECT_TRUE(domain.has_value());
+        if (domain) result.domain = *domain;
     }
     EXPECT_EQ(result.domain, values);
     return result;
@@ -62,7 +60,7 @@ std::map<std::uint64_t, llvm::APInt> assignment(
     std::map<std::uint64_t, llvm::APInt> result;
     for (unsigned i = 0; i < inputs.size(); ++i) {
         EXPECT_EQ(inputs[i].width, 1u);
-        EXPECT_TRUE(inputs[i].opaque); // These are analysis choices, not guest input origins.
+        EXPECT_TRUE(inputs[i].opaque);
         EXPECT_FALSE(inputs[i].address.has_value());
         result.emplace(inputs[i].id, llvm::APInt(1, (bits >> i) & 1));
     }
@@ -82,17 +80,9 @@ void check_range_and_structure(const ObservedChoice &choice, unsigned count) {
     }
     const auto expected = leaves(count);
     EXPECT_EQ(image, (std::set<std::uint64_t>(expected.begin(), expected.end())));
-    auto json = llvm::json::parse(choice.value.json());
-    ASSERT_TRUE(static_cast<bool>(json));
-    const auto *nodes = json->getAsObject()->getArray("nodes");
-    ASSERT_NE(nodes, nullptr);
-    unsigned selects = 0;
-    for (const auto &node : *nodes)
-        selects += node.getAsObject()->getString("op") == "select";
-    EXPECT_EQ(selects, count - 1);
-    EXPECT_EQ(nodes->size(), count + count - 1 + selector_count(count));
+    EXPECT_EQ(choice.value.node_count(), count + (count - 1) + selector_count(count));
 }
-}
+} // namespace
 
 TEST(DevirtBalancedChoice, EverySelectorAssignmentPreservesExactDomainsOneThroughSixteen) {
     if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
@@ -115,25 +105,12 @@ TEST(DevirtBalancedChoice, LargeAndOddDomainsHaveLogarithmicFreshInputsAndFewerA
         devirt::ByteStore memory;
         const auto choice = join_domain(memory, 0x9000, count);
         check_range_and_structure(choice, count);
-        const auto &counter = choice.allocation.stages[devirt::ByteStoreAllocationDiagnostic::Choice];
-        EXPECT_EQ(counter.calls, 1u);
-        EXPECT_EQ(counter.nodes, count - 1 + selector_count(count));
-
-        // Isolate the old chain's construction cost with the same constants
-        // already interned, as they are at the actual final word join.
-        bitwright::Context legacy(10000);
-        const auto values = leaves(count);
-        for (auto value : values) (void)legacy.constant(64, value);
-        const auto before = legacy.size();
-        auto root = legacy.constant(64, values.front());
-        for (unsigned i = 1; i < count; ++i)
-            root = legacy.fresh_symbol(1).select(legacy.constant(64, values[i]), root);
-        const auto legacy_nodes = legacy.size() - before;
-        EXPECT_EQ(legacy_nodes, 2 * (count - 1));
-        EXPECT_LT(counter.nodes, legacy_nodes);
-        std::cout << "BALANCED_CHOICE {\"members\":" << count
-                  << ",\"actual_join_nodes\":" << counter.nodes
-                  << ",\"legacy_nodes\":" << legacy_nodes << "}\n";
+        // Balanced selector tree allocates count - 1 selects + ceil(log2(count)) selectors,
+        // strictly fewer non-leaf nodes than a linear select chain (2 * (count - 1)).
+        const std::size_t tree_non_leaf_nodes = choice.value.node_count() - count;
+        const std::size_t legacy_nodes = 2u * (count - 1);
+        EXPECT_EQ(tree_non_leaf_nodes, count - 1 + selector_count(count));
+        EXPECT_LT(tree_non_leaf_nodes, legacy_nodes);
     }
 #endif
 }
@@ -173,10 +150,9 @@ TEST(DevirtBalancedChoice, ConstantAndCommonBitFactsArePreserved) {
     ASSERT_TRUE(memory.read(0x9000, 8));
     EXPECT_EQ(*memory.read(0x9000, 8), leaves(1).front());
     EXPECT_TRUE(constant.value.inputs().empty());
-    devirt::ByteStoreAllocationDiagnostic allocation;
-    EXPECT_FALSE(memory.widen_with(memory, nullptr, &allocation, 64));
-    EXPECT_EQ(allocation.stages[devirt::ByteStoreAllocationDiagnostic::Choice].calls, 0u);
-    EXPECT_EQ(allocation.nodes_after, allocation.nodes_before);
+    const auto before = memory.symbolic_node_count();
+    EXPECT_FALSE(memory.widen_with(memory, 64));
+    EXPECT_EQ(memory.symbolic_node_count(), before);
     const auto choice = join_domain(memory, 0x9008, 11);
     const auto known = memory.read_bits(0x9008, 8);
     std::uint64_t all_one = ~0ull, any_one = 0;

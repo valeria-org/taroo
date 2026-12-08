@@ -23,8 +23,6 @@
 //     path read, wrote and assumed.
 //   - EvalOptions: replay choices for the forks a previous run stopped at,
 //     budgets, and what to capture.
-//   - The ByteStoreJoin* and *AllocationDiagnostic structs only observe work
-//     the evaluator and the CFG join already do; they never change results.
 
 #include "taroo/core/error.hpp"
 #include "taroo/devirt/expression.hpp"
@@ -58,131 +56,6 @@ class Evaluator;
 bool symbolic_evaluation_available() noexcept;
 // Node capacity of symbolic arenas created from now on (default 2^20).
 void set_symbolic_arena_capacity(std::uint32_t nodes) noexcept;
-
-// Passive observations only: all node counts refer to operations evaluation
-// already performs. The caller owns this object so errors retain partial data.
-struct EvalAllocationDiagnostic {
-    enum Stage : unsigned { Initialize, Instruction, Finalize, Count };
-    enum Category : unsigned { Ordinary, Read, Write, Intrinsic, Call, Branch, Return };
-    struct Counter {
-        std::uint64_t calls = 0, nodes = 0, peak_call_nodes = 0;
-        double seconds = 0;
-    };
-    struct InstructionRecord {
-        std::uint64_t step = 0, nodes_before = 0, nodes_after = 0;
-        std::optional<std::uint64_t> native_pc;
-        const char *opcode = ""; // LLVM's immutable opcode name, never an IR pointer
-        Category category = Ordinary;
-        bool failed = false;
-    };
-    std::array<Counter, Count> stages{};
-    std::uint64_t nodes_before = 0, nodes_after = 0, instructions_observed = 0;
-    Stage last_stage = Initialize;
-    std::optional<InstructionRecord> last_instruction;
-    std::vector<InstructionRecord> instructions; // top 32; failed instruction retained
-    bool failed = false, instructions_truncated = false;
-    bool cache_used = false, cache_hit = false;
-    double region_seconds = 0, lift_seconds = 0, evaluation_seconds = 0;
-
-    void retain(InstructionRecord record) noexcept;
-    void mark_failed() noexcept;
-};
-
-// Optional read-only observations of computations widening already performs
-// (ByteStore::widen_with with a ByteStoreJoinWatch). Raw expressions are
-// specialized by the existing path facts, before simplification. A missing
-// finite set means the existing analysis found no bounded set: observers
-// never rerun finite analysis, and the raw/normalized/effective sets report
-// only the computations recovery performed, with explicit evaluation flags.
-//
-// One byte of a watched word, as one side of the join held it.
-struct ByteStoreJoinByte {
-    std::optional<std::uint64_t> value;
-    unsigned known_zero = 0, known_one = 0, offset = 0;
-    std::string source;
-    SemanticExpression expression;
-};
-// Another word the watch asked about, as both sides held it before the join.
-struct ByteStoreJoinRelatedWord {
-    std::uint64_t address = 0;
-    llvm::KnownBits left{64}, right{64};
-    std::array<ByteStoreJoinByte, 8> left_bytes, right_bytes;
-    std::vector<std::uint64_t> left_joined_values, right_joined_values;
-    std::size_t left_joined_values_count = 0, right_joined_values_count = 0;
-};
-// What the join saw and decided for one watched word.
-struct ByteStoreJoinObservation {
-    std::uint64_t address = 0;
-    llvm::KnownBits left{64}, right{64}, joined{64};
-    SemanticExpression left_raw, left_normalized, right_raw, right_normalized, result;
-    std::array<ByteStoreJoinByte, 8> left_bytes, right_bytes;
-    std::optional<std::vector<std::uint64_t>> left_values, right_values;
-    std::optional<std::vector<std::uint64_t>> left_normalized_values, right_normalized_values;
-    std::optional<std::vector<std::uint64_t>> left_raw_values, right_raw_values;
-    // Live whole-word certificates, invalidated by every overlapping write.
-    std::optional<std::vector<std::uint64_t>> left_stored_values, right_stored_values;
-    bool left_raw_finite_evaluated = false, right_raw_finite_evaluated = false;
-    std::vector<std::uint64_t> result_values;
-    // Original stores, before any widening word write; never materialized.
-    std::vector<ByteStoreJoinRelatedWord> related_words;
-    bool related_words_truncated = false;
-    bool drop_bindings = false, left_expression_dropped = false, finite_domain_dropped = false;
-    std::string_view decision;
-};
-// Which word to observe during a join, and where to report it.
-struct ByteStoreJoinWatch {
-    std::uint64_t address = 0;
-    unsigned bytes = 8; // callers bound to 1..64 and reject wrapping ranges
-    // At most 16 distinct aligned 8-byte words. Direct users are defensively
-    // truncated; guest recovery validates these before any replay.
-    std::vector<std::uint64_t> related_addresses;
-    std::function<void(const ByteStoreJoinObservation &)> observe;
-};
-
-// Allocation observations of existing widening computations only. Stages are
-// disjoint; counters also retain allocations made before a symbolic exception.
-struct ByteStoreAllocationDiagnostic {
-    enum Stage : unsigned { Reconstruct, Specialize, Simplify, Finite, Choice, Count };
-    struct Counter {
-        std::uint64_t calls = 0, nodes = 0;
-        std::uint64_t peak_call_nodes = 0, peak_word_address = 0;
-    };
-    std::array<Counter, Count> stages{};
-    std::uint64_t nodes_before = 0, nodes_after = 0, word_address = 0;
-    enum Operand : unsigned { Left, Right, Merged };
-    Operand last_operand = Left;
-    Stage last_stage = Reconstruct;
-    bool failed = false;
-
-    // Size reads observe a monotonically growing arena; they create no nodes.
-    // Factored out so partial allocations on exceptions can be tested without
-    // exhausting the production arena or changing its capacity.
-    template<class Size, class Operation>
-    auto measure(Stage stage, Size &&size, Operation &&operation) {
-        last_stage = stage;
-        auto &counter = stages[stage];
-        ++counter.calls;
-        const auto before = size();
-        auto finish = [&] {
-            nodes_after = size();
-            const auto delta = nodes_after - before;
-            counter.nodes += delta;
-            if (delta > counter.peak_call_nodes) {
-                counter.peak_call_nodes = delta;
-                counter.peak_word_address = word_address;
-            }
-        };
-        try {
-            auto result = operation();
-            finish();
-            return result;
-        } catch (...) {
-            finish();
-            failed = true;
-            throw;
-        }
-    }
-};
 
 // Guest memory as bytes: those written, over those the image maps. A byte
 // nothing wrote and the image does not map reads as unknown.
@@ -224,11 +97,11 @@ public:
     // `pointer_like`, given on a loop's back edge, caps a finite union whose
     // values are not all pointer-like at `data_word_values`: loop data widens
     // to bit facts at once while pointer alternatives stay exact.
-    bool widen_with(const ByteStore &other, const ByteStoreJoinWatch *watch = nullptr,
-                    ByteStoreAllocationDiagnostic *allocations = nullptr,
-                    unsigned finite_word_values = 16,
+    bool widen_with(const ByteStore &other, unsigned finite_word_values = 16,
                     const std::function<bool(std::uint64_t)> *pointer_like = nullptr,
                     unsigned data_word_values = 1);
+    // Finite alternative values retained for the aligned 8-byte word at `address`, if any.
+    std::optional<std::vector<std::uint64_t>> finite_word_values(std::uint64_t address) const;
     // Exact expression of the current bytes, subject to this snapshot's path
     // choices. Reading allocates stable leaves for previously unknown inputs.
     SemanticExpression semantic_value(std::uint64_t address, unsigned bytes) { return semantic_value(address, bytes, true); }
@@ -251,7 +124,6 @@ public:
 
 private:
     friend class Evaluator;
-    friend struct GuestFailureDiagnosticBuilder;
     void invalidate_imports(std::uint64_t address, unsigned bytes);
     // Drops the symbolic facts a write over the range invalidates: the
     // bytes' expression slices and the joined domains of the touched words.
@@ -486,8 +358,6 @@ struct EvalResult {
 };
 
 struct EvalOptions {
-    // Disabled by default. Never changes symbolic operations or their order.
-    EvalAllocationDiagnostic *allocation_profile = nullptr;
     // Requires capture_semantics. Records actual runtime memory operations,
     // never a finite set of alternative addresses as multiple real reads.
     bool capture_memory_effects = false;

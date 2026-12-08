@@ -5,7 +5,7 @@
 // predicate rewrites as taroo's clean pipeline to its standalone LLVM module
 // (or another caller-supplied LLVM module):
 //   1. lift::optimize, then up to kMaxMbaRounds of analysis::simplify_mba;
-//   2. analysis::simplify_predicates, whose proofs go to <output>.proofs.json;
+//   2. analysis::simplify_predicates;
 //   3. with --unary, drop an initial-state pointer parameter that the
 //      optimized code provably never uses.
 #include "taroo/analysis/mba.hpp"
@@ -17,7 +17,6 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/SourceMgr.h>
-#include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdio>
@@ -101,22 +100,6 @@ int main(int argc, char **argv) {
     module->print(output, nullptr);
     output.flush();
     if (output.has_error()) { std::println(stderr, "LLVM output write failed"); return 1; }
-    std::println("{} -> {} instructions; {} MBA rewrites", before, after, rewrites);
-    llvm::raw_fd_ostream proof_output(std::string(argv[2]) + ".proofs.json", error);
-    if (error) { std::println(stderr, "{}", error.message()); return 1; }
-    llvm::json::OStream json(proof_output, 2);
-    json.object([&] {
-        json.attribute("schema", "taroo.predicate_proofs.v1");
-        json.attribute("scope", "All bit-vector inputs, without source or path assumptions");
-        json.attributeArray("proofs", [&] {
-            for (const auto &proof : *proofs) json.object([&] {
-                json.attribute("function", proof.function);
-                json.attribute("before", proof.before);
-                json.attribute("after", proof.after);
-            });
-        });
-    });
-    proof_output.flush();
-    if (proof_output.has_error()) { std::println(stderr, "predicate proof output write failed"); return 1; }
-    std::println("{} predicate replacements proved equivalent", proofs->size());
+    std::println("{} -> {} instructions; {} MBA rewrites; {} predicate replacements proved equivalent",
+                 before, after, rewrites, proofs->size());
 }

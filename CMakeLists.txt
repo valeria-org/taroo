@@ -17,6 +17,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TAROO_BUILD_TESTS "Build taroo tests" ON)
+option(TAROO_BUILD_DEVIRT "Build VM devirtualization library and tools" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(TarooOptions)

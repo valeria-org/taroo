@@ -16,24 +16,14 @@ devirt::ByteStore sparse(unsigned count, unsigned limit = 16, unsigned offset = 
     devirt::ByteStore memory;
     const auto values = domain(count, offset);
     memory.write(address, 8, values.front());
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = address;
-    unsigned observations = 0;
-    watch.observe = [&](const auto &event) {
-        ++observations;
-        EXPECT_EQ(event.result_values, std::vector<std::uint64_t>(values.begin(), values.begin() + observations + 1));
-        EXPECT_FALSE(event.finite_domain_dropped);
-        if (observations > 1) {
-            ASSERT_TRUE(event.left_stored_values);
-            EXPECT_EQ(event.left_stored_values->size(), observations);
-        }
-    };
     for (unsigned i = 1; i < count; ++i) {
         auto incoming = memory;
         incoming.write(address, 8, values[i]);
-        EXPECT_TRUE(memory.widen_with(incoming, &watch, nullptr, limit));
+        EXPECT_TRUE(memory.widen_with(incoming, limit));
+        auto stored = memory.finite_word_values(address);
+        EXPECT_TRUE(stored.has_value());
+        if (stored) EXPECT_EQ(*stored, std::vector<std::uint64_t>(values.begin(), values.begin() + i + 1));
     }
-    EXPECT_EQ(observations, count - 1);
     return memory;
 }
 std::set<std::uint64_t> value_image(const devirt::SemanticExpression &value) {
@@ -52,7 +42,7 @@ std::set<std::uint64_t> value_image(const devirt::SemanticExpression &value) {
     }
     return result;
 }
-}
+} // namespace
 
 TEST(DevirtStoredDomain, SplitByteSlicesRetainSparseWordDomainAndRebaseGuard) {
     if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
@@ -65,8 +55,6 @@ TEST(DevirtStoredDomain, SplitByteSlicesRetainSparseWordDomainAndRebaseGuard) {
         ASSERT_EQ(guards.size(), 1u);
         const auto value = memory.semantic_value(address, 8);
         ASSERT_TRUE(value.exact());
-        // Exhaustive byte pairs include every genuine member and every
-        // Cartesian-product hole that independent slice inference invents.
         for (unsigned lo = 0; lo < count; ++lo) for (unsigned hi = 0; hi < count; ++hi) {
             const auto candidate = base + lo + (hi << 16);
             std::map<std::uint64_t, llvm::APInt> bindings;
@@ -79,7 +67,8 @@ TEST(DevirtStoredDomain, SplitByteSlicesRetainSparseWordDomainAndRebaseGuard) {
             EXPECT_EQ(allowed->getBoolValue(), lo == hi);
             if (lo == hi) {
                 const auto selected = value.evaluate(bindings);
-                ASSERT_TRUE(selected); EXPECT_EQ(selected->getZExtValue(), candidate);
+                ASSERT_TRUE(selected);
+                EXPECT_EQ(selected->getZExtValue(), candidate);
             }
         }
     }
@@ -88,19 +77,10 @@ TEST(DevirtStoredDomain, SplitByteSlicesRetainSparseWordDomainAndRebaseGuard) {
 TEST(DevirtStoredDomain, IndependentArenasRetainBothIncomingCertificates) {
     if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
     auto left = sparse(8), right = sparse(8, 16, 8);
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = address;
-    bool observed = false;
-    watch.observe = [&](const auto &event) {
-        observed = true;
-        ASSERT_TRUE(event.left_stored_values); ASSERT_TRUE(event.right_stored_values);
-        EXPECT_EQ(*event.left_stored_values, domain(8));
-        EXPECT_EQ(*event.right_stored_values, domain(8, 8));
-        EXPECT_FALSE(event.right_raw); // No foreign-arena expression import.
-        EXPECT_EQ(event.result_values, domain(16));
-    };
-    EXPECT_TRUE(left.widen_with(right, &watch));
-    EXPECT_TRUE(observed);
+    EXPECT_EQ(left.finite_word_values(address), domain(8));
+    EXPECT_EQ(right.finite_word_values(address), domain(8, 8));
+    EXPECT_TRUE(left.widen_with(right));
+    EXPECT_EQ(left.finite_word_values(address), domain(16));
     const auto expected = domain(16);
     EXPECT_EQ(value_image(left.semantic_value(address, 8)), (std::set<std::uint64_t>(expected.begin(), expected.end())));
 }
@@ -112,20 +92,11 @@ TEST(DevirtStoredDomain, PartialWritesForgetAndBitWritesInvalidateCertificates) 
         if (operation == 0) changed.write(address + 1, 1, 0xff);
         else if (operation == 1) changed.forget(address + 1, 1);
         else changed.write_bits(address + 1, llvm::KnownBits(8));
+        EXPECT_FALSE(changed.finite_word_values(address).has_value());
         incoming.write(address, 8, domain(4).back());
-        devirt::ByteStoreJoinWatch watch;
-        watch.address = address;
-        bool observed = false;
-        watch.observe = [&](const auto &event) {
-            observed = true;
-            EXPECT_FALSE(event.left_stored_values);
-            EXPECT_FALSE(event.right_stored_values);
-            if (operation) EXPECT_FALSE(event.left_values);
-            else if (event.left_values)
-                for (auto value : *event.left_values) EXPECT_EQ((value >> 8) & 0xff, 0xffu);
-        };
-        EXPECT_TRUE(changed.widen_with(incoming, &watch));
-        EXPECT_TRUE(observed);
+        EXPECT_FALSE(incoming.finite_word_values(address).has_value());
+        EXPECT_TRUE(changed.widen_with(incoming));
+        if (operation != 0) EXPECT_FALSE(changed.finite_word_values(address).has_value());
     }
 }
 
@@ -136,21 +107,8 @@ TEST(DevirtStoredDomain, UnknownAndOverflowIncomingDomainsAreNeverTruncated) {
         auto right = left;
         if (mode == 0) right.forget(address, 8);
         else right.write(address, 8, domain(mode == 2 ? 18 : 17).back());
-        devirt::ByteStoreJoinWatch watch;
-        watch.address = address;
-        bool observed = false;
-        watch.observe = [&](const auto &event) {
-            observed = true;
-            EXPECT_TRUE(event.finite_domain_dropped);
-            EXPECT_TRUE(event.result_values.empty());
-            if (mode == 2) {
-                ASSERT_TRUE(event.left_stored_values);
-                EXPECT_EQ(event.left_stored_values->size(), 17u);
-                EXPECT_FALSE(event.left_values);
-            }
-        };
-        EXPECT_TRUE(left.widen_with(right, &watch, nullptr, 16));
-        EXPECT_TRUE(observed);
+        EXPECT_TRUE(left.widen_with(right, 16));
+        EXPECT_FALSE(left.finite_word_values(address).has_value());
         EXPECT_TRUE(left.begin_semantic_block(true).empty());
     }
 }

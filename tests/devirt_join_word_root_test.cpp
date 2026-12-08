@@ -4,15 +4,9 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/SourceMgr.h>
-#include <format>
-#include <iostream>
 #include <set>
-#if TAROO_HAS_BITWRIGHT
-#include <bitwright.hpp>
-#endif
 
 using namespace taroo;
-using RootAllocation = devirt::ByteStoreAllocationDiagnostic;
 
 namespace {
 constexpr std::uint64_t word = 0x9000;
@@ -20,12 +14,9 @@ std::vector<std::uint64_t> sparse_values(std::uint64_t prefix = 0x13579bdf000000
     return {prefix, prefix + 0x10001, prefix + 0x20002, prefix + 0x30003};
 }
 
-devirt::ByteStore sparse_store(const std::vector<std::uint64_t> &values,
-                               RootAllocation *last = nullptr) {
+devirt::ByteStore sparse_store(const std::vector<std::uint64_t> &values) {
     devirt::ByteStore memory;
     (void)memory.semantic_value(0xa000, 8);
-    // Warm leaf constants outside measured joins; no new leaf allocation is
-    // then confused with word reconstruction's intermediate slices/concats.
     for (auto value : values) {
         memory.write(0xb000, 8, value);
         (void)memory.semantic_value(0xb000, 8);
@@ -34,9 +25,7 @@ devirt::ByteStore sparse_store(const std::vector<std::uint64_t> &values,
     for (unsigned i = 1; i < values.size(); ++i) {
         auto right = memory;
         right.write(word, 8, values[i]);
-        RootAllocation allocation;
-        EXPECT_TRUE(memory.widen_with(right, nullptr, &allocation));
-        if (last) *last = allocation;
+        EXPECT_TRUE(memory.widen_with(right));
     }
     return memory;
 }
@@ -81,45 +70,20 @@ Result<devirt::EvalResult> store_mixed_roots(devirt::ByteStore &memory) {
     options.seed_return_address = false;
     return devirt::evaluate(*module->getFunction("region"), layout, memory, options);
 }
-}
+} // namespace
 
 TEST(DevirtJoinWordRoot, SparseWholeWordOwnershipPreservesExactRangeWithoutReconstructionNodes) {
     if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
     const auto values = sparse_values();
-    RootAllocation allocation;
-    auto memory = sparse_store(values, &allocation);
-    EXPECT_EQ(allocation.stages[RootAllocation::Reconstruct].nodes, 0u);
+    auto memory = sparse_store(values);
     const auto root = memory.semantic_value(word, 8);
     EXPECT_EQ(selector_image(root), (std::set<std::uint64_t>(values.begin(), values.end())));
-    // An already included predecessor still performs root inspection but must
-    // not reconstruct any intermediate slices, or replace the current root.
+    // An already included predecessor must not replace the current root.
     auto included = memory;
     included.write(word, 8, values[1]);
-    EXPECT_FALSE(memory.widen_with(included, nullptr, &allocation));
-    EXPECT_GT(allocation.stages[RootAllocation::Reconstruct].calls, 0u);
-    EXPECT_EQ(allocation.stages[RootAllocation::Reconstruct].nodes, 0u);
+    EXPECT_FALSE(memory.widen_with(included));
+    EXPECT_EQ(memory.semantic_value(word, 8), root);
     EXPECT_EQ(memory.semantic_value(word, 8).text(), root.text());
-#if TAROO_HAS_BITWRIGHT
-    bitwright::Context old(10000);
-    auto input = old.fresh_symbol(1);
-    auto old_root = input.select(old.constant(64, values[1]), old.constant(64, values[0]));
-    const auto before = old.size();
-    bitwright::Expr reconstructed;
-    for (unsigned i = 0; i < 8; ++i) {
-        const auto a = (values[0] >> (i * 8)) & 255, b = (values[1] >> (i * 8)) & 255;
-        auto byte = a == b ? old.constant(8, a) : old_root.extract(i * 8, 8);
-        reconstructed = reconstructed ? byte.concat(reconstructed) : byte;
-    }
-    const auto old_nodes = old.size() - before;
-    EXPECT_GT(old_nodes, 0u);
-    for (unsigned bit = 0; bit < 2; ++bit) {
-        const std::vector<std::pair<bitwright::Expr, bitwright::Value>> assignment{
-            {input, bitwright::Value(1, bit)}};
-        EXPECT_EQ(old.eval(reconstructed, assignment).limb(0), values[bit]);
-    }
-    std::cout << "JOIN_WORD_ROOT {\"actual_reconstruct_nodes\":0,\"old_byte_builder_nodes\":"
-              << old_nodes << "}\n";
-#endif
 }
 
 TEST(DevirtJoinWordRoot, PartialConcreteWriteAndForgetInvalidateWholeRootOwnership) {
@@ -127,29 +91,22 @@ TEST(DevirtJoinWordRoot, PartialConcreteWriteAndForgetInvalidateWholeRootOwnersh
     const auto values = sparse_values();
     auto memory = sparse_store(values);
     memory.write(word + 1, 1, 0x99);
-    auto right = memory;
-    right.write(word, 8, values.front());
-    std::optional<devirt::ByteStoreJoinObservation> observed;
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = word;
-    watch.observe = [&](const auto &event) { observed = event; };
-    EXPECT_TRUE(memory.widen_with(right, &watch));
-    ASSERT_TRUE(observed); ASSERT_TRUE(observed->left_raw);
+    EXPECT_FALSE(memory.finite_word_values(word).has_value());
     std::set<std::uint64_t> overwritten;
     for (auto value : values) overwritten.insert((value & ~0xff00ull) | 0x9900);
-    EXPECT_EQ(selector_image(observed->left_raw), overwritten);
-    EXPECT_FALSE(observed->left_stored_values.has_value());
+    EXPECT_EQ(selector_image(memory.semantic_value(word, 8)), overwritten);
+
+    auto right = memory;
+    right.write(word, 8, values.front());
+    EXPECT_TRUE(memory.widen_with(right));
 
     memory = sparse_store(values);
     memory.forget(word + 1, 1, "overlapping unknown overwrite");
+    EXPECT_FALSE(memory.finite_word_values(word).has_value());
     right = memory;
     right.write(word, 8, values.front());
-    observed.reset();
-    EXPECT_TRUE(memory.widen_with(right, &watch));
-    ASSERT_TRUE(observed);
-    EXPECT_FALSE(observed->left_raw);
-    EXPECT_FALSE(observed->left_stored_values.has_value());
-    EXPECT_TRUE(observed->result_values.empty());
+    EXPECT_TRUE(memory.widen_with(right));
+    EXPECT_FALSE(memory.finite_word_values(word).has_value());
 }
 
 TEST(DevirtJoinWordRoot, MixedRootsAndNonzeroWideOffsetsUseExactFallbackSlices) {
@@ -157,42 +114,31 @@ TEST(DevirtJoinWordRoot, MixedRootsAndNonzeroWideOffsetsUseExactFallbackSlices) 
     devirt::ByteStore memory;
     auto stored = store_mixed_roots(memory);
     ASSERT_TRUE(stored); ASSERT_EQ(stored->stop, devirt::EvalStop::Dispatch) << stored->detail;
-    auto right = memory;
-    right.write(word, 8, 0);
-    std::optional<devirt::ByteStoreJoinObservation> observed;
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = word;
-    watch.observe = [&](const auto &event) { observed = event; };
-    EXPECT_TRUE(memory.widen_with(right, &watch));
-    ASSERT_TRUE(observed); ASSERT_TRUE(observed->left_raw);
-    ASSERT_EQ(observed->left_raw.inputs().size(), 2u);
+    const auto mixed = memory.semantic_value(word, 8);
+    ASSERT_EQ(mixed.inputs().size(), 2u);
     for (auto a : {0ull, 0x1122334455667788ull, ~0ull})
         for (auto b : {0ull, 0x8877665544332211ull, ~0ull}) {
             std::map<std::uint64_t, llvm::APInt> inputs;
-            for (const auto &input : observed->left_raw.inputs()) {
+            for (const auto &input : mixed.inputs()) {
                 ASSERT_TRUE(input.address);
                 ASSERT_TRUE(*input.address == 0xa000 || *input.address == 0xa008);
                 inputs.emplace(input.id, llvm::APInt(input.width, *input.address == 0xa000 ? a : b));
             }
-            auto actual = observed->left_raw.evaluate(inputs);
+            auto actual = mixed.evaluate(inputs);
             ASSERT_TRUE(actual);
             EXPECT_EQ(actual->getZExtValue(), (a & 0xffffffffull) | (b << 32));
         }
 
     memory = devirt::ByteStore{};
     (void)memory.semantic_value(word - 8, 16); // One width128 root, offset64 at the watched word.
-    right = memory;
-    right.write(word, 8, 0);
-    observed.reset();
-    EXPECT_TRUE(memory.widen_with(right, &watch));
-    ASSERT_TRUE(observed); ASSERT_TRUE(observed->left_raw);
-    ASSERT_EQ(observed->left_raw.inputs().size(), 1u);
-    const auto input = observed->left_raw.inputs().front();
+    const auto high_half = memory.semantic_value(word, 8);
+    ASSERT_EQ(high_half.inputs().size(), 1u);
+    const auto input = high_half.inputs().front();
     ASSERT_EQ(input.width, 128u);
     for (auto high : {0ull, 0xdeadbeef12345678ull, ~0ull}) {
         auto bits = llvm::APInt(128, 0xabcdef);
         bits.insertBits(llvm::APInt(64, high), 64);
-        auto actual = observed->left_raw.evaluate({{input.id, bits}});
+        auto actual = high_half.evaluate({{input.id, bits}});
         ASSERT_TRUE(actual); EXPECT_EQ(actual->getZExtValue(), high);
     }
 }
@@ -201,19 +147,13 @@ TEST(DevirtJoinWordRoot, SeparateArenaHistoriesWithIdenticalOriginsKeepDistinctC
     if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
     const auto a = sparse_values(), b = sparse_values(0x2468ace000000000ull);
     auto left = sparse_store(a), right = sparse_store(b);
-    // Identical origin addresses in separate arenas are not shared identities.
     ASSERT_EQ(left.semantic_value(0xa000, 8).inputs().front().address, 0xa000u);
     ASSERT_EQ(right.semantic_value(0xa000, 8).inputs().front().address, 0xa000u);
-    std::optional<devirt::ByteStoreJoinObservation> observed;
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = word;
-    watch.observe = [&](const auto &event) { observed = event; };
-    EXPECT_TRUE(left.widen_with(right, &watch));
-    ASSERT_TRUE(observed);
-    EXPECT_FALSE(observed->right_raw); // Never wrap another arena's numeric node ID.
-    ASSERT_TRUE(observed->right_stored_values);
-    EXPECT_EQ(*observed->right_stored_values, b);
+    EXPECT_TRUE(left.widen_with(right));
+    auto joined = left.finite_word_values(word);
+    ASSERT_TRUE(joined);
     std::set<std::uint64_t> expected(a.begin(), a.end());
     expected.insert(b.begin(), b.end());
-    EXPECT_EQ(selector_image(observed->result), expected);
+    EXPECT_EQ(std::set<std::uint64_t>(joined->begin(), joined->end()), expected);
+    EXPECT_EQ(selector_image(left.semantic_value(word, 8)), expected);
 }

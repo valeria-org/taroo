@@ -1,4 +1,5 @@
 #include "taroo/devirt/block_semantics.hpp"
+#include "taroo/devirt/export.hpp"
 #include "taroo/image/loader.hpp"
 #include "taroo/lift/state.hpp"
 #include <llvm/AsmParser/Parser.h>

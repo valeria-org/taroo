@@ -539,24 +539,10 @@ TEST(DevirtJoinFinite, WidenPreservesRawCertifiedWordDomainAndReportsExistingAna
     ASSERT_TRUE(stored);
     ASSERT_EQ(stored->stop, devirt::EvalStop::Dispatch) << stored->detail;
     right.write(0x9000, 8, 0x7ffdffe8);
-    unsigned observations = 0;
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = 0x9000;
-    watch.observe = [&](const devirt::ByteStoreJoinObservation &event) {
-        ++observations;
-        EXPECT_TRUE(event.left_raw_finite_evaluated);
-        EXPECT_FALSE(event.right_raw_finite_evaluated);
-        ASSERT_TRUE(event.left_normalized_values);
-        ASSERT_TRUE(event.left_raw_values);
-        ASSERT_TRUE(event.left_values);
-        EXPECT_EQ(*event.left_normalized_values, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
-        EXPECT_EQ(*event.left_raw_values, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
-        EXPECT_EQ(event.left_values, event.left_raw_values);
-        EXPECT_EQ(event.result_values, *event.left_raw_values);
-        EXPECT_EQ(event.decision, "finite_union");
-    };
-    EXPECT_TRUE(left.widen_with(right, &watch));
-    EXPECT_EQ(observations, 1u);
+    EXPECT_TRUE(left.widen_with(right));
+    auto domain = left.finite_word_values(0x9000);
+    ASSERT_TRUE(domain);
+    EXPECT_EQ(*domain, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
     devirt::EvalOptions options;
     options.fork_indexed_reads = true;
     options.max_read_addresses = 3;
@@ -610,21 +596,8 @@ TEST(DevirtJoinFinite, AvailableRawAndNormalizedBoundsAreIntersected) {
     )", left);
     ASSERT_TRUE(stored);
     right.write(0x9000, 8, 8200);
-    bool intersection_observed = false;
-    devirt::ByteStoreJoinWatch watch;
-    watch.address = 0x9000;
-    watch.observe = [&](const devirt::ByteStoreJoinObservation &event) {
-        ASSERT_TRUE(event.left_raw_finite_evaluated);
-        ASSERT_TRUE(event.left_raw_values);
-        ASSERT_TRUE(event.left_normalized_values);
-        intersection_observed = true;
-        std::vector<std::uint64_t> intersection;
-        std::ranges::set_intersection(*event.left_raw_values, *event.left_normalized_values,
-            std::back_inserter(intersection));
-        ASSERT_TRUE(event.left_values);
-        EXPECT_EQ(*event.left_values, intersection);
-        EXPECT_EQ(event.result_values, (std::vector<std::uint64_t>{8200, 8216}));
-    };
-    EXPECT_TRUE(left.widen_with(right, &watch));
-    EXPECT_TRUE(intersection_observed);
+    EXPECT_TRUE(left.widen_with(right));
+    auto domain = left.finite_word_values(0x9000);
+    ASSERT_TRUE(domain);
+    EXPECT_EQ(*domain, (std::vector<std::uint64_t>{8200, 8216}));
 }

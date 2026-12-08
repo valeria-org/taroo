@@ -6,7 +6,6 @@
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
-#include <llvm/Support/JSON.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <gtest/gtest.h>
@@ -73,10 +72,8 @@ TEST(DevirtExactness, SharedDeepArithmeticRetainsInputsAndAllBitVectorValues) {
             ASSERT_TRUE(actual) << actual.error().message;
             EXPECT_EQ(*actual, expected);
         }
-        auto json = llvm::json::parse(value.json());
-        ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
-        EXPECT_EQ(json->getAsObject()->getBoolean("exact"), true);
-        EXPECT_EQ(json->getAsObject()->getArray("inputs")->size(), 1u);
+        EXPECT_TRUE(value.exact());
+        EXPECT_EQ(value.inputs().size(), 1u);
     }
 }
 
@@ -110,9 +107,7 @@ TEST(DevirtExactness, OpaqueAncestorsDoNotContaminateMappedInputsOrNewEpochs) {
     }
     ASSERT_EQ(opaque.inputs().size(), 2u);
     EXPECT_EQ(std::ranges::count_if(opaque.inputs(), [](const auto &input) { return input.opaque; }), 1);
-    auto json = llvm::json::parse(opaque.json());
-    ASSERT_TRUE(static_cast<bool>(json)) << llvm::toString(json.takeError());
-    EXPECT_EQ(json->getAsObject()->getBoolean("exact"), false);
+    EXPECT_FALSE(opaque.exact());
     EXPECT_FALSE(devirt::SemanticExpression{}.exact());
     auto restarted = memory;
     restarted.begin_semantic_block();
@@ -120,115 +115,6 @@ TEST(DevirtExactness, OpaqueAncestorsDoNotContaminateMappedInputsOrNewEpochs) {
     EXPECT_TRUE(independent.exact()); // new block-entry bytes, not the old opaque operation
     EXPECT_FALSE(opaque.exact());
     EXPECT_TRUE(mapped.exact());
-}
-
-TEST(DevirtJsonStreaming, NestedExpressionsMatchStandaloneTypedDags) {
-    if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
-    devirt::ByteStore memory;
-    const auto ir = R"(
-        declare i64 @__taroo_read_64(ptr, i64)
-        declare void @__taroo_write_64(ptr, i64, i64)
-        declare i64 @opaque_value()
-        define i64 @region(ptr %state, ptr %mem) {
-          %input = call i64 @__taroo_read_64(ptr %mem, i64 4096)
-          %low = trunc i64 %input to i16
-          %wide = sext i16 %low to i64
-          %mapped = mul i64 %wide, 17
-          %opaque = call i64 @opaque_value()
-          %sum = xor i64 %mapped, %opaque
-          %guard = icmp ult i64 %input, 100
-          %guard64 = zext i1 %guard to i64
-          call void @__taroo_write_64(ptr %mem, i64 8192, i64 %sum)
-          call void @__taroo_write_64(ptr %mem, i64 8200, i64 %mapped)
-          call void @__taroo_write_64(ptr %mem, i64 8208, i64 42)
-          call void @__taroo_write_64(ptr %mem, i64 8216, i64 %guard64)
-          ret i64 100
-        })";
-    auto result = evaluate_exactness_ir(ir, memory);
-    ASSERT_TRUE(result) << result.error().message;
-    ASSERT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
-    for (const auto &value : {memory.semantic_value(8192, 8), memory.semantic_value(8200, 8),
-                             memory.semantic_value(8208, 8), memory.semantic_value(8216, 8),
-                             devirt::SemanticExpression{}}) {
-        std::string text;
-        llvm::raw_string_ostream stream(text);
-        llvm::json::OStream json(stream);
-        json.object([&] {
-            json.attribute("before", 1);
-            json.attributeBegin("expression"); value.write_json(json); json.attributeEnd();
-            json.attribute("after", 2);
-        });
-        auto nested = llvm::json::parse(text);
-        auto standalone = llvm::json::parse(value.json());
-        ASSERT_TRUE(static_cast<bool>(nested)) << llvm::toString(nested.takeError());
-        ASSERT_TRUE(static_cast<bool>(standalone)) << llvm::toString(standalone.takeError());
-        ASSERT_NE(nested->getAsObject()->get("expression"), nullptr);
-        EXPECT_EQ(*nested->getAsObject()->get("expression"), *standalone);
-        EXPECT_EQ(nested->getAsObject()->getInteger("before"), 1);
-        EXPECT_EQ(nested->getAsObject()->getInteger("after"), 2);
-    }
-}
-
-TEST(DevirtJsonStreaming, NestedBlockPreservesOutcomesAndOrderedMemoryTrace) {
-    if (!devirt::symbolic_evaluation_available()) GTEST_SKIP();
-    devirt::ByteStore memory;
-    auto input = memory.semantic_value(4096, 8);
-    auto second = memory.semantic_value(4104, 8);
-    devirt::BlockSemantics semantics;
-    semantics.evaluations = 7;
-    semantics.complete = false;
-    semantics.entry_constants = {{0x10, 0xff}, {0x2, 0x80}};
-    devirt::BlockOutcome transfer;
-    transfer.stop = devirt::EvalStop::Dispatch;
-    transfer.next = 0x5678;
-    transfer.dispatch = devirt::BytecodeDispatch{0x1234, 0x9000, 0x5678, 42};
-    transfer.target_block = 3;
-    transfer.guards = {second, input};
-    transfer.effects = {{0x3000, 8, input}, {0x3008, 8, second}};
-    transfer.memory_accesses = {
-        {false, 0x1000, 8, input, 0x2000, 1, 0x2100},
-        {true, 0x3008, 8, second, std::nullopt, 2, 0x2100}};
-    transfer.memory_trace_complete = true;
-    transfer.exact = true;
-    semantics.outcomes.push_back(transfer);
-    devirt::BlockOutcome incomplete;
-    incomplete.stop = devirt::EvalStop::Budget;
-    incomplete.gaps = {"path budget", "opaque value"};
-    incomplete.guards = {devirt::SemanticExpression{}};
-    incomplete.effects = {{0x4000, 8, devirt::SemanticExpression{}}};
-    semantics.outcomes.push_back(incomplete);
-    std::string text;
-    llvm::raw_string_ostream stream(text);
-    llvm::json::OStream json(stream);
-    json.object([&] {
-        json.attribute("block", 9);
-        json.attribute("variant", 2);
-        json.attributeBegin("semantics");
-        devirt::write_block_semantics_json(semantics, json);
-        json.attributeEnd();
-    });
-    auto nested = llvm::json::parse(text);
-    auto standalone = llvm::json::parse(devirt::block_semantics_json(semantics));
-    ASSERT_TRUE(static_cast<bool>(nested)) << llvm::toString(nested.takeError());
-    ASSERT_TRUE(static_cast<bool>(standalone)) << llvm::toString(standalone.takeError());
-    auto *body = nested->getAsObject()->get("semantics");
-    ASSERT_NE(body, nullptr);
-    EXPECT_EQ(*body, *standalone);
-    const auto *outcomes = body->getAsObject()->getArray("outcomes");
-    ASSERT_EQ(outcomes->size(), 2u);
-    const auto *first = (*outcomes)[0].getAsObject();
-    EXPECT_EQ(first->getString("stop"), "dispatch");
-    EXPECT_EQ(first->getString("bytecode"), "0x1234");
-    EXPECT_EQ(first->getInteger("target_block"), 3);
-    EXPECT_EQ(first->getArray("guards")->size(), 2u);
-    const auto *accesses = first->getArray("memory_accesses");
-    ASSERT_EQ(accesses->size(), 2u);
-    EXPECT_EQ((*accesses)[0].getAsObject()->getString("kind"), "read");
-    EXPECT_EQ((*accesses)[0].getAsObject()->getString("instruction"), "0x2000");
-    EXPECT_EQ((*accesses)[1].getAsObject()->getString("kind"), "write");
-    EXPECT_EQ((*accesses)[1].getAsObject()->get("instruction"), nullptr);
-    EXPECT_EQ((*outcomes)[1].getAsObject()->getArray("effects")->front()
-        .getAsObject()->get("value")->kind(), llvm::json::Value::Null);
 }
 
 TEST(DevirtConjunction, ExhaustiveBooleanInputsAndIncompatibleOperands) {
@@ -265,7 +151,7 @@ TEST(DevirtConjunction, ExhaustiveBooleanInputsAndIncompatibleOperands) {
     ASSERT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
     ASSERT_EQ(result->guards.size(), 3u);
     const auto effect = memory.semantic_value(8192, 1);
-    const auto effect_before = effect.json();
+    const auto effect_before = effect.raw_text();
     auto combined = devirt::SemanticExpression::conjunction(result->guards);
     ASSERT_TRUE(combined);
     EXPECT_EQ(combined->width(), 1u);
@@ -287,11 +173,11 @@ TEST(DevirtConjunction, ExhaustiveBooleanInputsAndIncompatibleOperands) {
         ASSERT_TRUE(value);
         EXPECT_EQ(*value, llvm::APInt(8, bits + 9));
     }
-    EXPECT_EQ(effect.json(), effect_before);
+    EXPECT_EQ(effect.raw_text(), effect_before);
     EXPECT_FALSE(devirt::SemanticExpression::conjunction({}));
     auto singleton = devirt::SemanticExpression::conjunction(std::span(result->guards).first(1));
     ASSERT_TRUE(singleton);
-    EXPECT_EQ(singleton->json(), result->guards.front().json());
+    EXPECT_EQ(*singleton, result->guards.front());
     std::vector<devirt::SemanticExpression> invalid{result->guards.front(), {}};
     EXPECT_FALSE(devirt::SemanticExpression::conjunction(invalid));
     invalid.back() = effect; // width eight, not a Boolean predicate
@@ -341,22 +227,12 @@ TEST(DevirtConjunction, SharedDeepPrefixesExportOnceAndPreserveEffects) {
     ASSERT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
     ASSERT_EQ(result->guards.size(), rounds);
     const auto effect = memory.semantic_value(8192, 8);
-    const auto effect_before = effect.json();
-    std::set<std::uint64_t> unique;
+    const auto effect_before = effect.raw_text();
     std::size_t repeated_nodes = 0;
-    for (const auto &guard : result->guards) {
-        auto document = llvm::json::parse(guard.json());
-        ASSERT_TRUE(static_cast<bool>(document)) << llvm::toString(document.takeError());
-        const auto *nodes = document->getAsObject()->getArray("nodes");
-        repeated_nodes += nodes->size();
-        for (const auto &node : *nodes) unique.insert(*node.getAsObject()->getInteger("id"));
-    }
+    for (const auto &guard : result->guards) repeated_nodes += guard.node_count();
     auto combined = devirt::SemanticExpression::conjunction(result->guards);
     ASSERT_TRUE(combined);
-    auto document = llvm::json::parse(combined->json());
-    ASSERT_TRUE(static_cast<bool>(document)) << llvm::toString(document.takeError());
-    const auto combined_nodes = document->getAsObject()->getArray("nodes")->size();
-    EXPECT_LE(combined_nodes, unique.size() + rounds - 1);
+    const auto combined_nodes = combined->node_count();
     EXPECT_LT(combined_nodes * 8, repeated_nodes);
     for (auto seed : {0ull, 1ull, 17ull, 50000ull, 0xffffffffffffffffull}) {
         std::map<std::uint64_t, llvm::APInt> inputs;
@@ -377,7 +253,7 @@ TEST(DevirtConjunction, SharedDeepPrefixesExportOnceAndPreserveEffects) {
         ASSERT_TRUE(value);
         EXPECT_EQ(*value, expected_effect);
     }
-    EXPECT_EQ(effect.json(), effect_before);
+    EXPECT_EQ(effect.raw_text(), effect_before);
 }
 
 TEST(DevirtConjunction, BlockRecoveryKeepsEveryPathAndItsMemoryEffects) {

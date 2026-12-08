@@ -11,8 +11,6 @@
 #include "taroo/devirt/block_semantics.hpp"
 #include "replay_inputs.hpp"
 #include <llvm/IR/LLVMContext.h>
-#include <llvm/Support/JSON.h>
-#include <llvm/Support/raw_ostream.h>
 #include <algorithm>
 #include <format>
 #include <set>
@@ -168,103 +166,4 @@ Result<BlockSemantics> recover_block_semantics(const HandlerEvaluator &evaluate_
     return out;
 }
 
-std::string block_semantics_json(const BlockSemantics &semantics, bool shared_expressions) {
-    std::string result;
-    llvm::raw_string_ostream stream(result);
-    llvm::json::OStream json(stream);
-    write_block_semantics_json(semantics, json, shared_expressions);
-    return result;
-}
-
-void write_block_semantics_json(const BlockSemantics &semantics, llvm::json::OStream &json,
-                                bool shared_expressions) {
-    std::optional<SemanticExpressionJsonWriter> expressions;
-    std::optional<SemanticExpressionJsonTable> table;
-    if (shared_expressions) table.emplace();
-    else expressions.emplace();
-    json.object([&] {
-        json.attribute("schema", shared_expressions ? "taroo.block_semantics.v2" : "taroo.block_semantics.v1");
-        json.attribute("complete", semantics.complete);
-        json.attribute("evaluations", semantics.evaluations);
-        json.attribute("feasibility", "unchecked");
-        json.attributeObject("entry_constants", [&] {
-            for (auto [at, value] : semantics.entry_constants) json.attribute(std::format("{:#x}", at), value);
-        });
-        json.attributeArray("outcomes", [&] {
-            for (const auto &outcome : semantics.outcomes) json.object([&] {
-                json.attribute("stop", std::string(to_string(outcome.stop)));
-                json.attribute("exact", outcome.exact);
-                json.attribute("memory_trace_complete", outcome.memory_trace_complete);
-                json.attribute("memory_model", "ordered native runtime loads/stores over sequential mapped bytes; source volatility/atomicity not inferred");
-                if (outcome.next) json.attribute("next", std::format("{:#x}", *outcome.next));
-                if (outcome.stop == EvalStop::Fault) json.attribute("fault", outcome.fault);
-                if (outcome.target_block) json.attribute("target_block", *outcome.target_block);
-                if (outcome.dispatch) json.attribute("bytecode", std::format("{:#x}", outcome.dispatch->bytecode));
-                json.attributeArray("gaps", [&] { for (const auto &gap : outcome.gaps) json.value(gap); });
-                auto expression = [&](const SemanticExpression &value) {
-                    if (table) table->write_reference(value, json);
-                    else expressions->write(value, json);
-                };
-                json.attributeArray("guards", [&] { for (const auto &guard : outcome.guards) expression(guard); });
-                if (outcome.fault_divisor_zero) {
-                    json.attributeBegin("fault_divisor_zero"); expression(outcome.fault_divisor_zero); json.attributeEnd();
-                }
-                json.attributeArray("guard_text", [&] { for (const auto &guard : outcome.guards) json.value(guard.text()); });
-                json.attributeArray("effects", [&] {
-                    for (const auto &write : outcome.effects) json.object([&] {
-                        json.attribute("address", std::format("{:#x}", write.address));
-                        json.attribute("bytes", write.bytes);
-                        json.attributeBegin("value"); expression(write.value); json.attributeEnd();
-                    });
-                });
-                json.attributeArray("memory_accesses", [&] {
-                    for (const auto &access : outcome.memory_accesses) json.object([&] {
-                        if (const auto &call = access.call) {
-                            json.attribute("kind", call->environment ? "environment" : "call");
-                            json.attribute("function", call->function);
-                            json.attribute("contract", call->contract);
-                            json.attribute("slot", std::format("{:#x}", call->slot));
-                            json.attribute("stack_pointer", std::format("{:#x}", call->stack_pointer));
-                            json.attribute("return_address", std::format("{:#x}", call->return_address));
-                            json.attribute("handler", std::format("{:#x}", access.handler));
-                            json.attribute("step", access.step);
-                            if (access.instruction) json.attribute("instruction", std::format("{:#x}", *access.instruction));
-                            auto registers = [&](const char *key, const auto &values) {
-                                json.attributeObject(key, [&] {
-                                    for (const auto &[name, value] : values) {
-                                        json.attributeBegin(name); expression(value); json.attributeEnd();
-                                    }
-                                });
-                            };
-                            registers("arguments", call->arguments);
-                            json.attributeBegin("result"); expression(call->result); json.attributeEnd();
-                            registers("clobbered", call->clobbered);
-                            auto ranges = [&](const char *key, const auto &values) {
-                                json.attributeArray(key, [&] {
-                                    for (auto [at, bytes] : values) json.object([&] {
-                                        json.attribute("address", std::format("{:#x}", at));
-                                        json.attribute("bytes", bytes);
-                                    });
-                                });
-                            };
-                            ranges("reads", call->reads);
-                            ranges("writes", call->writes);
-                            return;
-                        }
-                        json.attribute("kind", access.write ? "write" : "read");
-                        json.attribute("address", std::format("{:#x}", access.address));
-                        json.attribute("bytes", access.bytes);
-                        json.attribute("handler", std::format("{:#x}", access.handler));
-                        json.attribute("step", access.step);
-                        if (access.instruction) json.attribute("instruction", std::format("{:#x}", *access.instruction));
-                        json.attributeBegin("value"); expression(access.value); json.attributeEnd();
-                    });
-                });
-            });
-        });
-        if (table) {
-            json.attributeBegin("expression_table"); table->write_table(json); json.attributeEnd();
-        }
-    });
-}
 } // namespace taroo::devirt

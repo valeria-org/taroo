@@ -5,46 +5,24 @@
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
-#include <llvm/Support/JSON.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <gtest/gtest.h>
+#include <format>
 
 using namespace taroo;
 
 namespace {
 std::string canonical_dag(const devirt::SemanticExpression &expression) {
-    auto parsed = llvm::json::parse(expression.json());
-    EXPECT_TRUE(static_cast<bool>(parsed));
-    if (!parsed) return {};
-    auto *object = parsed->getAsObject();
-    if (!object) return expression.json();
-    auto *nodes = object->getArray("nodes");
-    EXPECT_NE(nodes, nullptr);
-    if (!nodes) return {};
-    // Arena identity is intentionally different between independent runs.
-    // Relabel every DAG ID bijectively; retain sharing, ordered operands,
-    // widths, constants, operation flags, input origins and KnownBits facts.
-    std::map<std::int64_t, std::int64_t> ids;
-    for (auto &value : *nodes) {
-        const auto id = value.getAsObject()->getInteger("id").value();
-        EXPECT_TRUE(ids.emplace(id, static_cast<std::int64_t>(ids.size())).second);
+    // Arena IDs differ between independent runs; compare the unsimplified
+    // expression text together with exactness, width, and input origins/known bits.
+    std::string out = std::format("{}:{}:{}:", expression.width(), expression.exact(), expression.raw_text());
+    for (const auto &in : expression.inputs()) {
+        out += std::format("[w={},op={},addr={},z={},o={}]", in.width, in.opaque,
+            in.address ? std::format("{:#x}", *in.address) : "-",
+            in.known.Zero.getZExtValue(), in.known.One.getZExtValue());
     }
-    (*object)["root"] = ids.at(object->getInteger("root").value());
-    for (auto &value : *nodes) {
-        auto &node = *value.getAsObject();
-        node["id"] = ids.at(node.getInteger("id").value());
-        for (auto &argument : *node.getArray("args"))
-            argument = ids.at(argument.getAsInteger().value());
-    }
-    for (auto &value : *object->getArray("inputs")) {
-        auto &input = *value.getAsObject();
-        input["id"] = ids.at(input.getInteger("id").value());
-    }
-    std::string result;
-    llvm::raw_string_ostream stream(result);
-    stream << *parsed;
-    return result;
+    return out;
 }
 
 Result<devirt::EvalResult> capture_ir(std::string_view ir, devirt::ByteStore &memory,

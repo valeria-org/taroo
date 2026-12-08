@@ -21,11 +21,14 @@
 #include "taroo/analysis/export.hpp"
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
+#if TAROO_HAS_DEVIRT
 #include "taroo/devirt/eval.hpp"
 #include "taroo/devirt/explore.hpp"
+#include "taroo/devirt/export.hpp"
 #include "taroo/devirt/lift.hpp"
 #include "taroo/devirt/region.hpp"
 #include "taroo/devirt/summary.hpp"
+#endif
 #include "taroo/discover/program.hpp"
 #include "taroo/expr/bitwright.hpp"
 #include "taroo/image/loader.hpp"
@@ -41,8 +44,6 @@
 #include "taroo/testing/clean_difftest.hpp"
 #include "taroo/testing/difftest.hpp"
 
-#include "frontier_hash.hpp"
-
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/LLVMContext.h>
@@ -54,8 +55,6 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/Signals.h>
-#include <llvm/Support/JSON.h>
-#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -63,7 +62,6 @@
 #include <array>
 #include <cstring>
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -72,8 +70,6 @@
 #include <print>
 #include <span>
 #include <string_view>
-#include <thread>
-#include <tuple>
 #include <vector>
 
 namespace {
@@ -95,20 +91,12 @@ int usage() {
                  "  taroo optstats <file> [--limit=<n>]\n"
                  "  taroo vmregion <file> <hex address|symbol> [<hex instruction budget>] [--no-calls] [--summary] [--raw]\n"
                  "  taroo vmlift <file> <hex address|symbol> [--set=rsp=<hex>,r9=<hex>] [--no-opt] [--no-deobfuscate] [--stats] [--module] [--close-calls|--inline-helpers] [--fold-carry-loops]\n"
-                 "  taroo vmeval <file> <hex address|symbol> [--set=rsp=<hex>,r8=<hex>] [--unknown-memory=<hex>:<bytes>] [--observe-memory=<hex>:<bytes>] [--observe-each-region] [--take-at=<hex>:<0|1>] [--inline-helpers] [--prove-constants] [--semantics-json=<path>] [--frontier-json=<path>]\n"
+                 "  taroo vmeval <file> <hex address|symbol> [--set=rsp=<hex>,r8=<hex>] [--unknown-memory=<hex>:<bytes>] [--take-at=<hex>:<0|1>] [--inline-helpers] [--prove-constants]\n"
                  "               [--chain=N] [--take=01] [--fork-reads] [--pick=0,1] [--normalize-state]\n"
-                 "               [--summary [--program]] (summarize the walk's handlers, or print them as a program)\n"
-                 "               [--constant-proofs-from=<JSON array of SMT-LIB queries>] (with --prove-constants)\n"
-                 "               [--constant-proof-rounds=N] [--constant-root-timeout-ms=N] [--arena-nodes=N]\n"
-                 "               [--dispatch-at=<hex native address>:<hex target>]\n"
-                 "               [--memory-at=<hex native address>:<hex memory address>]\n"
-                 "               [--branch-to=<hex native address>:<hex successor>]\n"
-                 "               [--resume-file=<hash-bound live control JSON>]\n"
-                 "               [--trace-branch-at=<hex native address>]\n"
-                 "               [--fold-carry-loops] (optimize IR and summarize pure carry loops)\n"
-                 "               [--fold-carry-loops-at=<hex region entry>] (linear walks only)\n"
-                 "               [--explore] [--max-paths=N] [--max-evals=N] [--max-cache=N]\n"
-                 "               [--tree-json=<path>] [--tree-dot=<path>]\n"
+                 "               [--summary [--program]] [--constant-proof-rounds=N] [--constant-root-timeout-ms=N] [--arena-nodes=N]\n"
+                 "               [--dispatch-at=<hex>:<hex>] [--memory-at=<hex>:<hex>] [--branch-to=<hex>:<hex>]\n"
+                 "               [--fold-carry-loops] [--fold-carry-loops-at=<hex>]\n"
+                 "               [--explore] [--max-paths=N] [--max-evals=N] [--max-cache=N] [--tree-dot=<path>]\n"
                  "  taroo discover <file> [--stripped] [--list] [--no-jump-tables] [--extent-scan]\n"
                  "  taroo lift-program <file> [-o=<out.ll|out.bc>] [--no-opt] [--faithful] [--markers] [--promote-stack] [--extent-scan]\n"
                  "  taroo lift-clean <file> [-o=<out.ll>] [--no-opt] [--no-deobfuscate] [--extent-scan]\n"
@@ -419,141 +407,43 @@ int cmd_cfg(std::span<char *const> raw_args) {
 
 // ─── vmeval / vmlift / vmregion ─────────────────────────────────────────────
 
+#if TAROO_HAS_DEVIRT
+
 // The native address a lifted block stands for: from its "i_<hex>" name, else
 // from the first taroo.pc metadata in it.
 std::optional<std::uint64_t> native_block_address(const llvm::BasicBlock &block) {
-    const auto name=block.getName();
+    const auto name = block.getName();
     if (name.starts_with("i_")) {
-        const auto suffix=name.drop_front(2);
-        const auto hex=suffix.take_while([](char ch) {
-            return (ch>='0' && ch<='9') || (ch>='a' && ch<='f') || (ch>='A' && ch<='F');
+        const auto suffix = name.drop_front(2);
+        const auto hex = suffix.take_while([](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
         });
-        if (!hex.empty()) if (auto address=parse_hex(hex.str())) return address;
+        if (!hex.empty()) if (auto address = parse_hex(hex.str())) return address;
     }
-    for (const auto &instruction:block)
-        if (const auto *pc=instruction.getMetadata("taroo.pc");pc && pc->getNumOperands()==1)
-            if (const auto *value=llvm::mdconst::dyn_extract<llvm::ConstantInt>(pc->getOperand(0)))
+    for (const auto &instruction : block)
+        if (const auto *pc = instruction.getMetadata("taroo.pc"); pc && pc->getNumOperands() == 1)
+            if (const auto *value = llvm::mdconst::dyn_extract<llvm::ConstantInt>(pc->getOperand(0)))
                 return value->getZExtValue();
     return std::nullopt;
 }
 
 // The native successors (taken, not taken) of the one conditional branch at
-// native `address` in `function`; nullopt when there is none, or more than
-// one (a cloned location is ambiguous).
-std::optional<std::array<std::optional<std::uint64_t>,2>> native_branch_targets(
-        const llvm::Function &function,std::uint64_t address) {
-    std::optional<std::array<std::optional<std::uint64_t>,2>> result;
-    for (const auto &block:function) {
-        const auto *branch=llvm::dyn_cast<llvm::BranchInst>(block.getTerminator());
+// native `address` in `function`; nullopt when there is none, or more than one.
+std::optional<std::array<std::optional<std::uint64_t>, 2>> native_branch_targets(
+        const llvm::Function &function, std::uint64_t address) {
+    std::optional<std::array<std::optional<std::uint64_t>, 2>> result;
+    for (const auto &block : function) {
+        const auto *branch = llvm::dyn_cast<llvm::BranchInst>(block.getTerminator());
         if (!branch || !branch->isConditional()) continue;
-        const auto *pc=branch->getMetadata("taroo.pc");
-        const auto *value=pc && pc->getNumOperands()==1 ?
-            llvm::mdconst::dyn_extract<llvm::ConstantInt>(pc->getOperand(0)) : nullptr;
-        if (!value || value->getZExtValue()!=address) continue;
-        if (result) return std::nullopt; // Cloned ambiguous native location.
-        result=std::array{native_block_address(*branch->getSuccessor(0)),
-                          native_block_address(*branch->getSuccessor(1))};
+        const auto *pc = branch->getMetadata("taroo.pc");
+        const auto *value = pc && pc->getNumOperands() == 1
+            ? llvm::mdconst::dyn_extract<llvm::ConstantInt>(pc->getOperand(0)) : nullptr;
+        if (!value || value->getZExtValue() != address) continue;
+        if (result) return std::nullopt;
+        result = std::array{native_block_address(*branch->getSuccessor(0)),
+                            native_block_address(*branch->getSuccessor(1))};
     }
     return result;
-}
-
-enum class ResumeKind { Branch, NativeBranch, Memory, Dispatch, Stop };
-// Completed-region index, region entry, native PC, conditional visit.
-using BranchVisitKey=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t>;
-struct ResumeChoice {
-    ResumeKind kind;
-    std::uint64_t instruction = 0, value = 0, visit = 0;
-};
-
-// The vmeval resume protocol: polls `path` until it holds a valid request
-// for this frontier (schema taroo.vmeval.resume.v1, the frontier's SHA-256 and
-// `generation`) that does not conflict with the choices already made, and
-// returns it. Invalid or stale requests are reported on stderr and ignored.
-ResumeChoice wait_for_resume(const std::string &path, std::string_view frontier_hash,
-                             std::uint64_t generation, const taroo::devirt::EvalOptions &base,
-                             const std::map<std::uint64_t,std::uint64_t> &native_choices,
-                             const std::map<BranchVisitKey,std::uint64_t> &native_visits,
-                             const std::map<BranchVisitKey,bool> &boolean_visits,
-                             std::uint64_t step,std::uint64_t region,
-                             const taroo::devirt::EvalResult &frontier) {
-    std::string previous;
-    for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        auto buffer=llvm::MemoryBuffer::getFile(path);
-        if (!buffer) continue;
-        const auto contents=(*buffer)->getBuffer().str();
-        if (contents==previous) continue;
-        previous=contents;
-        auto document=llvm::json::parse(contents);
-        if (!document) {
-            llvm::consumeError(document.takeError());
-            std::println(stderr,"resume request ignored: incomplete or invalid JSON");
-            continue;
-        }
-        const auto *object=document->getAsObject();
-        const auto schema=object ? object->getString("schema") : std::nullopt;
-        const auto hash=object ? object->getString("frontier_sha256") : std::nullopt;
-        const auto requested_generation=object ? object->getInteger("generation") : std::nullopt;
-        if (!object || !schema || *schema!="taroo.vmeval.resume.v1" || !hash ||
-            hash->str()!=frontier_hash || !requested_generation ||
-            *requested_generation<0 || static_cast<std::uint64_t>(*requested_generation)!=generation) {
-            std::println(stderr,"resume request ignored: schema, frontier hash or generation mismatch");
-            continue;
-        }
-        if (auto action=object->getString("action"); action && *action=="stop")
-            return {ResumeKind::Stop};
-        const auto kind=object->getString("kind"), instruction=object->getString("instruction");
-        const auto pc=instruction ? parse_hex(instruction->str()) : std::nullopt;
-        if (!kind || !pc) {
-            std::println(stderr,"resume request ignored: kind and hexadecimal instruction are required");
-            continue;
-        }
-        if (*kind=="branch") {
-            const auto requested_visit=object->getInteger("visit");
-            if (!frontier.branch_address || *frontier.branch_address!=*pc || !frontier.branch_visit ||
-                (object->get("visit") && (!requested_visit || *requested_visit<=0 ||
-                    static_cast<std::uint64_t>(*requested_visit)!=*frontier.branch_visit))) {
-                std::println(stderr,"resume request ignored: branch instruction or dynamic visit does not match the frontier");
-                continue;
-            }
-            const BranchVisitKey key{step,region,*pc,*frontier.branch_visit};
-            if (const auto destination=object->getString("successor")) {
-                const auto target=parse_hex(destination->str());
-                if (!target || (base.branch_choices_at.contains(*pc) && !native_choices.contains(*pc)) ||
-                    (native_choices.contains(*pc) && native_choices.at(*pc)!=*target) ||
-                    boolean_visits.contains(key) || (native_visits.contains(key) && native_visits.at(key)!=*target)) {
-                    std::println(stderr,"resume request ignored: invalid or conflicting native successor");
-                    continue;
-                }
-                return {ResumeKind::NativeBranch,*pc,*target,*frontier.branch_visit};
-            }
-            const auto take=object->getBoolean("take");
-            if (!take || native_choices.contains(*pc) || native_visits.contains(key) ||
-                (boolean_visits.contains(key) && boolean_visits.at(key)!=*take) ||
-                (base.branch_choices_at.contains(*pc) && base.branch_choices_at.at(*pc)!=*take)) {
-                std::println(stderr,"resume request ignored: invalid or conflicting branch choice");
-                continue;
-            }
-            return {ResumeKind::Branch,*pc,static_cast<std::uint64_t>(*take),*frontier.branch_visit};
-        }
-        const auto target_text=object->getString("target");
-        const auto target=target_text ? parse_hex(target_text->str()) : std::nullopt;
-        if ((*kind!="memory" && *kind!="dispatch") || !target) {
-            std::println(stderr,"resume request ignored: memory/dispatch requires a hexadecimal target");
-            continue;
-        }
-        const auto &choices=*kind=="memory" ? base.memory_choices_at : base.dispatch_choices_at;
-        if (*kind=="dispatch" && (!frontier.dispatch_address || *frontier.dispatch_address!=*pc ||
-                                    !frontier.unresolved_target.exact())) {
-            std::println(stderr,"resume request ignored: dispatch instruction does not match the frontier");
-            continue;
-        }
-        if (choices.contains(*pc) && choices.at(*pc)!=*target) {
-            std::println(stderr,"resume request ignored: conflicting target choice");
-            continue;
-        }
-        return {*kind=="memory" ? ResumeKind::Memory : ResumeKind::Dispatch,*pc,*target};
-    }
 }
 
 // Evaluates VM handler regions from a concrete VM state, one after another:
@@ -583,9 +473,6 @@ int cmd_vmeval(std::span<char *const> raw_args) {
     }
     llvm::LLVMContext context;
     taroo::lift::StateLayout layout(context, taroo::arch::RegisterFile::get(image->arch()));
-    // Keep raw IR by default. The explicit carry-loop option first promotes
-    // the inlined working State and optimizes IR so pure recurrences become
-    // visible; guest memory remains in callbacks resolved by the evaluator.
     taroo::devirt::RegionLiftOptions lift_options;
     lift_options.fold_carry_loops = has_flag(*args, "--fold-carry-loops");
     lift_options.optimize = lift_options.fold_carry_loops;
@@ -605,51 +492,24 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         }
         carry_loop_entries.insert(*address);
     }
-    if (explore && std::ranges::any_of(args->flags,[](std::string_view flag) {
+    if (explore && std::ranges::any_of(args->flags, [](std::string_view flag) {
             return flag.starts_with("--branch-to=");
         })) {
-        std::println(stderr,"error: --branch-to requires a linear walk");
-        return 1;
-    }
-    std::optional<std::string> semantics_json, frontier_json, resume_file;
-    for (std::string_view flag : args->flags) {
-        if (flag.starts_with("--semantics-json=")) semantics_json = flag.substr(17);
-        if (flag.starts_with("--frontier-json=")) frontier_json = flag.substr(16);
-        if (flag.starts_with("--resume-file=")) resume_file = flag.substr(14);
-    }
-    if (semantics_json && (semantics_json->empty() || explore)) {
-        std::println(stderr, "error: --semantics-json requires a nonempty path and a linear walk");
-        return 1;
-    }
-    if (frontier_json && (frontier_json->empty() || explore ||
-                          (semantics_json && *frontier_json == *semantics_json))) {
-        std::println(stderr, "error: --frontier-json requires a nonempty path, a linear walk, and a path distinct from --semantics-json");
-        return 1;
-    }
-    const bool observe_each_region = has_flag(*args, "--observe-each-region");
-    if (resume_file && (resume_file->empty() || !frontier_json || semantics_json || explore ||
-                       has_flag(*args,"--summary") || *resume_file==*frontier_json)) {
-        std::println(stderr,"error: --resume-file requires frontier-only linear evaluation and a distinct nonempty control path");
-        return 1;
-    }
-    if (observe_each_region && !semantics_json) {
-        std::println(stderr, "error: --observe-each-region requires --semantics-json");
+        std::println(stderr, "error: --branch-to requires a linear walk");
         return 1;
     }
     if (explore && inline_helpers) {
         std::println(stderr, "error: --inline-helpers currently supports linear vmeval walks only");
         return 1;
     }
-    std::optional<std::string> tree_json, tree_dot;
-    for (std::string_view flag : args->flags) {
-        if (flag.starts_with("--tree-json=")) tree_json = flag.substr(12);
+    std::optional<std::string> tree_dot;
+    for (std::string_view flag : args->flags)
         if (flag.starts_with("--tree-dot=")) tree_dot = flag.substr(11);
-    }
-    if ((tree_json || tree_dot) && (!explore || tree_json == "" || tree_dot == "")) {
-        std::println(stderr, "error: tree export requires --explore and a nonempty output path");
+    if (tree_dot && (!explore || tree_dot->empty())) {
+        std::println(stderr, "error: --tree-dot requires --explore and a nonempty output path");
         return 1;
     }
-    std::uint64_t chain = explore ? 4096 : 1; // handlers per path, in decimal
+    std::uint64_t chain = explore ? 4096 : 1;
     for (std::string_view flag : args->flags) {
         if (!flag.starts_with("--chain=")) continue;
         std::string_view text = flag.substr(8);
@@ -663,68 +523,13 @@ int cmd_vmeval(std::span<char *const> raw_args) {
     }
 
     taroo::devirt::EvalOptions options;
-    options.capture_semantics = semantics_json.has_value() || frontier_json.has_value();
-    options.capture_memory_effects = options.capture_semantics;
-    for (std::string_view flag:args->flags) {
-        constexpr std::string_view prefix="--trace-branch-at=";
-        if (!flag.starts_with(prefix)) continue;
-        const auto pc=parse_hex(flag.substr(prefix.size()));
-        if (!pc || !options.capture_semantics || explore) {
-            std::println(stderr,"error: --trace-branch-at requires a hex address and a linear JSON export");
-            return 1;
-        }
-        options.trace_branch_addresses.insert(*pc);
-    }
-    options.trace_dispatch_dependencies = options.capture_semantics;
-    std::vector<taroo::devirt::ConstantProof> constant_proofs;
     options.prove_constants = has_flag(*args, "--prove-constants");
     if (options.prove_constants && !taroo::devirt::constant_proving_available()) {
-        std::println(stderr,"error: --prove-constants requires a build with TAROO_WITH_Z3=ON");
+        std::println(stderr, "error: --prove-constants requires a build with TAROO_WITH_Z3=ON");
         return 1;
-    }
-    taroo::devirt::ConstantProofCache proof_cache;
-    bool use_proof_cache = false;
-    std::size_t rejected_cache_queries = 0;
-    for (std::string_view flag : args->flags) {
-        constexpr std::string_view prefix="--constant-proofs-from=";
-        if (!flag.starts_with(prefix)) continue;
-        if (!options.prove_constants) {
-            std::println(stderr,"error: --constant-proofs-from requires --prove-constants");
-            return 1;
-        }
-        auto buffer=llvm::MemoryBuffer::getFile(std::string(flag.substr(prefix.size())));
-        if (!buffer) {
-            std::println(stderr,"error: cannot read constant proof cache: {}",buffer.getError().message());
-            return 1;
-        }
-        auto document=llvm::json::parse((*buffer)->getBuffer());
-        if (!document) {
-            std::println(stderr,"error: invalid constant proof cache JSON: {}",llvm::toString(document.takeError()));
-            return 1;
-        }
-        const auto *queries=document->getAsArray();
-        if (!queries) {
-            std::println(stderr,"error: constant proof cache must be an array of SMT-LIB strings");
-            return 1;
-        }
-        use_proof_cache=true;
-        for (std::size_t index=0;index<queries->size();++index) {
-            auto text=(*queries)[index].getAsString();
-            if (!text) {
-                std::println(stderr,"error: constant proof cache entry {} is not a string",index);
-                return 1;
-            }
-            if (!proof_cache.validate(std::string_view(text->data(),text->size()))) ++rejected_cache_queries;
-            if (index%1000==0) std::println(stderr,"constant proof cache: {} checked, {} verified",index+1,proof_cache.size());
-        }
-    }
-    if (use_proof_cache) {
-        options.constant_proof_cache=&proof_cache;
-        std::println(stderr,"constant proof cache: {} verified, {} rejected",proof_cache.size(),rejected_cache_queries);
     }
     options.normalize_expressions = inline_helpers || options.prove_constants;
     options.normalize_state_at_boundaries = has_flag(*args, "--normalize-state");
-    unsigned arena_nodes = 1u<<20;
     for (std::string_view flag : args->flags) {
         const bool rounds = flag.starts_with("--constant-proof-rounds=");
         const bool timeout = flag.starts_with("--constant-root-timeout-ms=");
@@ -732,26 +537,21 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         if (!rounds && !timeout && !capacity) continue;
         const auto text = flag.substr(flag.find('=') + 1);
         unsigned value = 0;
-        const auto [end, error] = std::from_chars(text.data(), text.data()+text.size(), value);
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
         const unsigned low = capacity ? 1024u : 1u;
-        const unsigned high = rounds ? 4u : timeout ? 300000u : 1u<<28;
-        if (error != std::errc{} || end != text.data()+text.size() || value<low || value>high) {
-            std::println(stderr,"error: {} requires a decimal integer in {}..{}",flag.substr(0,flag.find('=')),low,high);
+        const unsigned high = rounds ? 4u : timeout ? 300000u : 1u << 28;
+        if (error != std::errc{} || end != text.data() + text.size() || value < low || value > high) {
+            std::println(stderr, "error: {} requires a decimal integer in {}..{}", flag.substr(0, flag.find('=')), low, high);
             return 1;
         }
         if (rounds) options.constant_proof_rounds = value;
         else if (timeout) options.constant_root_timeout_ms = value;
-        else { arena_nodes = value; taroo::devirt::set_symbolic_arena_capacity(value); }
+        else taroo::devirt::set_symbolic_arena_capacity(value);
     }
 
-    // One byte store for the whole walk: it holds the State and the virtual
-    // stack, so what one handler left is what the next one sees.
     taroo::devirt::ByteStore memory(&*image);
-    std::vector<std::pair<std::uint64_t, unsigned>> unknown_memory;
-    std::vector<std::pair<std::uint64_t, unsigned>> observed_memory;
     for (std::string_view flag : args->flags) {
-        const bool unknown = flag.starts_with("--unknown-memory=");
-        if (!unknown && !flag.starts_with("--observe-memory=")) continue;
+        if (!flag.starts_with("--unknown-memory=")) continue;
         const auto text = flag.substr(17);
         const auto colon = text.find(':');
         const auto address = parse_hex(text.substr(0, colon));
@@ -759,17 +559,12 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         unsigned count = 0;
         const auto [end, error] = std::from_chars(count_text.data(), count_text.data() + count_text.size(), count);
         if (!address || error != std::errc{} || end != count_text.data() + count_text.size() ||
-            count == 0 || count > (unknown ? 4096u : 64u) || *address > UINT64_MAX - (count - 1)) {
-            std::println(stderr, "error: {} requires a hex address and 1..{} decimal bytes",
-                unknown ? "--unknown-memory" : "--observe-memory", unknown ? 4096 : 64);
+            count == 0 || count > 4096u || *address > UINT64_MAX - (count - 1)) {
+            std::println(stderr, "error: --unknown-memory requires a hex address and 1..4096 decimal bytes");
             return 1;
         }
-        if (unknown) {
-            memory.forget(*address, count, "explicit symbolic memory input");
-            unknown_memory.emplace_back(*address, count);
-        } else observed_memory.emplace_back(*address, count);
+        memory.forget(*address, count, "explicit symbolic memory input");
     }
-    options.constant_proofs = &constant_proofs;
     options.registers = taroo::devirt::concrete_registers(layout, by_name);
     options.fork_indexed_reads = has_flag(*args, "--fork-reads");
     for (std::string_view flag : args->flags) {
@@ -790,7 +585,6 @@ int cmd_vmeval(std::span<char *const> raw_args) {
             list.remove_prefix(comma + 1);
         } while (true);
     }
-    // --take=0110: which arm to follow at each branch on the guest's data.
     for (std::string_view flag : args->flags)
         if (flag.starts_with("--take="))
             for (char c : flag.substr(7))
@@ -816,18 +610,18 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         const bool memory_choice = flag.starts_with("--memory-at=");
         if (!memory_choice && !flag.starts_with("--dispatch-at=")) continue;
         const auto option_name = memory_choice ? "--memory-at" : "--dispatch-at";
-        const auto item=flag.substr(memory_choice ? 12 : 14);
-        const auto colon=item.find(':');
-        auto pc=parse_hex(item.substr(0,colon));
-        auto target=colon==std::string_view::npos ? std::nullopt : parse_hex(item.substr(colon+1));
+        const auto item = flag.substr(memory_choice ? 12 : 14);
+        const auto colon = item.find(':');
+        auto pc = parse_hex(item.substr(0, colon));
+        auto target = colon == std::string_view::npos ? std::nullopt : parse_hex(item.substr(colon + 1));
         if (explore || !pc || !target) {
-            std::println(stderr,"error: {} requires <hex native address>:<hex target> and a linear walk", option_name);
+            std::println(stderr, "error: {} requires <hex native address>:<hex target> and a linear walk", option_name);
             return 1;
         }
         auto &choices = memory_choice ? options.memory_choices_at : options.dispatch_choices_at;
-        auto [found,inserted]=choices.emplace(*pc,*target);
-        if (!inserted && found->second!=*target) {
-            std::println(stderr,"error: conflicting {} choices for {:#x}",option_name,*pc);
+        auto [found, inserted] = choices.emplace(*pc, *target);
+        if (!inserted && found->second != *target) {
+            std::println(stderr, "error: conflicting {} choices for {:#x}", option_name, *pc);
             return 1;
         }
     }
@@ -883,159 +677,35 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         const auto returned = std::ranges::count_if(walked->paths, [](const auto &path) {
             return path.result.stop == taroo::devirt::EvalStop::Returned;
         });
-        if (tree_json && !write_file(*tree_json, taroo::devirt::exploration_json(*walked))) return 1;
         if (tree_dot && !write_file(*tree_dot, taroo::devirt::exploration_dot(*walked))) return 1;
         std::println("{} paths, {} returned, {} unresolved; {} forks, {} evaluations, {} cached handlers{}",
             walked->paths.size(), returned, walked->paths.size() - returned, walked->forks,
             walked->evaluations, walked->cached_handlers, walked->truncated ? "; budget exhausted" : "");
-        std::println("Candidate path feasibility is not proved; handler addresses do not merge states.");
         return returned == static_cast<std::ptrdiff_t>(walked->paths.size()) ? 0 : 2;
     }
+
     std::uint64_t at = *entry;
     const bool summarize = has_flag(*args, "--summary");
-    // Summarizing needs the whole walk before it can say which memory the VM
-    // carries, so the steps are kept and read at the end.
     std::vector<taroo::devirt::WalkStep> steps;
-    // These choices name a native destination, independent of LLVM's choice
-    // of predicate polarity or successor numbering in a separately lifted IR.
-    std::map<std::uint64_t,std::uint64_t> native_branch_choices;
-    std::map<BranchVisitKey,std::uint64_t> resumed_native_visits;
-    std::map<BranchVisitKey,bool> resumed_boolean_visits;
-    for (std::string_view flag:args->flags) {
-        constexpr std::string_view prefix="--branch-to=";
+    std::map<std::uint64_t, std::uint64_t> native_branch_choices;
+    for (std::string_view flag : args->flags) {
+        constexpr std::string_view prefix = "--branch-to=";
         if (!flag.starts_with(prefix)) continue;
-        const auto spec=flag.substr(prefix.size());
-        const auto colon=spec.find(':');
-        const auto pc=parse_hex(spec.substr(0,colon));
-        const auto target=colon==std::string_view::npos ? std::nullopt : parse_hex(spec.substr(colon+1));
+        const auto spec = flag.substr(prefix.size());
+        const auto colon = spec.find(':');
+        const auto pc = parse_hex(spec.substr(0, colon));
+        const auto target = colon == std::string_view::npos ? std::nullopt : parse_hex(spec.substr(colon + 1));
         if (!pc || !target || options.branch_choices_at.contains(*pc) ||
-            (native_branch_choices.contains(*pc) && native_branch_choices.at(*pc)!=*target)) {
-            std::println(stderr,"error: --branch-to requires distinct hex instruction:successor choices");
+            (native_branch_choices.contains(*pc) && native_branch_choices.at(*pc) != *target)) {
+            std::println(stderr, "error: --branch-to requires distinct hex instruction:successor choices");
             return 1;
         }
-        native_branch_choices.emplace(*pc,*target);
+        native_branch_choices.emplace(*pc, *target);
     }
     std::map<std::uint32_t, std::uint64_t> before = options.registers;
     std::optional<taroo::devirt::EvalResult> result;
-    std::map<std::uint64_t, std::uint64_t> seen; // handler -> times walked
-    const auto supplied_branch_choices = options.branch_choices;
-    const auto supplied_indexed_choices = options.indexed_choices;
-    std::vector<taroo::devirt::SemanticExpression> walk_guards;
-    llvm::json::Array walk_records;
-    llvm::json::Array walk_accesses;
-    llvm::json::Array walk_gaps;
-    bool walk_trace_complete = true;
-    struct RegionSnapshot {
-        taroo::devirt::ByteStore memory;
-        std::map<std::uint32_t, taroo::devirt::SemanticExpression> registers;
-        std::size_t guard_count;
-        std::size_t memory_access_count;
-        std::size_t semantic_gap_count;
-    };
-    std::vector<RegionSnapshot> region_snapshots;
-    std::string frontier_digest;
-    std::uint64_t resume_generation=0;
-    std::optional<std::array<std::optional<std::uint64_t>,2>> frontier_branch_targets;
-    auto publish_frontier=[&]() -> bool {
-        if (!frontier_json) return true;
-        // Publish a complete terminal or waiting frontier before observation proving.
-        // This is deliberately a distinct schema, not a complete ABI snapshot.
-        std::string text;
-        llvm::raw_string_ostream stream(text);
-        llvm::json::OStream json(stream, 2);
-        json.object([&] {
-            json.attribute("schema", "taroo.vmeval.frontier.v1");
-            json.attribute("frontier_only", true);
-            json.attribute("observations_exported", false);
-            json.attribute("entry", *entry);
-            if (resume_file) json.attribute("resume_generation", resume_generation);
-            if (!resumed_native_visits.empty() || !resumed_boolean_visits.empty()) json.attributeArray("resumed_branch_visits",[&] {
-                for (const auto &[key,target]:resumed_native_visits) {
-                    const auto [index,region,pc,visit]=key;
-                    json.value(llvm::json::Object{{"walk_index",index},{"region",region},{"instruction",pc},{"visit",visit},{"successor",target}});
-                }
-                for (const auto &[key,take]:resumed_boolean_visits) {
-                    const auto [index,region,pc,visit]=key;
-                    json.value(llvm::json::Object{{"walk_index",index},{"region",region},{"instruction",pc},{"visit",visit},{"take",take}});
-                }
-            });
-            json.attributeArray("walk", [&] {
-                for (const auto &record : walk_records) json.value(record);
-            });
-            json.attributeArray("memory_accesses", [&] {
-                for (const auto &access : walk_accesses) json.value(access);
-            });
-            json.attribute("memory_access_values_omitted", true);
-            json.attribute("memory_trace_complete", walk_trace_complete);
-            json.attributeArray("semantic_gaps", [&] {
-                for (const auto &gap : walk_gaps) json.value(gap);
-            });
-            json.attribute("stop", std::string(taroo::devirt::to_string(result->stop)));
-            json.attribute("detail", result->detail);
-            if (result->branch_address) json.attribute("branch_address", *result->branch_address);
-            if (result->dispatch_address) json.attribute("dispatch_address", *result->dispatch_address);
-            if (result->branch_visit) json.attribute("branch_visit", *result->branch_visit);
-            if (frontier_branch_targets) json.attributeArray("branch_successors",[&] {
-                for (auto target:*frontier_branch_targets)
-                    if (target) json.value(*target); else json.value(nullptr);
-            });
-            if (result->next) json.attribute("next", *result->next);
-            json.attributeObject("initial_registers", [&] {
-                for (const auto &[name,value] : by_name) json.attribute(name,std::format("{:#x}",value));
-            });
-            json.attributeArray("unknown_memory_inputs", [&] {
-                for (const auto &[address,bytes] : unknown_memory)
-                    json.value(llvm::json::Object{{"address",std::format("{:#x}",address)},{"bytes",bytes}});
-            });
-            json.attribute("candidate_path_only", true);
-            json.attributeArray("guards", [&] {
-                for (const auto &guard : walk_guards) guard.write_json(json);
-            });
-            json.attributeBegin("fork_expression");
-            result->fork_expression.write_json(json);
-            json.attributeEnd();
-            json.attributeBegin("unresolved_address");
-            result->unresolved_address.write_json(json);
-            json.attributeEnd();
-            json.attributeBegin("unresolved_target");
-            result->unresolved_target.write_json(json);
-            json.attributeEnd();
-            json.attributeObject("registers", [&] {
-                for (const auto &[reg,expression] : result->register_expressions) {
-                    json.attributeBegin(layout.registers().registers()[reg].name);
-                    expression.write_json(json);
-                    json.attributeEnd();
-                }
-            });
-            json.attributeArray("constant_proofs", [&] {
-                for (const auto &proof : constant_proofs)
-                    json.value(llvm::json::Object{{"node",proof.node},{"width",proof.width},
-                        {"value",proof.value},{"counterexample_query",proof.query},{"result","unsat"}});
-            });
-        });
-        if (!write_file(*frontier_json, text)) return false;
-        std::println("wrote terminal frontier to {}", *frontier_json);
-        std::fflush(stdout);
-        const auto digest=taroo::cli::frontier_sha256(text);
-        if (!digest) {
-            std::println(stderr,"error: this build could not calculate the exact frontier SHA256");
-            return false;
-        }
-        frontier_digest=*digest;
-        return true;
-    };
-    struct ReplayCheckpoint {
-        taroo::devirt::ByteStore memory;
-        taroo::devirt::EvalOptions options;
-        std::map<std::uint32_t,std::uint64_t> before;
-        std::size_t guards, accesses, gaps, records;
-        bool trace_complete;
-    };
-    for (std::uint64_t step = 0; step < chain;) {
-        std::optional<ReplayCheckpoint> checkpoint;
-        if (resume_file) checkpoint.emplace(ReplayCheckpoint{memory,options,before,
-            walk_guards.size(),walk_accesses.size(),walk_gaps.size(),walk_records.size(),walk_trace_complete});
-
+    std::map<std::uint64_t, std::uint64_t> seen;
+    for (std::uint64_t step = 0; step < chain; ++step) {
         taroo::devirt::RegionOptions discovery;
         discovery.retain_fragments = inline_helpers;
         auto walked = inline_helpers
@@ -1061,126 +731,26 @@ int cmd_vmeval(std::span<char *const> raw_args) {
             std::println("  {:#x}: {}", at, step_fn.error().message);
             break;
         }
-        for (const auto &[pc,target]:native_branch_choices) {
-            // A previously folded branch may be absent from this region. Never
-            // retain an old Boolean when its native choice is being rebound.
+        for (const auto &[pc, target] : native_branch_choices) {
             options.branch_choices_at.erase(pc);
-            const auto targets=native_branch_targets(**step_fn,pc);
+            const auto targets = native_branch_targets(**step_fn, pc);
             if (!targets) continue;
-            const bool first=(*targets)[0] && *(*targets)[0]==target;
-            const bool second=(*targets)[1] && *(*targets)[1]==target;
-            if (first==second) {
-                std::println(stderr,"error: native successor {:#x} is not unique at branch {:#x}",target,pc);
+            const bool first = (*targets)[0] && *(*targets)[0] == target;
+            const bool second = (*targets)[1] && *(*targets)[1] == target;
+            if (first == second) {
+                std::println(stderr, "error: native successor {:#x} is not unique at branch {:#x}", target, pc);
                 return 1;
             }
-            options.branch_choices_at[pc]=first;
-        }
-        options.branch_choices_at_visit.clear();
-        for (const auto &[key,take]:resumed_boolean_visits) {
-            const auto [index,region,pc,visit]=key;
-            if (index==step && region==at) options.branch_choices_at_visit[{pc,visit}]=take;
-        }
-        for (const auto &[key,target]:resumed_native_visits) {
-            const auto [index,region,pc,visit]=key;
-            if (index!=step || region!=at) continue;
-            const auto targets=native_branch_targets(**step_fn,pc);
-            if (!targets) continue;
-            const bool first=(*targets)[0] && *(*targets)[0]==target;
-            const bool second=(*targets)[1] && *(*targets)[1]==target;
-            if (first==second) {
-                std::println(stderr,"error: resumed successor {:#x} is not unique at branch {:#x} visit {}",target,pc,visit);
-                return 1;
-            }
-            options.branch_choices_at_visit[{pc,visit}]=first;
+            options.branch_choices_at[pc] = first;
         }
         auto stepped = taroo::devirt::evaluate(**step_fn, step_layout, memory, options);
         if (!stepped) {
             std::println(stderr, "error: {}", stepped.error().message);
             return 1;
         }
-        if (semantics_json || frontier_json) {
-            walk_guards.insert(walk_guards.end(), stepped->guards.begin(), stepped->guards.end());
-            walk_trace_complete &= stepped->memory_trace_complete;
-            for (const auto &gap : stepped->semantic_gaps) walk_gaps.push_back(gap);
-            for (const auto &event : stepped->memory_accesses) {
-                llvm::json::Object access;
-                access["region"] = at;
-                access["step"] = event.step;
-                if (event.instruction) access["instruction"] = *event.instruction;
-                if (event.call) {
-                    access["kind"] = event.call->environment ? "environment" : "call";
-                    access["function"] = event.call->function;
-                    access["contract"] = event.call->contract;
-                } else {
-                    access["kind"] = event.write ? "write" : "read";
-                    access["address"] = event.address;
-                    access["bytes"] = event.bytes;
-                    access["value_exact"] = event.value.exact();
-                }
-                walk_accesses.push_back(std::move(access));
-            }
-            llvm::json::Object record;
-            record["entry"] = at;
-            record["stop"] = std::string(taroo::devirt::to_string(stepped->stop));
-            record["branch_choices_consumed"] = stepped->branches_taken;
-            llvm::json::Array address_choices;
-            for (const auto &[address, take] : stepped->address_choices_taken)
-                address_choices.push_back(llvm::json::Object{{"address", address}, {"take", take}});
-            record["address_choices_consumed"] = std::move(address_choices);
-            if (!stepped->conditional_branch_trace.empty()) {
-                llvm::json::Array trace;
-                for (const auto &event:stepped->conditional_branch_trace) {
-                    llvm::json::Object item{{"instruction",event.instruction},{"visit",event.visit},{"step",event.step}};
-                    if (event.resolved) item["resolved"]=*event.resolved;
-                    if (event.supplied) item["supplied"]=*event.supplied;
-                    if (event.taken) item["taken"]=*event.taken;
-                    if (event.guard_index) item["guard_index"]=walk_guards.size()-stepped->guards.size()+*event.guard_index;
-                    if (event.condition.exact()) {
-                        auto condition=llvm::json::parse(event.condition.json());
-                        if (!condition) {llvm::consumeError(condition.takeError());return 1;}
-                        item["condition"]=std::move(*condition);
-                    }
-                    trace.push_back(std::move(item));
-                }
-                record["conditional_branch_trace"]=std::move(trace);
-                record["conditional_branch_trace_truncated"]=stepped->conditional_branch_trace_truncated;
-            }
-            llvm::json::Array dispatch_choices;
-            for (const auto &[address,target] : stepped->dispatch_choices_taken)
-                dispatch_choices.push_back(llvm::json::Object{{"address",address},{"target",target}});
-            record["dispatch_choices_consumed"] = std::move(dispatch_choices);
-            llvm::json::Array memory_choices;
-            for (const auto &[address,target] : stepped->memory_choices_taken)
-                memory_choices.push_back(llvm::json::Object{{"address",address},{"target",target}});
-            record["memory_choices_consumed"] = std::move(memory_choices);
-            record["indexed_choices_consumed"] = stepped->indexed_choices_taken;
-            record["memory_trace_complete"] = stepped->memory_trace_complete;
-            llvm::json::Array dispatch_sources;
-            for (const auto &source : stepped->dispatch_sources) {
-                llvm::json::Object origin{{"address", source.address}, {"bytes", source.bytes},
-                                          {"state", source.state}, {"image", source.image}};
-                if (source.value) origin["value"] = *source.value;
-                if (source.instruction) origin["instruction"] = *source.instruction;
-                llvm::json::Array address_reads;
-                for (const auto &[address, bytes] : source.address_image_reads)
-                    address_reads.push_back(llvm::json::Object{{"address", address}, {"bytes", bytes}});
-                origin["address_image_reads"] = std::move(address_reads);
-                dispatch_sources.push_back(std::move(origin));
-            }
-            record["dispatch_sources"] = std::move(dispatch_sources);
-            if (stepped->next) record["next"] = *stepped->next;
-            walk_records.push_back(std::move(record));
-            if (observe_each_region)
-                region_snapshots.push_back({memory, stepped->register_expressions, walk_guards.size(),
-                                            walk_accesses.size(), walk_gaps.size()});
-        }
-        // The store carries the State from here on, and the caller's return
-        // address was put in place by the first step.
         options.registers.clear();
         options.seed_return_address = false;
-        // The choices are for the whole walk, so drop the ones used up.
-        if (stepped->branches_taken > 0 &&
-            stepped->branches_taken <= options.branch_choices.size())
+        if (stepped->branches_taken > 0 && stepped->branches_taken <= options.branch_choices.size())
             options.branch_choices.erase(options.branch_choices.begin(),
                                          options.branch_choices.begin() + stepped->branches_taken);
         options.indexed_choices.erase(options.indexed_choices.begin(),
@@ -1193,7 +763,7 @@ int cmd_vmeval(std::span<char *const> raw_args) {
                          stepped->steps, taroo::devirt::to_string(stepped->stop),
                          stepped->next ? std::format(" {:#x}", *stepped->next) : "",
                          count > 1 ? std::format(" (seen {}x)", count) : "");
-            std::fflush(stdout); // Preserve progress during long redirected walks.
+            std::fflush(stdout);
         }
         before = stepped->registers;
         for (const auto &read : stepped->indexed_reads) {
@@ -1209,40 +779,6 @@ int cmd_vmeval(std::span<char *const> raw_args) {
         if (!stepped->detail.empty()) std::println("    {}", stepped->detail);
         std::fflush(stdout);
         result = std::move(*stepped);
-        frontier_branch_targets=result->branch_address ? native_branch_targets(**step_fn,*result->branch_address) : std::nullopt;
-        if (resume_file && (result->stop==taroo::devirt::EvalStop::DataBranch ||
-            (result->stop==taroo::devirt::EvalStop::Unknown &&
-             (result->fork_expression.exact() || result->unresolved_address.exact() ||
-              (result->dispatch_address && result->unresolved_target.exact()))))) {
-            ++resume_generation;
-            if (!publish_frontier()) return 1;
-            std::println("waiting for resume generation {} at region {:#x}",resume_generation,at);
-            std::fflush(stdout);
-            const auto choice=wait_for_resume(*resume_file,frontier_digest,resume_generation,checkpoint->options,native_branch_choices,
-                resumed_native_visits,resumed_boolean_visits,step,at,*result);
-            if (choice.kind==ResumeKind::Stop) break;
-            // Re-evaluate only this region from its entry. All partial writes,
-            // consumed positional choices, guards and trace records roll back.
-            // Immutable expression nodes and unconditional theorems may remain.
-            memory=checkpoint->memory;
-            options=checkpoint->options;
-            before=checkpoint->before;
-            walk_guards.resize(checkpoint->guards);
-            while (walk_accesses.size()>checkpoint->accesses) walk_accesses.pop_back();
-            while (walk_gaps.size()>checkpoint->gaps) walk_gaps.pop_back();
-            while (walk_records.size()>checkpoint->records) walk_records.pop_back();
-            walk_trace_complete=checkpoint->trace_complete;
-            if (--seen[at]==0) seen.erase(at);
-            if (choice.kind==ResumeKind::Branch) resumed_boolean_visits.emplace(BranchVisitKey{step,at,choice.instruction,choice.visit},choice.value!=0);
-            else if (choice.kind==ResumeKind::NativeBranch) resumed_native_visits.emplace(BranchVisitKey{step,at,choice.instruction,choice.visit},choice.value);
-            else if (choice.kind==ResumeKind::Memory) options.memory_choices_at.emplace(choice.instruction,choice.value);
-            else options.dispatch_choices_at.emplace(choice.instruction,choice.value);
-            result.reset();
-            std::println("retrying region {:#x} from saved entry state",at);
-            std::fflush(stdout);
-            continue;
-        }
-        ++step;
         if (!result->next || result->stop != taroo::devirt::EvalStop::Dispatch) break;
         at = *result->next;
     }
@@ -1263,158 +799,21 @@ int cmd_vmeval(std::span<char *const> raw_args) {
             for (const auto &[kind, count] : kinds) std::println("; {:>5}  {}", count, kind);
     }
     if (!result) return 1;
-    if (!publish_frontier()) return 1;
-    if (semantics_json) {
-        std::string text;
-        llvm::raw_string_ostream stream(text);
-        llvm::json::OStream json(stream, 2);
-        auto write_observations = [&](taroo::devirt::ByteStore &store, bool compact = false) {
-            json.attributeArray("observed_memory", [&] {
-                for (const auto &[address, bytes] : observed_memory) json.object([&] {
-                    json.attribute("address", std::format("{:#x}", address));
-                    json.attribute("bytes", bytes);
-                    auto value = store.semantic_value(address, bytes);
-                    if (compact) value = value.normalized();
-                    json.attributeBegin("value");
-                    value.write_json(json);
-                    json.attributeEnd();
-                    if (options.prove_constants) {
-                        auto normalized = value.normalized();
-                        json.attributeBegin("normalized_value");
-                        normalized.write_json(json);
-                        json.attributeEnd();
-                        json.attributeBegin("proved_value");
-                        normalized.proved_constants(&constant_proofs).write_json(json);
-                        json.attributeEnd();
-                    }
-                });
-            });
-        };
-        json.object([&] {
-            json.attribute("schema", "taroo.vmeval.snapshot.v1");
-            json.attribute("prove_constants",options.prove_constants);
-            json.attribute("normalize_state_at_boundaries",options.normalize_state_at_boundaries);
-            json.attribute("constant_proof_rounds",options.constant_proof_rounds);
-            json.attribute("constant_root_timeout_ms",options.constant_root_timeout_ms);
-            json.attribute("arena_nodes",arena_nodes);
-            json.attribute("entry", *entry);
-            json.attribute("walk", std::move(walk_records));
-            json.attribute("memory_accesses", std::move(walk_accesses));
-            json.attribute("memory_access_values_omitted", true);
-            json.attribute("memory_trace_complete", walk_trace_complete);
-            json.attribute("semantic_gaps", std::move(walk_gaps));
-            json.attributeObject("initial_registers", [&] {
-                for (const auto &[name, value] : by_name) json.attribute(name, std::format("{:#x}", value));
-            });
-            json.attributeArray("unknown_memory_inputs", [&] {
-                for (const auto &[address, bytes] : unknown_memory) json.object([&] {
-                    json.attribute("address", std::format("{:#x}", address));
-                    json.attribute("bytes", bytes);
-                });
-            });
-            write_observations(memory);
-            if (observe_each_region) json.attributeArray("region_snapshots", [&] {
-                for (std::size_t i = 0; i < region_snapshots.size(); ++i) json.object([&] {
-                    auto &snapshot = region_snapshots[i];
-                    json.attribute("walk_index", i);
-                    json.attribute("guard_count", snapshot.guard_count);
-                    json.attribute("memory_access_count", snapshot.memory_access_count);
-                    json.attribute("semantic_gap_count", snapshot.semantic_gap_count);
-                    json.attribute("expressions_normalized", true);
-                    write_observations(snapshot.memory, true);
-                    json.attributeObject("registers", [&] {
-                        for (const auto &[reg, expression] : snapshot.registers) {
-                            json.attributeBegin(layout.registers().registers()[reg].name);
-                            expression.normalized().write_json(json);
-                            json.attributeEnd();
-                        }
-                    });
-                });
-            });
-            json.attributeArray("supplied_branch_choices", [&] {
-                for (bool choice : supplied_branch_choices) json.value(choice);
-            });
-            json.attributeArray("supplied_address_choices", [&] {
-                for (const auto &[address, take] : options.branch_choices_at) json.object([&] {
-                    json.attribute("address", address);
-                    json.attribute("take", take);
-                });
-            });
-            json.attributeArray("supplied_indexed_choices", [&] {
-                for (auto choice : supplied_indexed_choices) json.value(choice);
-            });
-            json.attributeArray("supplied_dispatch_choices", [&] {
-                for (const auto &[address,target] : options.dispatch_choices_at)
-                    json.value(llvm::json::Object{{"address",address},{"target",target}});
-            });
-            json.attributeArray("supplied_memory_choices", [&] {
-                for (const auto &[address,target] : options.memory_choices_at)
-                    json.value(llvm::json::Object{{"address",address},{"target",target}});
-            });
-            json.attributeArray("candidate_targets", [&] {
-                for (auto address : result->read_choices) json.value(address);
-            });
-            json.attribute("stop", std::string(taroo::devirt::to_string(result->stop)));
-            json.attribute("detail", result->detail);
-            if (result->branch_address) json.attribute("branch_address", *result->branch_address);
-            if (result->branch_visit) json.attribute("branch_visit", *result->branch_visit);
-            if (result->next) json.attribute("next", *result->next);
-            if (result->dispatch_address) json.attribute("dispatch_address", *result->dispatch_address);
-            json.attribute("candidate_path_only", true);
-            json.attributeArray("guards", [&] {
-                for (const auto &guard : walk_guards) guard.write_json(json);
-            });
-            json.attributeBegin("fork_expression");
-            result->fork_expression.write_json(json);
-            json.attributeEnd();
-            json.attributeBegin("unresolved_address");
-            result->unresolved_address.write_json(json);
-            json.attributeEnd();
-            json.attributeBegin("unresolved_address_normalized");
-            result->unresolved_address.normalized().write_json(json);
-            json.attributeEnd();
-            json.attributeBegin("unresolved_target");
-            result->unresolved_target.write_json(json);
-            json.attributeEnd();
-            json.attributeObject("registers", [&] {
-                for (const auto &[reg, expression] : result->register_expressions) {
-                    json.attributeBegin(layout.registers().registers()[reg].name);
-                    expression.write_json(json);
-                    json.attributeEnd();
-                }
-            });
-            // Observed output simplification above may append more theorems.
-            json.attributeArray("constant_proofs",[&] {
-                for (const auto &proof:constant_proofs) json.object([&] {
-                    json.attribute("node",proof.node);
-                    json.attribute("width",proof.width);
-                    json.attribute("value",proof.value);
-                    json.attribute("counterexample_query",proof.query);
-                    json.attribute("result","unsat");
-                });
-            });
-        });
-        if (!write_file(*semantics_json, text)) return 1;
-    }
     if (chain > 1) {
-        if (use_proof_cache) std::println("constant proof cache: {} exact query hits",proof_cache.hits());
-        std::println("{} handlers walked, {} distinct", seen.empty() ? 0 : [&] {
-            std::uint64_t total = 0;
-            for (const auto &[address, count] : seen) total += count;
-            return total;
-        }(), seen.size());
+        std::uint64_t total = 0;
+        for (const auto &[address, count] : seen) total += count;
+        std::println("{} handlers walked, {} distinct", total, seen.size());
         return 0;
     }
     const auto &file = taroo::arch::RegisterFile::get(image->arch());
     for (std::string_view name : {"rsp", "rbp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8",
                                  "r9", "r10", "r11", "r12", "r13", "r14", "r15"})
-        if (auto reg = file.find(name))
-            {
-                if (auto it = result->registers.find(*reg); it != result->registers.end())
-                    std::println("  {:<4} {:#x}", name, it->second);
-                else if (result->symbolic_registers.contains(*reg))
-                    std::println("  {:<4} <guest data>", name);
-            }
+        if (auto reg = file.find(name)) {
+            if (auto it = result->registers.find(*reg); it != result->registers.end())
+                std::println("  {:<4} {:#x}", name, it->second);
+            else if (result->symbolic_registers.contains(*reg))
+                std::println("  {:<4} <guest data>", name);
+        }
     for (const std::string &root : result->unknown_roots)
         std::println("  guest data from {}", root);
     if (!result->writes.empty()) std::println("  writes:");
@@ -1570,6 +969,8 @@ int cmd_vmregion(std::span<char *const> raw_args) {
             std::println("  {} at {:#x} (no instruction)", taroo::devirt::to_string(exit), address);
     return 0;
 }
+
+#endif // TAROO_HAS_DEVIRT
 
 // ─── expressions, registers, single lifts ───────────────────────────────────
 
@@ -2397,8 +1798,10 @@ int main(int argc, char **argv) {
     if (command == "lift-clean") return cmd_lift_clean(rest);
     if (command == "cleantest") return cmd_cleantest(rest);
     if (command == "analyze") return cmd_analyze(rest);
+#if TAROO_HAS_DEVIRT
     if (command == "vmregion") return cmd_vmregion(rest);
     if (command == "vmlift") return cmd_vmlift(rest);
     if (command == "vmeval") return cmd_vmeval(rest);
+#endif
     return usage();
 }

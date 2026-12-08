@@ -1,3 +1,4 @@
+#include "taroo/devirt/export.hpp"
 #include "taroo/devirt/guest_cfg.hpp"
 #include "taroo/image/loader.hpp"
 #include <llvm/Support/JSON.h>
@@ -21,7 +22,6 @@ Result<devirt::GuestCfg> rva_fan_in(const image::BinaryImage &image, bool enable
     devirt::GuestRecoveryOptions options;
     options.partition_image_rvas = enabled;
     options.max_pointer_contexts_per_location = cap;
-    options.profile_states = true;
     const auto entry = image.image_base() + 0x10;
     const auto target = image.image_base() + 0x20;
     return devirt::recover_guest_cfg([&](auto at, auto &memory, const auto &eval)
@@ -71,16 +71,9 @@ TEST(DevirtRvaContext, DefaultMergesPackedValuesAndOptionalRefinementKeepsExactS
         EXPECT_FALSE(image.is_mapped(packed(0x100 + i * 4)));
         EXPECT_TRUE(image.is_mapped(image.image_base() + 0x100 + i * 4));
     }
-    EXPECT_EQ(refined->state_profile[1].max_pointer_words, 0u);
-    EXPECT_EQ(refined->state_profile[1].max_image_rva_words, 1u);
-    EXPECT_EQ(refined->state_profile[1].image_rva_words.at(0x8004).partitions_present, 17u);
     auto document = llvm::json::parse(devirt::guest_cfg_json(*refined));
     ASSERT_TRUE(static_cast<bool>(document));
     EXPECT_EQ(document->getAsObject()->getBoolean("partition_image_rvas"), true);
-    const auto *profile = (*document->getAsObject()->getArray("instructions"))[1].getAsObject()->getObject("state_profile");
-    ASSERT_NE(profile, nullptr);
-    EXPECT_EQ(profile->getArray("image_rva_words")->size(), 1u);
-    EXPECT_EQ(profile->getArray("image_rva_words")->front().getAsObject()->getInteger("bytes"), 4);
 }
 
 TEST(DevirtRvaContext, ExistingOverflowCapJoinsEveryRemainingArmConservatively) {
@@ -92,8 +85,7 @@ TEST(DevirtRvaContext, ExistingOverflowCapJoinsEveryRemainingArmConservatively) 
     EXPECT_TRUE(cfg->exploration_complete);
     EXPECT_EQ(cfg->state_partitions, 4u);
     ASSERT_EQ(entries.size(), 3u);
-    EXPECT_EQ(cfg->state_profile[1].partitions, 3u);
-    EXPECT_EQ(cfg->state_profile[1].overflow_merges, 14u);
+    EXPECT_GE(cfg->widened_states, 1u);
     for (unsigned i = 0; i < 17; ++i) EXPECT_TRUE(std::ranges::any_of(entries, [&](const auto &entry) {
         return permits(entry.read_bits(0x8000, 8), packed(0x100 + i * 4)) &&
                permits(entry.read_bits(0x8020, 8), payload(i));
@@ -124,7 +116,6 @@ TEST(DevirtRvaContext, UnmappedAndOverflowingImageRelativeValuesDoNotRefineTheKe
     auto unmapped = rva_fan_in(image, true, 0, 0x4000, unmapped_entries);
     ASSERT_TRUE(unmapped);
     EXPECT_EQ(unmapped->state_partitions, 2u);
-    EXPECT_EQ(unmapped->state_profile[1].max_image_rva_words, 0u);
     EXPECT_EQ(unmapped_entries.size(), 1u);
     image::ImageBuilder builder(image::Format::Raw, Arch::X86_64, "overflow-rva");
     builder.set_image_base(UINT64_MAX - 0x100);
@@ -135,6 +126,5 @@ TEST(DevirtRvaContext, UnmappedAndOverflowingImageRelativeValuesDoNotRefineTheKe
     auto overflow = rva_fan_in(overflow_image, true, 0, 0x200, overflow_entries);
     ASSERT_TRUE(overflow);
     EXPECT_EQ(overflow->state_partitions, 2u);
-    EXPECT_EQ(overflow->state_profile[1].max_image_rva_words, 0u);
     EXPECT_EQ(overflow_entries.size(), 1u);
 }

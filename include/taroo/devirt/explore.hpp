@@ -16,7 +16,6 @@
 #include "taroo/devirt/eval.hpp"
 #include "taroo/devirt/region.hpp"
 #include <functional>
-#include <filesystem>
 
 namespace taroo::devirt {
 
@@ -86,10 +85,6 @@ struct ExploreResult {
     bool truncated = false;
 };
 
-// The path tree as JSON (schema taroo.exploration.v1) and as Graphviz DOT.
-std::string exploration_json(const ExploreResult &result);
-std::string exploration_dot(const ExploreResult &result);
-
 // Evaluates the handler at an address against `memory` (updated in place)
 // and reports how it stopped. The seam between exploration and lifting.
 using HandlerEvaluator = std::function<Result<EvalResult>(
@@ -117,23 +112,7 @@ public:
     NativeHandlerCache &operator=(const NativeHandlerCache &) = delete;
     Result<EvalResult> evaluate(std::uint64_t entry, ByteStore &memory,
                                 const EvalOptions &options = {});
-    // Optional trusted-local preparation snapshots. No input memory, symbolic
-    // expressions or exploration states are serialized. The producer must
-    // identify the exact executable/build (the CLI uses its SHA-256).
-    // Save creates a fresh directory and publishes its manifest last. Load
-    // requires an empty cache and validates every module before installing any.
-    // Only fully recovered native regions are saved; incomplete ones stay cold.
-    // On successful load, the optional digest receives the hash of the exact
-    // manifest bytes consumed; failures leave it unchanged.
-    Result<void> save_prepared(const std::filesystem::path &directory,
-                               std::string_view producer) const;
-    Result<std::size_t> load_prepared(const std::filesystem::path &directory,
-                                     std::string_view producer,
-                                     std::string *loaded_manifest_sha256 = nullptr);
-    // When options.allocation_profile is present, cold region/lifting time is
-    // reported separately from evaluator allocations and evaluator wall time.
     std::size_t size() const noexcept;
-    // Counts only work performed in this cache, not loaded snapshot contents.
     NativeHandlerStatistics statistics() const noexcept;
 private:
     struct Impl;

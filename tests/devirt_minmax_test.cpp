@@ -285,7 +285,7 @@ TEST(DevirtMinMax, LlvmNormalizationKeepsUnsupportedDivisionUnchanged) {
     ASSERT_TRUE(result);
     auto value=memory.semantic_value(options.state_base,8);
     ASSERT_TRUE(value.exact());
-    EXPECT_EQ(value.json(),value.normalized().json());
+    EXPECT_EQ(value.raw_text(), value.normalized().raw_text());
 }
 
 TEST(DevirtMinMax, LlvmNormalizationHandlesDeepSharedExpressions) {
@@ -308,7 +308,7 @@ TEST(DevirtMinMax, LlvmNormalizationHandlesDeepSharedExpressions) {
     auto normalized = raw.normalized();
     ASSERT_TRUE(normalized.exact());
     ASSERT_EQ(normalized.inputs().size(),1u);
-    EXPECT_NE(raw.json(),normalized.json());
+    EXPECT_NE(raw.raw_text(), normalized.raw_text());
     for (std::uint64_t seed : {0ull,1ull,0x123456789abcdef0ull,~0ull}) {
         auto expected=seed;
         for (unsigned n=0;n<1300;++n) expected=std::rotl(expected,7)^(12345+n);
@@ -545,7 +545,7 @@ TEST(DevirtMinMax, NormalizationPreservesUnsignedSaturation) {
     ASSERT_EQ(normalized.inputs().size(),2u);
     // O3 recognizes a-min(a,b) as llvm.usub.sat; successful lowering changes
     // the DAG to a saturating compare/select without abandoning the roundtrip.
-    EXPECT_NE(raw.json(),normalized.json());
+    EXPECT_NE(raw.raw_text(), normalized.raw_text());
     for(unsigned a=0;a<256;++a) for(unsigned b=0;b<256;++b) {
         std::map<std::uint64_t,llvm::APInt> inputs;
         for(const auto &input:normalized.inputs()) {
@@ -596,8 +596,8 @@ TEST(DevirtMinMax, NormalizedReplayGuardsRemainPathLocal) {
         auto next=evaluate_minmax_ir(repeated,path,options);
         ASSERT_TRUE(next);
         EXPECT_EQ(next->stop,devirt::EvalStop::Dispatch)
-            << "first guard " << first->guards[0].normalized().json()
-            << " repeated " << next->fork_expression.normalized().json();
+            << "first guard " << first->guards[0].normalized().text()
+            << " repeated " << next->fork_expression.normalized().text();
         EXPECT_EQ(next->next,take ? 200u : 300u);
         EXPECT_EQ(next->branches_taken,0u);
     }
@@ -687,7 +687,7 @@ TEST(DevirtMinMax, NormalizationPreservesTotalAbsoluteValue) {
     auto normalized=raw.normalized();
     ASSERT_TRUE(normalized.exact());
     ASSERT_EQ(normalized.inputs().size(),1u);
-    EXPECT_NE(raw.json(),normalized.json());
+    EXPECT_NE(raw.raw_text(), normalized.raw_text());
     for(unsigned x=0;x<256;++x) {
         auto value=normalized.evaluate({{normalized.inputs()[0].id,llvm::APInt(8,x)}});
         ASSERT_TRUE(value);
@@ -827,7 +827,7 @@ TEST(DevirtMinMax, BoundaryNormalizationCarriesScalarAndWideStateWithoutGuestWri
     auto original_wide=raw_memory.semantic_value(options.state_base+*vector_offset,64);
     ASSERT_TRUE(wide.exact());
     ASSERT_EQ(wide.inputs().size(),2u);
-    EXPECT_NE(original_wide.json(),wide.json());
+    EXPECT_NE(original_wide.raw_text(), wide.raw_text());
     for (unsigned x=0;x<256;++x) {
         auto seed=llvm::APInt::getAllOnes(512).lshr(x%512);
         std::map<std::uint64_t,llvm::APInt> inputs;
