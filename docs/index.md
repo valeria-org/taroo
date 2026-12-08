@@ -85,7 +85,7 @@ Watch how taroo transforms it step by step:
 ## The whole pipeline on one map
 
 ```mermaid
-flowchart LR
+flowchart TD
     Bin["PE / ELF / Mach-O / bytes"] --> Image["1. image<br/>BinaryImage"]
     Image --> Sem["2. sem + arch<br/>RTL & BitEffects"]
     Sem --> Discover["3. discover<br/>CFGs & Jump Tables"]

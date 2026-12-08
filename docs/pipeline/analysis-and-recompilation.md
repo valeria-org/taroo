@@ -6,13 +6,13 @@
 This stage turns `ptr @sub_...(ptr %state, ptr %mem)` into readable, native LLVM functions like `i32 @sample_add(i64, i64)`:
 
 ```mermaid
-flowchart LR
+flowchart TD
     StateIR["State-passing LLVM IR"] --> SP["1. StackPointerAnalysis<br/>SP-relative offsets"]
     SP --> Prom["2. promote_stack<br/>private frames -> alloca"]
     Prom --> Sig["3. recover_signatures<br/>local_scan -> interprocedural -> abi_fit"]
     Sig --> Clean["4. lift_clean<br/>native entries, @image, memory lowering"]
     Clean --> MBA["5. simplify_mba + simplify_predicates<br/>bitwright verified rewrites"]
-    MBA --> Out["Native LLVM IR  or  emit_c (C23)"]
+    MBA --> Out["Native LLVM IR or emit_c (C23)"]
 ```
 
 ---

@@ -38,7 +38,7 @@ underlying guest program remains.
 ## Five-Stage Devirtualization Pipeline
 
 ```mermaid
-flowchart LR
+flowchart TD
     Img["BinaryImage + Entry"] --> Reg["1. Region<br/>recover_region"]
     Reg --> Lift["2. Lift<br/>lift_region"]
     Lift --> Eval["3. Evaluate<br/>evaluate + ByteStore"]
