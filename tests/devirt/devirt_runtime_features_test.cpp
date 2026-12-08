@@ -538,11 +538,11 @@ TEST(DevirtRuntimeFeatures, ExternalCallsModelAndReplay) {
         std::uint64_t (*expected)(std::uint64_t);
     };
     const Case cases[] = {
-        {"extcalls_fill", {"memset"}, [](std::uint64_t a) { return 8 * (a & 0xffull) + a; }},
-        {"extcalls_copy", {"memcpy", "memcmp"}, [](std::uint64_t a) { return 2 * a; }},
+        {"extcalls_fill", {"memset"}, [](std::uint64_t a) -> std::uint64_t { return 8 * (a & 0xffull) + a; }},
+        {"extcalls_copy", {"memcpy", "memcmp"}, [](std::uint64_t a) -> std::uint64_t { return 2 * a; }},
         {"extcalls_overlap", {"memmove"}, &expected_overlap},
-        {"extcalls_length", {"strlen"}, [](std::uint64_t a) { return 8 * a; }},
-        {"extcalls_opaque", {"GetSystemInfo", "TlsSetValue", "TlsGetValue"}, [](std::uint64_t a) { return a + 4096; }},
+        {"extcalls_length", {"strlen"}, [](std::uint64_t a) -> std::uint64_t { return 8 * a; }},
+        {"extcalls_opaque", {"GetSystemInfo", "TlsSetValue", "TlsGetValue"}, [](std::uint64_t a) -> std::uint64_t { return a + 4096; }},
     };
 
     std::mt19937_64 rng(11);
