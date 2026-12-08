@@ -6,4 +6,7 @@ EXPORTS
     CreateFileW
     ExitProcess
     GetCurrentProcessId
+    GetSystemInfo
     SetLastError
+    TlsGetValue
+    TlsSetValue

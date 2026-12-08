@@ -8,3 +8,8 @@ EXPORTS
     __CxxFrameHandler3
     _CxxThrowException
     ??_7type_info@@6B@
+    memcmp
+    memcpy
+    memmove
+    memset
+    strlen

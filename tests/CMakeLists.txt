@@ -173,6 +173,14 @@ foreach(fixture IN ITEMS "strings-x64.so;x86_64-linux-gnu;-fPIC;-shared"
     list(POP_FRONT fixture output triple)
     taroo_fixture_from(${output} ${triple} 2 strings.c ${fixture})
 endforeach()
+# Devirt runtime feature fixtures (external calls, TEB/TLS, FP, #DE fault exits).
+set(_fixture_deps ${_pe_import_deps})
+taroo_eh_fixture(extcalls-x64.dll x86_64-pc-windows-msvc extcalls.c -fno-builtin -shared -Wl,-noentry
+                 ${_pe_import_libs} -lkernel32 ${_pe_cxx_libs})
+set(_fixture_deps)
+taroo_eh_fixture(thread_env-x64.dll x86_64-pc-windows-msvc thread_env.c -fno-builtin -shared -Wl,-noentry)
+taroo_eh_fixture(devirt_fp-x64.dll x86_64-pc-windows-msvc devirt_fp.c -fno-builtin -fno-math-errno -shared -Wl,-noentry)
+taroo_eh_fixture(fault_exits-x64.dll x86_64-pc-windows-msvc fault_exits.c -shared -Wl,-noentry)
 # sample.c packed with RELR, and copies of the ELF builds without section
 # headers: the loader then reads relocations from the dynamic table.
 taroo_fixture(sample-x64-relr.so x86_64-linux-gnu -fPIC -shared -Wl,-z,pack-relative-relocs)
@@ -269,7 +277,8 @@ add_executable(taroo-tests
     devirt_count_zero_test.cpp
     devirt_quotient_fit_test.cpp
     devirt_signed_division_test.cpp
-    devirt_instruction_fetch_test.cpp)
+    devirt_instruction_fetch_test.cpp
+    devirt_runtime_features_test.cpp)
 target_link_libraries(taroo-tests PRIVATE
     taroo::sem taroo::image taroo::arch taroo::lift taroo::expr taroo::testing taroo::discover
     taroo::analysis taroo::devirt taroo::bitwright GTest::gtest_main)
