@@ -136,4 +136,46 @@ std::string dump(const FragmentRef &fragment) {
     return out;
 }
 
+std::string dump_bit_effects(const BitEffects &effects) {
+    std::string out;
+    auto it = std::back_inserter(out);
+    auto append_limbs = [&](const std::uint64_t *limbs, std::uint32_t count) {
+        if (limbs == nullptr || count == 0) {
+            out += "0x0";
+            return;
+        }
+        std::size_t top = count;
+        while (top > 1 && limbs[top - 1] == 0) --top;
+        append_wide_constant(out, archsem::Span<std::uint64_t>(limbs, top));
+    };
+
+    out += "bit-facts:\n";
+    for (const archsem_register_read_demand &read : effects.reads()) {
+        std::format_to(it, "  read  {}[+{},{}b] demanded=", read.reg.name ? read.reg.name : "?",
+                       read.reg.offset, read.reg.bits);
+        append_limbs(read.demanded, read.limb_count);
+        std::format_to(it, " ({} bits)\n", read.demanded_bit_count);
+    }
+    for (const archsem_register_write_facts &write : effects.writes()) {
+        std::format_to(it, "  write {}[+{},{}b] zero=", write.reg.name ? write.reg.name : "?",
+                       write.reg.offset, write.reg.bits);
+        append_limbs(write.known_zero, write.limb_count);
+        out += " one=";
+        append_limbs(write.known_one, write.limb_count);
+        if (write.has_unsigned_range) {
+            out += " range=[";
+            append_limbs(write.range_min, write.limb_count);
+            out += ", ";
+            append_limbs(write.range_max, write.limb_count);
+            out += ']';
+        }
+        if (write.conditional) out += " cond";
+        if (write.may_be_invalid) out += " may_fail";
+        if (write.choice_dependent) out += " choice";
+        out += '\n';
+    }
+    if (effects.indexed_access()) out += "  indexed-register-access\n";
+    return out;
+}
+
 } // namespace taroo::sem

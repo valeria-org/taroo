@@ -83,6 +83,48 @@ archsem::Arch to_archsem(Arch arch) noexcept {
     return archsem::Arch::X86_64;
 }
 
+Result<BitAnalysis> bit_analysis(const FragmentRef &fragment) {
+    try {
+        return fragment.bit_analysis();
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+Result<BitEffects> bit_effects(const FragmentRef &fragment, const BitDemand &demand) {
+    try {
+        return fragment.bit_effects(demand);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+Result<BitEffects> bit_effects(const BitAnalysis &analysis, const BitDemand &demand) {
+    try {
+        return analysis.effects(demand);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+Result<BitAnalysis> repeat_bit_analysis(const FragmentRef &root, const FragmentRef &body,
+                                        const FragmentRef &latch) {
+    try {
+        return archsem::repeat_bit_analysis(root, body, latch);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+Result<BitEffects> repeat_bit_effects(const FragmentRef &root, const FragmentRef &body,
+                                      const FragmentRef &latch, const BitDemand &demand) {
+    try {
+        return archsem::repeat_bit_effects(root, body, latch, demand);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
 Result<Lifter> Lifter::create(Arch arch, const LiftOptions &options) {
     if (!abi_compatible())
         return make_error(ErrorCode::Internal,
@@ -106,8 +148,24 @@ Result<Fragment> Lifter::lift_instruction(std::span<const std::uint8_t> bytes,
                                           std::uint64_t address) const {
     if (bytes.empty()) return make_error(ErrorCode::InvalidArgument, "no bytes to lift");
     archsem::Result<Fragment> result = raw_->try_lift(bytes.data(), bytes.size(), address);
+    // Match discover()'s fallback: when archsem's fragment optimizer fails
+    // (e.g. AArch64 2048-bit SVE register writes exceeding MAX_BITS=512;
+    // valeria-org/architectura#19), retry with the unoptimized lifter.
+    if ((!result || !result.value) && unoptimized_ && result.status == archsem::Status::LiftFailed)
+        result = unoptimized_->try_lift(bytes.data(), bytes.size(), address);
     if (!result || !result.value) return error_from(result, address);
     return std::move(*result.value);
+}
+
+Result<BitAnalysis> Lifter::repeat_bit_analysis(std::span<const std::uint8_t> bytes,
+                                                std::uint64_t address) const {
+    if (bytes.empty()) return make_error(ErrorCode::InvalidArgument, "no bytes to lift");
+    try {
+        return raw_->repeat_bit_analysis(bytes.data(), bytes.size(), address);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()),
+                          std::format("0x{:x}: {}", address, error.what()));
+    }
 }
 
 Result<Function> Lifter::discover(const image::BinaryImage &image, std::uint64_t entry,

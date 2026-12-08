@@ -42,6 +42,9 @@ using archsem::Register;
 using archsem::RegisterRole;
 using archsem::ValueId;
 
+using archsem::BitAnalysis;
+using archsem::BitDemand;
+using archsem::BitEffects;
 using archsem::Block;
 using archsem::Function;
 using archsem::Terminator;
@@ -77,6 +80,17 @@ bool abi_compatible() noexcept;
 // taroo's architecture enum in archsem's terms.
 archsem::Arch to_archsem(Arch arch) noexcept;
 
+// Exception-free wrappers around archsem's register and repeat bit-fact
+// analyses (C ABI 4.12+): demanded input bits, known-zero/known-one output
+// bits, and unsigned output value ranges.
+Result<BitAnalysis> bit_analysis(const FragmentRef &fragment);
+Result<BitEffects> bit_effects(const FragmentRef &fragment, const BitDemand &demand = {});
+Result<BitEffects> bit_effects(const BitAnalysis &analysis, const BitDemand &demand = {});
+Result<BitAnalysis> repeat_bit_analysis(const FragmentRef &root, const FragmentRef &body,
+                                        const FragmentRef &latch);
+Result<BitEffects> repeat_bit_effects(const FragmentRef &root, const FragmentRef &body,
+                                      const FragmentRef &latch, const BitDemand &demand = {});
+
 // Owns an archsem lifter. Immutable after creation and safe to share across
 // threads (archsem guarantees this for lifters).
 class Lifter {
@@ -91,6 +105,10 @@ public:
     // Decode and lift the first instruction of `bytes` at `address`.
     Result<Fragment> lift_instruction(std::span<const std::uint8_t> bytes,
                                       std::uint64_t address) const;
+
+    // Lift a REP-prefixed instruction into its reusable repeat bit-fact analysis.
+    Result<BitAnalysis> repeat_bit_analysis(std::span<const std::uint8_t> bytes,
+                                            std::uint64_t address) const;
 
     // Recover the CFG of the function at `entry` from `image`. With
     // options.keep_partial, a failure part-way still returns the function

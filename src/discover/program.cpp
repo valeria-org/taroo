@@ -361,59 +361,43 @@ private:
 // what GetCurrentProcess returned), rax (still to trace), or unknown.
 enum class Handle { Unknown, Self, Rax };
 
-// Nesting limit for evaluate()'s walk through `or` operands.
-constexpr int kMaxHandleDepth = 8;
-
-// What `value`, computed inside `fragment`, says about the process handle.
-Handle evaluate(const sem::FragmentRef &fragment, archsem::ValueId value, std::uint32_t rax, int depth = 0) {
-    if (depth > kMaxHandleDepth) return Handle::Unknown;
-    const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
-    for (sem::Node node : fragment.nodes()) {
-        if (!std::ranges::contains(node.outputs(), value)) continue;
-        switch (node.kind()) {
-        case sem::NodeKind::Const: {
-            std::uint64_t mask = node.bits() >= 64 ? ~0ull : (1ull << node.bits()) - 1;
-            return node.bits() == 64 && (node.constant() & mask) == mask ? Handle::Self : Handle::Unknown;
-        }
-        case sem::NodeKind::ReadReg: {
-            auto slice = sem::resolve(file, node.reg());
-            return slice && slice->reg == rax && slice->offset == 0 && slice->bits == 64 ? Handle::Rax
-                                                                                       : Handle::Unknown;
-        }
-        case sem::NodeKind::Convert:
-            // `mov rcx, -1` encodes a sign-extended imm32.
-            if (node.convert() == archsem::ConvertOp::Sext && node.bits() == 64) {
-                for (sem::Node source : fragment.nodes())
-                    if (std::ranges::contains(source.outputs(), node.input(0)) &&
-                        source.kind() == sem::NodeKind::Const) {
-                        std::uint64_t mask = source.bits() >= 64 ? ~0ull : (1ull << source.bits()) - 1;
-                        return (source.constant() & mask) == mask ? Handle::Self : Handle::Unknown;
-                    }
-            }
-            return Handle::Unknown;
-        case sem::NodeKind::BinOp:
-            // `or rcx, -1`.
-            if (node.binop() == archsem::BinOp::Or)
-                for (archsem::ValueId in : node.inputs())
-                    if (evaluate(fragment, in, rax, depth + 1) == Handle::Self) return Handle::Self;
-            return Handle::Unknown;
-        default: return Handle::Unknown;
-        }
-    }
-    return Handle::Unknown;
-}
-
 // What `fragment` writes to the whole of `reg`; nullopt when it does not
-// write it.
+// write it. Uses Architectura's bit-fact analysis (C ABI 4.12) to prove any
+// single-instruction write of all-ones (-1: `mov rcx, -1`, `or rcx, -1`, etc.)
+// without ad-hoc AST pattern matching, plus a direct-copy check for `mov reg, rax`.
 std::optional<Handle> written(const sem::FragmentRef &fragment, std::uint32_t reg, std::uint32_t rax) {
     const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
     std::optional<Handle> out;
+    if (auto effects = sem::bit_effects(fragment, sem::BitDemand::drop_flags())) {
+        for (const archsem_register_write_facts &w : effects->writes()) {
+            auto slice = sem::resolve(file, sem::Register(&w.reg));
+            if (!slice || slice->reg != reg) continue;
+            if (!w.conditional && !w.may_be_invalid && slice->offset == 0 && slice->bits == 64 &&
+                w.limb_count >= 1 && w.known_one != nullptr && w.known_one[0] == ~0ull) {
+                out = Handle::Self;
+            } else {
+                out = Handle::Unknown;
+            }
+        }
+    }
+    if (out == Handle::Self) return out;
     for (sem::Node node : fragment.nodes()) {
         if (node.kind() != sem::NodeKind::WriteReg && node.kind() != sem::NodeKind::WriteRegCond) continue;
         auto slice = sem::resolve(file, node.reg());
         if (!slice || slice->reg != reg) continue;
-        out = node.kind() == sem::NodeKind::WriteReg && slice->offset == 0 && slice->bits == 64
-            ? evaluate(fragment, node.input(0), rax) : Handle::Unknown;
+        if (node.kind() == sem::NodeKind::WriteReg && slice->offset == 0 && slice->bits == 64) {
+            bool from_rax = false;
+            for (sem::Node src : fragment.nodes()) {
+                if (src.kind() == sem::NodeKind::ReadReg && std::ranges::contains(src.outputs(), node.input(0))) {
+                    auto rslice = sem::resolve(file, src.reg());
+                    if (rslice && rslice->reg == rax && rslice->offset == 0 && rslice->bits == 64)
+                        from_rax = true;
+                }
+            }
+            out = from_rax ? Handle::Rax : Handle::Unknown;
+        } else {
+            out = Handle::Unknown;
+        }
     }
     return out;
 }

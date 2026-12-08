@@ -22,4 +22,8 @@ namespace taroo::sem {
 // register effects on extra indented lines.
 std::string dump(const FragmentRef &fragment);
 
+// Human-readable summary of archsem register bit facts (demanded input bits,
+// known-zero/known-one output bits, and unsigned output ranges).
+std::string dump_bit_effects(const BitEffects &effects);
+
 } // namespace taroo::sem

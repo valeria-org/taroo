@@ -56,16 +56,11 @@ bool is_aarch64_fp_effects(std::string_view name) {
     return name.starts_with("aarch64.") && name.ends_with(".effects");
 }
 
-bool is_aarch64_fixed_fp_convert(std::string_view name) {
-    return name == "aarch64.scvtf.fixed" || name == "aarch64.ucvtf.fixed" ||
-           name == "aarch64.fcvtzs.fixed" || name == "aarch64.fcvtzu.fixed";
-}
-
 bool is_inline_intrinsic(std::string_view name) {
     return is_hint_intrinsic(name) || name == "aarch64.memory.address" ||
            name == "aarch64.memory.unprivileged.address" || name == "aarch64.simd.structure.postindex_address" ||
            name == "aarch64.simd.write_extent" || name == "aarch64.fp.round.controls" ||
-           is_aarch64_fp_effects(name) || is_aarch64_fixed_fp_convert(name);
+           is_aarch64_fp_effects(name);
 }
 
 Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_function) {
@@ -659,51 +654,6 @@ struct FragmentTranslator::Impl {
             const sem::ValueId out = node.outputs()[0];
             define(out, llvm::ConstantInt::get(ity(std::max<unsigned>(1, fragment.bits_of(out))), 0));
             return {};
-        }
-        // Scalar AArch64 fixed-point FP conversions (`SCVTF`/`UCVTF`/`FCVTZS`/
-        // `FCVTZU` with `#fbits`): Architectura leaves these as opaque
-        // primitives (issue valeria-org/architectura#16). Lower 32/64-bit
-        // scalar forms inline via exact IEEE power-of-two scaling.
-        if (is_aarch64_fixed_fp_convert(node.op_name()) && node.inputs().size() == 2 && node.outputs().size() == 1) {
-            const sem::ValueId out = node.outputs()[0];
-            const unsigned out_bits = fragment.bits_of(out);
-            auto src_res = in(node, 0);
-            auto fbits_res = in(node, 1);
-            if (!src_res) return std::unexpected(src_res.error());
-            if (!fbits_res) return std::unexpected(fbits_res.error());
-            llvm::Value *src = *src_res;
-            llvm::Value *fbits_raw = *fbits_res;
-            const unsigned src_bits = src->getType()->getIntegerBitWidth();
-            if ((src_bits == 32 || src_bits == 64) && (out_bits == 32 || out_bits == 64)) {
-                // In AArch64 6-bit fixed-point immediate encoding, 0 encodes 64.
-                llvm::Value *fb64 = b.CreateZExtOrTrunc(fbits_raw, b.getInt64Ty());
-                llvm::Value *fb_eff = b.CreateSelect(b.CreateICmpEQ(fb64, b.getInt64(0)), b.getInt64(64), fb64);
-                auto scale_factor = [&](unsigned fp_bits, bool negative_exp) -> llvm::Value * {
-                    const std::uint64_t bias = fp_bits == 32 ? 127 : 1023;
-                    const std::uint64_t mant = fp_bits == 32 ? 23 : 52;
-                    llvm::Value *exp = negative_exp ? b.CreateSub(b.getInt64(bias), fb_eff)
-                                                    : b.CreateAdd(b.getInt64(bias), fb_eff);
-                    llvm::Value *bits_val = b.CreateShl(exp, b.getInt64(mant));
-                    llvm::Type *fp_ty = fp_bits == 32 ? llvm::Type::getFloatTy(ctx()) : llvm::Type::getDoubleTy(ctx());
-                    return b.CreateBitCast(b.CreateTruncOrBitCast(bits_val, ity(fp_bits)), fp_ty);
-                };
-                if (node.op_name() == "aarch64.scvtf.fixed" || node.op_name() == "aarch64.ucvtf.fixed") {
-                    llvm::Type *fp_ty = out_bits == 32 ? llvm::Type::getFloatTy(ctx()) : llvm::Type::getDoubleTy(ctx());
-                    llvm::Value *fp = node.op_name() == "aarch64.scvtf.fixed" ? b.CreateSIToFP(src, fp_ty)
-                                                                              : b.CreateUIToFP(src, fp_ty);
-                    llvm::Value *scaled = b.CreateFMul(fp, scale_factor(out_bits, true));
-                    define(out, b.CreateBitCast(scaled, ity(out_bits)));
-                    return {};
-                }
-                llvm::Type *fp_ty = src_bits == 32 ? llvm::Type::getFloatTy(ctx()) : llvm::Type::getDoubleTy(ctx());
-                llvm::Value *fp = b.CreateBitCast(src, fp_ty);
-                llvm::Value *scaled = b.CreateFMul(fp, scale_factor(src_bits, false));
-                const llvm::Intrinsic::ID id = node.op_name() == "aarch64.fcvtzs.fixed" ? llvm::Intrinsic::fptosi_sat
-                                                                                         : llvm::Intrinsic::fptoui_sat;
-                llvm::Function *sat = llvm::Intrinsic::getOrInsertDeclaration(&module, id, {ity(out_bits), fp_ty});
-                define(out, b.CreateCall(sat, {scaled}));
-                return {};
-            }
         }
         if (auto lowered = address_intrinsic(node)) return *lowered;
         std::optional<archsem::IntrinsicInfo> info = fragment.intrinsic(index);

@@ -157,10 +157,16 @@ int cmd_disasm(std::span<char *const> args) {
     bool optimize = true;
     std::uint64_t address = 0x1000;
     std::size_t i = 0;
+    bool bit_facts = false;
+    bool drop_flags = false;
     for (; i < args.size(); ++i) {
         std::string_view arg = args[i];
         if (arg == "--raw") {
             optimize = false;
+        } else if (arg == "--bit-facts") {
+            bit_facts = true;
+        } else if (arg == "--drop-flags") {
+            drop_flags = true;
         } else if (arg == "--addr" && i + 1 < args.size()) {
             auto value = parse_hex(args[++i]);
             if (!value) return usage();
@@ -195,6 +201,13 @@ int cmd_disasm(std::span<char *const> args) {
             return 1;
         }
         std::print("{}", taroo::sem::dump(*fragment));
+        if (bit_facts) {
+            auto demand = drop_flags ? taroo::sem::BitDemand::drop_flags() : taroo::sem::BitDemand::all();
+            if (auto fx = taroo::sem::bit_effects(*fragment, demand))
+                std::print("{}", taroo::sem::dump_bit_effects(*fx));
+            else
+                std::println("  bit-facts: unavailable ({})", fx.error().message);
+        }
         std::uint32_t length = fragment->length();
         if (length == 0 || length > rest.size()) break;
         rest = rest.subspan(length);

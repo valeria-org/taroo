@@ -31,7 +31,11 @@ bool writes_flag(const sem::FragmentRef &fragment) {
 
 } // namespace
 
-TEST(SemLifter, AbiCompatible) { EXPECT_TRUE(sem::abi_compatible()); }
+TEST(SemLifter, AbiCompatible) {
+    EXPECT_TRUE(sem::abi_compatible());
+    EXPECT_EQ(archsem_abi_version(), 4u);
+    EXPECT_GE(archsem_abi_minor_version(), 12u);
+}
 
 TEST(SemLifter, LiftsX64Add) {
     auto lifter = sem::Lifter::create(Arch::X86_64);
@@ -131,4 +135,90 @@ TEST(SemLifter, ExecutableOnlyRejectsSpansCrossingDataSegments) {
 
     auto code_only = lifter->discover(image, 0x1000);
     EXPECT_TRUE(!code_only || !code_only->complete());
+}
+
+// Architectura v0.2.0 (C ABI 4.12): same-register zeroing idioms yield exact
+// known-zero write facts and zero demanded read bits even on raw fragments.
+TEST(SemLifter, BitFactsSameRegisterZeroing) {
+    constexpr std::array<std::uint8_t, 2> xor_eax_eax{0x31, 0xc0};
+    constexpr std::array<std::uint8_t, 4> pxor_xmm0_xmm0{0x66, 0x0f, 0xef, 0xc0};
+    auto total_demanded = [](const sem::BitEffects &fx) {
+        std::uint64_t bits = 0;
+        for (const archsem_register_read_demand &r : fx.reads()) bits += r.demanded_bit_count;
+        return bits;
+    };
+    for (bool optimize : {false, true}) {
+        auto lifter = sem::Lifter::create(Arch::X86_64, {.optimize = optimize});
+        ASSERT_TRUE(lifter);
+
+        auto x = lifter->lift_instruction(xor_eax_eax, 0x1000);
+        ASSERT_TRUE(x) << x.error().message;
+        auto fx = sem::bit_effects(*x, sem::BitDemand::drop_flags());
+        ASSERT_TRUE(fx) << fx.error().message;
+        EXPECT_EQ(total_demanded(*fx), 0u) << sem::dump_bit_effects(*fx);
+        bool saw_zero_rax = false;
+        for (const archsem_register_write_facts &w : fx->writes()) {
+            if (w.reg.name && (std::string_view(w.reg.name) == "rax" || std::string_view(w.reg.name) == "eax")) {
+                ASSERT_GE(w.limb_count, 1u);
+                const std::uint64_t mask = w.reg.bits >= 64 ? ~0ull : ((1ull << w.reg.bits) - 1);
+                EXPECT_EQ(w.known_zero[0] & mask, mask);
+                EXPECT_EQ(w.known_one[0] & mask, 0ull);
+                saw_zero_rax = true;
+            }
+        }
+        EXPECT_TRUE(saw_zero_rax) << sem::dump_bit_effects(*fx);
+
+        auto p = lifter->lift_instruction(pxor_xmm0_xmm0, 0x1002);
+        ASSERT_TRUE(p) << p.error().message;
+        auto fp = sem::bit_effects(*p);
+        ASSERT_TRUE(fp) << fp.error().message;
+        EXPECT_EQ(total_demanded(*fp), 0u) << sem::dump_bit_effects(*fp);
+        EXPECT_FALSE(sem::dump_bit_effects(*fp).empty());
+    }
+}
+
+TEST(SemLifter, BitFactsAllOnesAndRepeatAnalysis) {
+    auto lifter = sem::Lifter::create(Arch::X86_64);
+    ASSERT_TRUE(lifter);
+
+    // `or rcx, -1` unconditionally sets all 64 bits of rcx to 1.
+    constexpr std::array<std::uint8_t, 4> or_rcx_neg1{0x48, 0x83, 0xc9, 0xff};
+    auto frag = lifter->lift_instruction(or_rcx_neg1, 0x2000);
+    ASSERT_TRUE(frag) << frag.error().message;
+    auto analysis = sem::bit_analysis(*frag);
+    ASSERT_TRUE(analysis) << analysis.error().message;
+    auto fx = sem::bit_effects(*analysis, sem::BitDemand::drop_flags());
+    ASSERT_TRUE(fx) << fx.error().message;
+    bool saw_all_ones_rcx = false;
+    for (const archsem_register_write_facts &w : fx->writes()) {
+        if (w.reg.name && std::string_view(w.reg.name) == "rcx" && w.reg.bits == 64 && w.limb_count >= 1) {
+            EXPECT_EQ(w.known_one[0], ~0ull);
+            saw_all_ones_rcx = true;
+        }
+    }
+    EXPECT_TRUE(saw_all_ones_rcx) << sem::dump_bit_effects(*fx);
+
+    // `rep movsb`: reusable RepeatBitAnalysis via Lifter.
+    constexpr std::array<std::uint8_t, 2> rep_movsb{0xf3, 0xa4};
+    auto rep = lifter->repeat_bit_analysis(rep_movsb, 0x2010);
+    ASSERT_TRUE(rep) << rep.error().message;
+    auto rep_fx = sem::bit_effects(*rep, sem::BitDemand::drop_flags());
+    ASSERT_TRUE(rep_fx) << rep_fx.error().message;
+    EXPECT_FALSE(rep_fx->reads().empty());
+    EXPECT_FALSE(rep_fx->writes().empty());
+}
+
+// Architectura v0.2.0 lowers AArch64 fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU
+// concretely (resolving valeria-org/architectura#16).
+TEST(SemLifter, Arm64FixedPointConvertIsConcrete) {
+    auto lifter = sem::Lifter::create(Arch::AArch64);
+    ASSERT_TRUE(lifter);
+    // ucvtf d0, w0, #3
+    constexpr std::array<std::uint8_t, 4> ucvtf_d0_w0_3{0x00, 0xf4, 0x43, 0x1e};
+    auto frag = lifter->lift_instruction(ucvtf_d0_w0_3, 0x4000);
+    ASSERT_TRUE(frag) << frag.error().message;
+    for (std::size_t i = 0; i < frag->nodes().size(); ++i) {
+        if (auto intr = frag->intrinsic(i))
+            EXPECT_NE(intr->name(), "aarch64.ucvtf.fixed") << sem::dump(*frag);
+    }
 }
