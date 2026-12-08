@@ -1,4 +1,5 @@
 #include "taroo/analysis/clean.hpp"
+#include "taroo/analysis/emit_c.hpp"
 #include "taroo/analysis/export.hpp"
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
@@ -6,6 +7,7 @@
 #include "taroo/analysis/stack_promotion.hpp"
 #include "taroo/image/loader.hpp"
 #include "taroo/lift/function.hpp"
+#include "taroo/pipeline.hpp"
 
 #include <gtest/gtest.h>
 
@@ -836,4 +838,52 @@ TEST(Analysis, StackPromotionRejectionBreakdownIsExhaustive) {
                                   st.rejected_straddle + st.rejected_no_window_accesses + st.rejected_too_large;
     EXPECT_EQ(accounted, st.functions);
     EXPECT_GT(st.promoted, 0u);
+}
+
+TEST(Pipeline, RecompileFileAndEmitIr) {
+    auto pipe = taroo::recompile_file(std::filesystem::path(TAROO_FIXTURE_DIR) / "sample-x64.dll");
+    ASSERT_TRUE(pipe) << pipe.error().message;
+    auto facts = pipe->analyze();
+    ASSERT_TRUE(facts);
+    EXPECT_GE((*facts)->functions.size(), 4u);
+    auto ir = pipe->emit_ir();
+    ASSERT_TRUE(ir) << ir.error().message;
+    EXPECT_NE(ir->find("define"), std::string::npos);
+    EXPECT_NE(ir->find("@sample_add"), std::string::npos);
+    auto owned = pipe->take_clean();
+    ASSERT_TRUE(owned) << owned.error().message;
+    ASSERT_NE(owned->context, nullptr);
+    ASSERT_NE(owned->program.module, nullptr);
+    EXPECT_NE(owned->program.module->getFunction("sample_add"), nullptr);
+}
+
+TEST(Analysis, EmitCScalarSsaAndRejectFloat) {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic err;
+    auto mod = llvm::parseAssemblyString(R"(
+        define i32 @add_or_sub(i32 %a, i32 %b, i1 %flag) {
+        entry:
+          br i1 %flag, label %t, label %f
+        t:
+          %s = add i32 %a, %b
+          br label %done
+        f:
+          %d = sub i32 %a, %b
+          br label %done
+        done:
+          %r = phi i32 [ %s, %t ], [ %d, %f ]
+          ret i32 %r
+        }
+    )", err, ctx);
+    ASSERT_NE(mod, nullptr);
+    auto c = analysis::emit_c(*mod);
+    ASSERT_TRUE(c) << c.error().message;
+    EXPECT_NE(c->find("uint32_t add_or_sub("), std::string::npos);
+    EXPECT_NE(c->find("return "), std::string::npos);
+
+    auto fp_mod = llvm::parseAssemblyString("define float @f(float %x) { ret float %x }", err, ctx);
+    ASSERT_NE(fp_mod, nullptr);
+    auto fp_c = analysis::emit_c(*fp_mod);
+    EXPECT_FALSE(fp_c);
+    EXPECT_EQ(fp_c.error().code, ErrorCode::Unsupported);
 }

@@ -79,6 +79,8 @@ add_library(taroo_analysis STATIC
     analysis/clean/native_entries.cpp
     analysis/clean/image_global.cpp
     analysis/clean/memory_lowering.cpp
+    analysis/emit_c.cpp
+    analysis/pipeline.cpp
     analysis/mba.cpp
     analysis/carry_loop.cpp)
 add_library(taroo::analysis ALIAS taroo_analysis)

@@ -33,7 +33,7 @@ if(MSVC)
 endif()
 
 add_executable(taroo-ir-to-c ir_to_c.cpp)
-target_link_libraries(taroo-ir-to-c PRIVATE taroo::core taroo::llvm)
+target_link_libraries(taroo-ir-to-c PRIVATE taroo::analysis taroo::llvm)
 
 # /DEBUG changes the COFF linker default to keeping unreferenced COMDATs.
 # Retain symbols for optimized debugging without shipping unused LLVM/Rust

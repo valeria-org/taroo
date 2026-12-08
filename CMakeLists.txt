@@ -17,6 +17,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TAROO_BUILD_TESTS "Build taroo tests" ON)
+option(TAROO_BUILD_EXAMPLES "Build runnable beginner examples" ON)
 option(TAROO_BUILD_DEVIRT "Build VM devirtualization library and tools" ON)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -33,4 +34,8 @@ add_subdirectory(tools)
 if(TAROO_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(TAROO_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
