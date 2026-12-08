@@ -52,6 +52,7 @@ add_library(taroo_lift STATIC
     lift/state.cpp
     lift/runtime.cpp
     lift/translator.cpp
+    lift/translator_ops.cpp
     lift/function.cpp
     lift/optimize.cpp)
 add_library(taroo::lift ALIAS taroo_lift)
@@ -69,11 +70,15 @@ target_link_libraries(taroo_discover PUBLIC taroo::core taroo::image taroo::sem 
 add_library(taroo_analysis STATIC
     analysis/program_module.cpp
     analysis/facts.cpp
-    analysis/signature.cpp
+    analysis/signature/local_scan.cpp
+    analysis/signature/interprocedural.cpp
+    analysis/signature/abi_fit.cpp
     analysis/stack_pointer.cpp
     analysis/stack_promotion.cpp
     analysis/export.cpp
-    analysis/clean.cpp
+    analysis/clean/native_entries.cpp
+    analysis/clean/image_global.cpp
+    analysis/clean/memory_lowering.cpp
     analysis/mba.cpp
     analysis/carry_loop.cpp)
 add_library(taroo::analysis ALIAS taroo_analysis)
