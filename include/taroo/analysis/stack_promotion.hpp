@@ -38,6 +38,14 @@ struct StackPromotionStats {
     std::size_t functions = 0; // lifted functions examined
     std::size_t promoted = 0;  // functions whose frame was (partly) promoted
     std::size_t accesses = 0;  // guest memory accesses rewritten
+    // Rejection breakdown for functions whose frames stayed in guest memory.
+    std::size_t rejected_escape = 0;               // stack address escapes or used at unknown offset
+    std::size_t rejected_unknown_call_sp = 0;      // SP is unknown at a guest call site
+    std::size_t rejected_callee_unknown_reach = 0; // a callee accesses the stack at an unknown offset
+    std::size_t rejected_callees_reach_entry = 0;  // callee stack reach covers the entry SP
+    std::size_t rejected_straddle = 0;             // an access straddles the promotable window
+    std::size_t rejected_no_window_accesses = 0;   // no frame accesses fall inside the window
+    std::size_t rejected_too_large = 0;            // frame exceeds the 16 MiB alloca cap
 };
 
 // Promotes the frames of every function of `program` lifted into `module`

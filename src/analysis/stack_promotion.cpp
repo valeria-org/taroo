@@ -109,10 +109,25 @@ public:
         if (debug_promote()) std::fputs((fn_.getName().str() + ": " + std::string(why) + '\n').c_str(), stderr);
     }
 
-    // Returns the number of accesses rewritten.
-    std::size_t run() {
-        if (!collect()) return trace("escape"), 0;
-        std::optional<std::int64_t> floor = window_floor();
+    enum class Outcome {
+        Promoted,
+        Escape,
+        UnknownCallSp,
+        CalleeUnknownReach,
+        CalleesReachEntry,
+        Straddle,
+        NoWindowAccesses,
+        TooLarge,
+    };
+
+    // Returns the number of accesses rewritten, and records the outcome.
+    std::size_t run(Outcome &outcome) {
+        if (!collect()) {
+            trace("escape");
+            outcome = Outcome::Escape;
+            return 0;
+        }
+        std::optional<std::int64_t> floor = window_floor(outcome);
         if (!floor) return 0;
 
         // Accesses in [floor, entry SP); one straddling either end keeps
@@ -126,16 +141,28 @@ public:
             if (end < a.offset) continue;
             bool inside = end <= kEntry && a.offset >= *floor;
             bool straddles = (a.offset < kEntry && end > kEntry) || (a.offset < *floor && end > *floor);
-            if (straddles) return trace("access straddles the window"), 0;
+            if (straddles) {
+                trace("access straddles the window");
+                outcome = Outcome::Straddle;
+                return 0;
+            }
             if (inside) {
                 promoted.push_back(a);
                 low = std::min(low, a.offset);
             }
         }
-        if (promoted.empty()) return trace(std::format("no accesses in window ({} total)", accesses_.size())), 0;
-        if (static_cast<std::uint64_t>(kEntry) - static_cast<std::uint64_t>(low) > kMaxFrameBytes)
-            return trace("frame too large"), 0;
+        if (promoted.empty()) {
+            trace(std::format("no accesses in window ({} total)", accesses_.size()));
+            outcome = Outcome::NoWindowAccesses;
+            return 0;
+        }
+        if (static_cast<std::uint64_t>(kEntry) - static_cast<std::uint64_t>(low) > kMaxFrameBytes) {
+            trace("frame too large");
+            outcome = Outcome::TooLarge;
+            return 0;
+        }
         rewrite(promoted, low);
+        outcome = Outcome::Promoted;
         return promoted.size();
     }
 
@@ -157,16 +184,28 @@ private:
     // A tail call (a return right after it) made at or above the entry
     // SP is no limit: its area lies wholly above the window, and the frame
     // is dead once it is made.
-    std::optional<std::int64_t> window_floor() const {
+    std::optional<std::int64_t> window_floor(Outcome &outcome) const {
         std::int64_t floor = std::numeric_limits<std::int64_t>::min();
         for (const auto &[call, sp] : sp_.at_calls()) {
-            if (!sp.is_const()) return trace("unknown SP at a call"), std::nullopt;
+            if (!sp.is_const()) {
+                trace("unknown SP at a call");
+                outcome = Outcome::UnknownCallSp;
+                return std::nullopt;
+            }
             if (sp.value >= kEntry && is_tail(*call)) continue;
             std::optional<std::int64_t> reach = callee_reach_(*call);
-            if (!reach) return trace("a callee reaches the stack at an unknown offset"), std::nullopt;
+            if (!reach) {
+                trace("a callee reaches the stack at an unknown offset");
+                outcome = Outcome::CalleeUnknownReach;
+                return std::nullopt;
+            }
             floor = std::max(floor, wrapping_add(sp.value, std::max(outgoing_area_, *reach)));
         }
-        if (floor >= kEntry) return trace("callees reach the entry SP"), std::nullopt;
+        if (floor >= kEntry) {
+            trace("callees reach the entry SP");
+            outcome = Outcome::CalleesReachEntry;
+            return std::nullopt;
+        }
         return floor;
     }
 
@@ -400,12 +439,22 @@ StackPromotionStats promote_stack(llvm::Module &module, const discover::Program 
         llvm::Function *fn = module.getFunction(lift::function_name(entry));
         if (fn == nullptr || fn->isDeclaration()) continue;
         ++stats.functions;
+        Promoter::Outcome outcome = Promoter::Outcome::NoWindowAccesses;
         std::size_t rewritten = Promoter(*fn, entry, layout.offset_of(file.stack_pointer()),
                                          frame_fields, adjust, outgoing, callee_reach)
-                                    .run();
-        if (rewritten != 0) {
+                                    .run(outcome);
+        switch (outcome) {
+        case Promoter::Outcome::Promoted:
             ++stats.promoted;
             stats.accesses += rewritten;
+            break;
+        case Promoter::Outcome::Escape: ++stats.rejected_escape; break;
+        case Promoter::Outcome::UnknownCallSp: ++stats.rejected_unknown_call_sp; break;
+        case Promoter::Outcome::CalleeUnknownReach: ++stats.rejected_callee_unknown_reach; break;
+        case Promoter::Outcome::CalleesReachEntry: ++stats.rejected_callees_reach_entry; break;
+        case Promoter::Outcome::Straddle: ++stats.rejected_straddle; break;
+        case Promoter::Outcome::NoWindowAccesses: ++stats.rejected_no_window_accesses; break;
+        case Promoter::Outcome::TooLarge: ++stats.rejected_too_large; break;
         }
     }
     return stats;
