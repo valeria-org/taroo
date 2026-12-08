@@ -1218,12 +1218,15 @@ private:
     }
 
     // `address` as a base pointer plus an i64 offset: the stack alloca or a
-    // pointer parameter (through ptrtoint), @image (a constant image
-    // address); else the @taroo.guest mapping. is_placeable answers whether
-    // the walk finds a base without emitting anything.
+    // pointer parameter (through ptrtoint), @image (a constant image address
+    // at top level, or inside arithmetic when host_domain_ keeps image
+    // addresses separated from small field offsets); else the @taroo.guest
+    // mapping. is_placeable answers whether the walk finds a base without
+    // emitting anything.
     std::pair<llvm::Value *, llvm::Value *> place(llvm::IRBuilderBase &b, llvm::Value *address, int depth = 0) {
         if (depth < kMaxProvenanceDepth) {
-            if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address); c && c->getBitWidth() <= 64)
+            if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address);
+                c && c->getBitWidth() <= 64 && (depth == 0 || host_domain_))
                 if (const ImageGlobal *s = image_containing(c->getZExtValue()))
                     return {s->global, b.getInt64(c->getZExtValue() - s->address)};
             if (auto *cast = llvm::dyn_cast<llvm::PtrToIntOperator>(address))
@@ -1249,7 +1252,8 @@ private:
     }
     bool is_placeable(llvm::Value *address, int depth) const {
         if (depth >= kMaxProvenanceDepth) return false;
-        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address); c && c->getBitWidth() <= 64)
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(address);
+            c && c->getBitWidth() <= 64 && (depth == 0 || host_domain_))
             return image_containing(c->getZExtValue()) != nullptr;
         if (llvm::isa<llvm::PtrToIntOperator>(address)) return true;
         if (auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(address)) {
