@@ -288,7 +288,7 @@ When you want finer control over individual passes, include stage headers direct
 
 ---
 
-## Runnable beginner examples
+## Runnable beginner examples & showcase apps
 
 Built into `build/<preset>/examples/` when `TAROO_BUILD_EXAMPLES=ON` (and run automatically by `ctest -R "^Example\."`). See [examples/README.md](examples/README.md) for expected outputs and suggested experiments.
 
@@ -298,6 +298,10 @@ Built into `build/<preset>/examples/` when `TAROO_BUILD_EXAMPLES=ON` (and run au
 | `example_02_inspect_and_discover` | [examples/02_inspect_and_discover.cpp](examples/02_inspect_and_discover.cpp) | Load a binary into `BinaryImage`, discover functions and jump tables, and print recovered native prototypes. |
 | `example_03_recompile_and_jit` | [examples/03_recompile_and_jit.cpp](examples/03_recompile_and_jit.cpp) | Recompile a binary with `taroo::recompile_file`, load the clean IR into ORC `LLJIT`, and call `sample_add(19, 23) = 42`. |
 | `example_04_devirt_region` | [examples/04_devirt_region.cpp](examples/04_devirt_region.cpp) | Recover a VM handler region's guest CFG with `taroo::devirt` and print Graphviz DOT and JSON (`TAROO_BUILD_DEVIRT=ON`). |
+| `example_05_deobfuscate_and_verify` | [examples/05_deobfuscate_and_verify.cpp](examples/05_deobfuscate_and_verify.cpp) | Measure MBA and opaque-predicate IR reduction via bitwright, emit C23, and verify plain vs deobfuscated equality in ORC `LLJIT`. |
+| `example_06_binary_audit_report` | [examples/06_binary_audit_report.cpp](examples/06_binary_audit_report.cpp) | Print a static audit report (provenance, ABI deviations, jump tables, strings/xrefs) and write optional JSON + Graphviz DOT files. |
+| `example_07_cross_arch_recompile` | [examples/07_cross_arch_recompile.cpp](examples/07_cross_arch_recompile.cpp) | Lift an AArch64 PE binary (`sample-a64.dll`), emit portable C23, and JIT-execute the functions natively on your host CPU. |
+| `example_08_custom_difftest_harness` | [examples/08_custom_difftest_harness.cpp](examples/08_custom_difftest_harness.cpp) | Run instruction-level, whole-function, and clean-IR differential tests against Architectura's `archsem::Machine`. |
 
 ---
 
@@ -325,7 +329,8 @@ taroo/
 
 | Document | Best for |
 | --- | --- |
+| **[Online Handbook (GitHub Pages)](https://valeria-org.github.io/taroo/)** *(source in `docs/`, built by MkDocs Material)* | Full interactive GitBook-style walkthrough with search, tabs, and Mermaid diagrams. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Reading order, core mental models, stage-by-stage file guide, glossary, and gotchas. |
-| [examples/README.md](examples/README.md) | Building, running, and modifying the 4 beginner C++ walkthroughs. |
+| [examples/README.md](examples/README.md) | Building, running, and modifying all 8 beginner examples & applications. |
 | [docs/CLI.md](docs/CLI.md) | Everyday CLI recipes and full flag documentation for all 23 commands. |
 | [docs/DEVIRT.md](docs/DEVIRT.md) | Conceptual intro and workflow for VM handler devirtualization. |

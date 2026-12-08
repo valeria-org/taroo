@@ -45,6 +45,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // Strip unused Win64 foreign-call inline asm so PE binaries JIT cleanly
+    // across hosts when no unknown-prototype call uses it.
+    if (auto *f = owned->program.module->getFunction("taroo.call_foreign"); !f || f->use_empty())
+        owned->program.module->setModuleInlineAsm("");
+
     // Hand the clean module directly to LLVM ORC JIT (AsmParser is needed for
     // clean modules that emit the Win64 foreign-call inline-asm trampoline).
     llvm::InitializeNativeTarget();
