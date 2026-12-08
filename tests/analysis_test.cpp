@@ -3,6 +3,7 @@
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/stack_pointer.hpp"
+#include "taroo/analysis/stack_promotion.hpp"
 #include "taroo/image/loader.hpp"
 #include "taroo/lift/function.hpp"
 
@@ -571,4 +572,268 @@ define void @sub_1000(ptr %state, ptr %mem) {
     analysis::SpValue back = sp.offset(named(fn, "back"));
     ASSERT_TRUE(back.is_const());
     EXPECT_EQ(back.value, 0);
+}
+
+// ─── Targeted regression tests for analysis & lifting bugs ──────────────────
+
+namespace {
+
+struct SynthCode {
+    std::string name;
+    std::uint64_t address;
+    std::vector<std::uint8_t> bytes;
+};
+
+image::BinaryImage build_synth_image(image::Format fmt, Arch arch, std::uint64_t base,
+                                     const std::vector<SynthCode> &fns) {
+    auto buf = std::make_shared<std::vector<std::uint8_t>>(0x2000, 0x90);
+    if (arch == Arch::AArch64) {
+        for (std::size_t i = 0; i + 4 <= buf->size(); i += 4) {
+            (*buf)[i + 0] = 0x1f;
+            (*buf)[i + 1] = 0x20;
+            (*buf)[i + 2] = 0x03;
+            (*buf)[i + 3] = 0xd5; // nop
+        }
+    }
+    image::ImageBuilder builder(fmt, arch, "synth");
+    builder.set_image_base(base);
+    for (const auto &fn : fns) {
+        const std::size_t off = static_cast<std::size_t>(fn.address - base);
+        std::copy(fn.bytes.begin(), fn.bytes.end(), buf->begin() + static_cast<std::ptrdiff_t>(off));
+        builder.add_symbol({fn.name, fn.address, fn.bytes.size(), image::SymbolKind::Function});
+        builder.add_seed(fn.address, image::SeedSource::Symbol, fn.bytes.size());
+    }
+    builder.add_segment({"text", base, buf->size(), image::Perm::Read | image::Perm::Execute, *buf});
+    builder.keep_alive(buf);
+    return std::move(builder).build();
+}
+
+std::unique_ptr<Analyzed> analyze_synth(image::BinaryImage img) {
+    auto out = std::make_unique<Analyzed>();
+    out->image.emplace(std::move(img));
+    auto program = discover::discover_program(*out->image);
+    if (!program) {
+        ADD_FAILURE() << program.error().message;
+        return out;
+    }
+    out->program.emplace(std::move(*program));
+    analysis::ProgramLiftOptions options;
+    options.analysis_markers = true;
+    auto lifted = analysis::lift_program(out->context, *out->program, options);
+    if (!lifted) {
+        ADD_FAILURE() << lifted.error().message;
+        return out;
+    }
+    out->lifted = std::move(*lifted);
+    out->facts = analysis::analyze(*out->program, *out->lifted.module);
+    return out;
+}
+
+} // namespace
+
+// Regression (clean.cpp): on a base-0 ELF shared object, a dynamic pointer
+// offset (`add %p, 8`) falls numerically inside [0, image_size) and must NOT
+// be misclassified as `@image + %p + 8`.
+TEST(Analysis, BaseZeroElfPointerOffsetIsNotImageGlobal) {
+    // mov rax, [rdi + 8]; ret
+    auto a = analyze_synth(build_synth_image(image::Format::ELF, Arch::X86_64, 0,
+                                             {{"read_off8", 0x1000, {0x48, 0x8b, 0x47, 0x08, 0xc3}}}));
+    ASSERT_TRUE(a->facts.functions.contains(0x1000));
+    llvm::LLVMContext clean_ctx;
+    auto clean = analysis::lift_clean(clean_ctx, *a->program, a->facts);
+    ASSERT_TRUE(clean);
+    std::string ir;
+    llvm::raw_string_ostream os(ir);
+    clean->module->print(os, nullptr);
+    EXPECT_EQ(ir.find("@image"), std::string::npos) << ir;
+}
+
+// Regression (signature.cpp): a stack-loaded integer return value (`mov rax,
+// [rsp+8]`) must NOT be erased as an alignment pop, whereas `push rax; pop rax`
+// with no intervening write/escape still counts as no return value.
+TEST(Analysis, StackLoadedIntegerReturnPreserved) {
+    auto a = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::X86_64, 0x10000,
+        {
+            // sub rsp, 16; mov [rsp+8], rdi; mov rax, [rsp+8]; add rsp, 16; ret
+            {"ret_local",
+             0x11000,
+             {0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7c, 0x24, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x48, 0x83, 0xc4,
+              0x10, 0xc3}},
+            // push rax; pop rax; ret
+            {"align_dummy", 0x11100, {0x50, 0x58, 0xc3}},
+        }));
+    const auto &ret_local = a->facts.functions.at(0x11000);
+    ASSERT_TRUE(ret_local.signature);
+    ASSERT_TRUE(ret_local.signature->ret.has_value()) << ret_local.prototype;
+    EXPECT_EQ(ret_local.signature->ret->kind, analysis::ParamKind::Int);
+
+    const auto &dummy = a->facts.functions.at(0x11100);
+    ASSERT_TRUE(dummy.signature);
+    EXPECT_FALSE(dummy.signature->ret.has_value()) << dummy.prototype;
+}
+
+// Regression (signature.cpp): integer return must not blindly override float
+// return when `eax` is only a scratch value consumed by `cvtsi2sd`, and vice
+// versa when `xmm0` is consumed by `cvttsd2si`.
+TEST(Analysis, FloatAndIntReturnDisambiguation) {
+    auto a = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::X86_64, 0x10000,
+        {
+            // lea eax, [rdi+3]; cvtsi2sd xmm0, eax; ret
+            {"ret_f64", 0x11000, {0x8d, 0x47, 0x03, 0xf2, 0x0f, 0x2a, 0xc0, 0xc3}},
+            // addsd xmm0, xmm0; cvttsd2si eax, xmm0; ret
+            {"ret_i32", 0x11100, {0xf2, 0x0f, 0x58, 0xc0, 0xf2, 0x0f, 0x2c, 0xc0, 0xc3}},
+        }));
+    const auto &f = a->facts.functions.at(0x11000);
+    ASSERT_TRUE(f.signature && f.signature->ret);
+    EXPECT_EQ(f.signature->ret->kind, analysis::ParamKind::Float) << f.prototype;
+    EXPECT_EQ(f.signature->ret->bits, 64u) << f.prototype;
+
+    const auto &i = a->facts.functions.at(0x11100);
+    ASSERT_TRUE(i.signature && i.signature->ret);
+    EXPECT_EQ(i.signature->ret->kind, analysis::ParamKind::Int) << i.prototype;
+}
+
+// Regression (signature.cpp): `f32` return width is measured at return points
+// (not poisoned by mid-function `double` writes) and propagates through tail calls.
+TEST(Analysis, FloatReturnWidthPropagatesThroughTailCall) {
+    auto a = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::X86_64, 0x10000,
+        {
+            // addsd xmm0, xmm0; cvtsd2ss xmm0, xmm0; ret
+            {"ret_f32", 0x11000, {0xf2, 0x0f, 0x58, 0xc0, 0xf2, 0x0f, 0x5a, 0xc0, 0xc3}},
+            // jmp rel32 (-0x105 -> 0x11000)
+            {"tail_f32", 0x11100, {0xe9, 0xfb, 0xfe, 0xff, 0xff}},
+        }));
+    for (std::uint64_t addr : {std::uint64_t{0x11000}, std::uint64_t{0x11100}}) {
+        const auto &f = a->facts.functions.at(addr);
+        ASSERT_TRUE(f.signature && f.signature->ret) << f.name;
+        EXPECT_EQ(f.signature->ret->kind, analysis::ParamKind::Float) << f.prototype;
+        EXPECT_EQ(f.signature->ret->bits, 32u) << f.prototype;
+    }
+}
+
+// Regression (signature.cpp): -O0 stack-spilled pointer parameters are still
+// recognized as pointers, and Win64 direct reads from r8/r9 home slots do not
+// falsely classify non-variadic functions as variadic.
+TEST(Analysis, SpilledPointerAndWin64HomeSlots) {
+    // sub rsp, 16; mov [rsp+8], rdi; mov rax, [rsp+8]; mov eax, [rax+4]; add rsp, 16; ret
+    auto elf = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::X86_64, 0x10000,
+        {{"spilled_ptr",
+          0x11000,
+          {0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7c, 0x24, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x8b, 0x40, 0x04, 0x48,
+           0x83, 0xc4, 0x10, 0xc3}}}));
+    const auto &sp = elf->facts.functions.at(0x11000);
+    ASSERT_TRUE(sp.signature && !sp.signature->params.empty()) << sp.prototype;
+    EXPECT_TRUE(sp.signature->params[0].pointer) << sp.prototype;
+
+    // Win64: mov [rsp+0x18], r8; mov [rsp+0x20], r9; mov rax, [rsp+0x18]; add rax, [rsp+0x20]; ret
+    auto pe = analyze_synth(build_synth_image(
+        image::Format::PE, Arch::X86_64, 0x140000000,
+        {{"win64_home",
+          0x140001000,
+          {0x4c, 0x89, 0x44, 0x24, 0x18, 0x4c, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x48, 0x03, 0x44,
+           0x24, 0x20, 0xc3}}}));
+    const auto &wh = pe->facts.functions.at(0x140001000);
+    ASSERT_TRUE(wh.signature);
+    EXPECT_FALSE(wh.signature->variadic) << wh.prototype;
+    EXPECT_EQ(wh.signature->params.size(), 4u) << wh.prototype;
+}
+
+// Regression (signature.cpp): Win64 scalar float saved into callee-saved xmm6
+// (`movapd xmm6, xmm0`) stays `f64`, not `v128`.
+TEST(Analysis, Win64ScalarFloatSavedToXmm6IsNotVector) {
+    // leaf: addsd xmm0, xmm0; ret
+    // caller (0x140001100):
+    //   sub rsp, 0x38             ; 48 83 ec 38
+    //   movaps [rsp+0x20], xmm6   ; 0f 29 74 24 20
+    //   movapd xmm6, xmm0         ; 66 0f 28 f0
+    //   call leaf (-0x113)        ; e8 ed fe ff ff
+    //   addsd xmm0, xmm6          ; f2 0f 58 c6
+    //   movaps xmm6, [rsp+0x20]   ; 0f 28 74 24 20
+    //   add rsp, 0x38             ; 48 83 c4 38
+    //   ret                       ; c3
+    auto pe = analyze_synth(build_synth_image(
+        image::Format::PE, Arch::X86_64, 0x140000000,
+        {
+            {"leaf", 0x140001000, {0xf2, 0x0f, 0x58, 0xc0, 0xc3}},
+            {"caller",
+             0x140001100,
+             {0x48, 0x83, 0xec, 0x38, 0x0f, 0x29, 0x74, 0x24, 0x20, 0x66, 0x0f, 0x28, 0xf0, 0xe8, 0xed, 0xfe, 0xff,
+              0xff, 0xf2, 0x0f, 0x58, 0xc6, 0x0f, 0x28, 0x74, 0x24, 0x20, 0x48, 0x83, 0xc4, 0x38, 0xc3}},
+        }));
+    const auto &c = pe->facts.functions.at(0x140001100);
+    ASSERT_TRUE(c.signature);
+    EXPECT_TRUE(c.abi_conforming) << c.prototype;
+    ASSERT_EQ(c.signature->params.size(), 1u) << c.prototype;
+    EXPECT_EQ(c.signature->params[0].kind, analysis::ParamKind::Float) << c.prototype;
+    EXPECT_EQ(c.signature->params[0].bits, 64u) << c.prototype;
+}
+
+// Regression (translator.cpp + signature.cpp): AArch64 `ldp` pointer detection,
+// `stp`/`ldp` callee-saved pair save/restore (`x29`, `d8`, `d9`), inline
+// lowering of `aarch64.simd.write_extent`/`*.effects`/`ucvtf.fixed`, and
+// `x0`-preserving double callee called from a forwarding caller.
+TEST(Analysis, AArch64FpSroaFixedConvertAndPairSaveRestore) {
+    // 0x11000 fn_ptr: ldp x10, x11, [x0]; add x0, x10, x11; ret
+    // 0x11100 fn_fp:  sub sp, sp, #0x20; stp x29, x30, [sp, #0x10]; stp d9, d8, [sp];
+    //                 fmov d8, #1.25; ucvtf d0, w0, #3; fadd d0, d8, d0;
+    //                 ldp d9, d8, [sp]; ldp x29, x30, [sp, #0x10]; add sp, sp, #0x20; ret
+    // 0x11200 fn_fwd: sub sp, sp, #0x10; str x30, [sp]; mov w0, w1;
+    //                 bl fn_fp (-0x10c -> 0x11100); ldr x30, [sp]; add sp, sp, #0x10; ret
+    auto a = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::AArch64, 0x10000,
+        {
+            {"fn_ptr", 0x11000, {0x0a, 0x2c, 0x40, 0xa9, 0x40, 0x01, 0x0b, 0x8b, 0xc0, 0x03, 0x5f, 0xd6}},
+            {"fn_fp",
+             0x11100,
+             {0xff, 0x83, 0x00, 0xd1, 0xfd, 0x7b, 0x01, 0xa9, 0xe9, 0x23, 0x00, 0x6d, 0x08, 0x90, 0x6e, 0x1e, 0x00,
+              0xf4, 0x43, 0x1e, 0x00, 0x29, 0x60, 0x1e, 0xe9, 0x23, 0x40, 0x6d, 0xfd, 0x7b, 0x41, 0xa9, 0xff, 0x83,
+              0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6}},
+            {"fn_fwd",
+             0x11200,
+             {0xff, 0x43, 0x00, 0xd1, 0xfe, 0x03, 0x00, 0xf9, 0xe0, 0x03, 0x01, 0x2a, 0xbd, 0xff, 0xff, 0x97, 0xfe,
+              0x03, 0x40, 0xf9, 0xff, 0x43, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6}},
+        }));
+
+    const auto &ptr_fn = a->facts.functions.at(0x11000);
+    ASSERT_TRUE(ptr_fn.signature && !ptr_fn.signature->params.empty()) << ptr_fn.prototype;
+    EXPECT_TRUE(ptr_fn.signature->params[0].pointer) << ptr_fn.prototype;
+
+    const auto &fp_fn = a->facts.functions.at(0x11100);
+    ASSERT_TRUE(fp_fn.signature && fp_fn.signature->ret) << fp_fn.prototype;
+    EXPECT_TRUE(fp_fn.abi_conforming) << fp_fn.prototype;
+    EXPECT_EQ(fp_fn.signature->ret->kind, analysis::ParamKind::Float) << fp_fn.prototype;
+    EXPECT_EQ(fp_fn.signature->ret->bits, 64u) << fp_fn.prototype;
+
+    const auto &fwd_fn = a->facts.functions.at(0x11200);
+    ASSERT_TRUE(fwd_fn.signature && fwd_fn.signature->ret) << fwd_fn.prototype;
+    EXPECT_EQ(fwd_fn.signature->ret->kind, analysis::ParamKind::Float) << fwd_fn.prototype;
+    EXPECT_EQ(fwd_fn.signature->ret->bits, 64u) << fwd_fn.prototype;
+
+    llvm::LLVMContext clean_ctx;
+    auto clean = analysis::lift_clean(clean_ctx, *a->program, a->facts);
+    ASSERT_TRUE(clean);
+    EXPECT_EQ(clean->module->getFunction("taroo.opaque"), nullptr);
+}
+
+// StackPromotionStats accounts for every lifted function cleanly.
+TEST(Analysis, StackPromotionRejectionBreakdownIsExhaustive) {
+    image::BinaryImage img = load_fixture("program-x64.so");
+    auto program = discover::discover_program(img);
+    ASSERT_TRUE(program);
+    llvm::LLVMContext ctx;
+    analysis::ProgramLiftOptions opts;
+    opts.optimize = true;
+    opts.promote_stack = false;
+    auto lifted = analysis::lift_program(ctx, *program, opts);
+    ASSERT_TRUE(lifted);
+    const auto st = analysis::promote_stack(*lifted->module, *program, analysis::default_calling_convention(img));
+    const std::size_t accounted = st.promoted + st.rejected_escape + st.rejected_unknown_call_sp +
+                                  st.rejected_callee_unknown_reach + st.rejected_callees_reach_entry +
+                                  st.rejected_straddle + st.rejected_no_window_accesses + st.rejected_too_large;
+    EXPECT_EQ(accounted, st.functions);
+    EXPECT_GT(st.promoted, 0u);
 }

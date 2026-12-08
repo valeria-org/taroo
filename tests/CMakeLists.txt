@@ -220,6 +220,7 @@ add_executable(taroo-tests
     function_test.cpp
     discover_test.cpp
     analysis_test.cpp
+    analysis_difftest_test.cpp
     mba_intrinsics_test.cpp
     native_call_region_test.cpp
     native_test.cpp
@@ -276,7 +277,11 @@ target_link_libraries(taroo-tests PRIVATE
 # test skips itself without a system SHA-256 provider (BCrypt / OpenSSL).
 target_sources(taroo-tests PRIVATE frontier_hash_test.cpp)
 target_link_libraries(taroo-tests PRIVATE taroo-cli-hash)
-target_compile_definitions(taroo-tests PRIVATE TAROO_FIXTURE_DIR="${_fixture_dir}")
+string(JOIN ";" _lld_dirs_joined ${_lld_dirs})
+target_compile_definitions(taroo-tests PRIVATE
+    TAROO_FIXTURE_DIR="${_fixture_dir}"
+    TAROO_CLANG_PATH="${TAROO_CLANG}"
+    TAROO_LLD_DIRS="${_lld_dirs_joined}")
 add_dependencies(taroo-tests taroo_fixtures)
 
 include(GoogleTest)

@@ -98,6 +98,7 @@ target_link_libraries(taroo_devirt PUBLIC taroo::core taroo::image taroo::sem ta
 
 # Differential testing against archsem's reference machine (JIT-executed).
 add_library(taroo_testing STATIC
+    testing/analysis_difftest.cpp
     testing/clean_difftest.cpp
     testing/difftest.cpp
     testing/jit_runtime.cpp)

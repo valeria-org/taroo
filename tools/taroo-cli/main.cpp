@@ -37,6 +37,7 @@
 #include "taroo/lift/translator.hpp"
 #include "taroo/lift/function.hpp"
 #include "taroo/lift/optimize.hpp"
+#include "taroo/testing/analysis_difftest.hpp"
 #include "taroo/testing/clean_difftest.hpp"
 #include "taroo/testing/difftest.hpp"
 
@@ -115,6 +116,8 @@ int usage() {
                  "  taroo analyze <file> [--json=<path>] [--dot=<path>] [--cfg=<fn>@<path>] [--extent-scan]\n"
                  "  taroo fndifftest <file> [<address|symbol>...] [--opt] [--abi] [--raw] "
                  "[--limit=<n>] [--states=<n>]\n"
+                 "  taroo analysis-difftest [--seed=<s>] [--cases=<n>] [--runs=<n>] [--target=<abi>] "
+                 "[--opt=<0,1,2>] [--clang=<path>] [--keep=<dir>]\n"
                  "  taroo difftest <arch> [--random <n>] [--seed <s>] [--raw] [--states <n>] "
                  "[<hex bytes>...]");
     return 2;
@@ -2250,6 +2253,79 @@ int cmd_fndifftest(std::span<char *const> raw_args) {
     return report->failed == 0 ? 0 : 1;
 }
 
+// Randomized C differential test of signature recovery, lift_clean, and
+// stack promotion against archsem's reference machine.
+int cmd_analysis_difftest(std::span<char *const> raw_args) {
+    using taroo::testing::TargetAbi;
+    taroo::testing::AnalysisDiffOptions options;
+    options.cases = 5;
+    options.runs_per_function = 4;
+    for (std::size_t i = 0; i < raw_args.size(); ++i) {
+        std::string_view arg = raw_args[i];
+        auto value = [&](std::string_view prefix) -> std::optional<std::string_view> {
+            if (arg.starts_with(prefix) && arg.size() > prefix.size() && arg[prefix.size()] == '=')
+                return arg.substr(prefix.size() + 1);
+            if (arg == prefix && i + 1 < raw_args.size()) return raw_args[++i];
+            return std::nullopt;
+        };
+        if (auto v = value("--seed")) {
+            auto parsed = parse_decimal<std::uint64_t>(*v);
+            if (!parsed) return usage();
+            options.seed = *parsed;
+        } else if (auto v = value("--cases")) {
+            auto parsed = parse_decimal<std::size_t>(*v);
+            if (!parsed || *parsed == 0) return usage();
+            options.cases = *parsed;
+        } else if (auto v = value("--runs")) {
+            auto parsed = parse_decimal<std::size_t>(*v);
+            if (!parsed) return usage();
+            options.runs_per_function = *parsed;
+        } else if (auto v = value("--clang")) {
+            options.clang_path = std::string(*v);
+        } else if (auto v = value("--lld-dir")) {
+            options.lld_dirs.emplace_back(*v);
+        } else if (auto v = value("--keep")) {
+            options.keep_failures = true;
+            options.work_dir = std::string(*v);
+        } else if (auto v = value("--target")) {
+            options.targets.clear();
+            if (*v == "all") {
+                options.targets = {TargetAbi::X64SysV, TargetAbi::X64Win64, TargetAbi::AArch64SysV};
+            } else if (*v == "x86_64-sysv" || *v == "sysv") {
+                options.targets.push_back(TargetAbi::X64SysV);
+            } else if (*v == "x86_64-win64" || *v == "win64") {
+                options.targets.push_back(TargetAbi::X64Win64);
+            } else if (*v == "aarch64-sysv" || *v == "aarch64") {
+                options.targets.push_back(TargetAbi::AArch64SysV);
+            } else {
+                return usage();
+            }
+        } else if (auto v = value("--opt")) {
+            options.opt_levels.clear();
+            std::string_view rest = *v;
+            while (!rest.empty()) {
+                std::size_t comma = rest.find(',');
+                std::string_view part = comma == std::string_view::npos ? rest : rest.substr(0, comma);
+                auto parsed = parse_decimal<int>(part);
+                if (!parsed || *parsed < 0 || *parsed > 3) return usage();
+                options.opt_levels.push_back(*parsed);
+                if (comma == std::string_view::npos) break;
+                rest.remove_prefix(comma + 1);
+            }
+        } else {
+            return usage();
+        }
+    }
+    auto report = taroo::testing::run_analysis_difftest(options);
+    if (!report) {
+        std::println(stderr, "error: {}", report.error().message);
+        return 1;
+    }
+    std::print("{}", taroo::testing::format_report(*report));
+    return (report->signature_mismatches == 0 && report->execution_failed == 0 && report->stack_promo_failed == 0) ? 0
+                                                                                                                    : 1;
+}
+
 // Single instructions against archsem's reference machine: random encodings
 // (--random <n>) or the given hex encodings.
 int cmd_difftest(std::span<char *const> raw_args) {
@@ -2314,6 +2390,7 @@ int main(int argc, char **argv) {
     if (command == "difftest") return cmd_difftest(rest);
     if (command == "lift-fn") return cmd_lift_fn(rest);
     if (command == "fndifftest") return cmd_fndifftest(rest);
+    if (command == "analysis-difftest") return cmd_analysis_difftest(rest);
     if (command == "optstats") return cmd_optstats(rest);
     if (command == "discover") return cmd_discover(rest);
     if (command == "lift-program") return cmd_lift_program(rest);
