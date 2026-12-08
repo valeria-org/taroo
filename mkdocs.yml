@@ -1,0 +1,78 @@
+site_name: taroo
+site_description: An educational LLVM 21 binary lifter, recompiler, and VM devirtualizer for x86-64 and AArch64.
+site_url: https://valeria-org.github.io/taroo/
+repo_url: https://github.com/valeria-org/taroo
+repo_name: valeria-org/taroo
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.footer
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home:
+      - Welcome: index.md
+      - Getting Started:
+          - Installation & Building: getting-started/installation.md
+          - 5-Minute CLI Quickstart: getting-started/quickstart.md
+  - How It Works:
+      - Pipeline Overview: pipeline/overview.md
+      - "Stage 1 & 2: Loading & Semantics": pipeline/loading-and-semantics.md
+      - "Stage 3: Discovery & Jump Tables": pipeline/discovery.md
+      - "Stage 4: Lifting to State-Passing IR": pipeline/lifting.md
+      - "Stage 5: Analysis, Clean IR & C23": pipeline/analysis-and-recompilation.md
+      - "Stage 6: VM Devirtualization": pipeline/devirtualization.md
+      - "Stage 7: Verification & Fuzzing": pipeline/verification.md
+  - Examples & Apps:
+      - Overview: examples/overview.md
+      - Foundations (01–04): examples/foundations.md
+      - End-to-End Applications (05–08): examples/applications.md
+  - Reference:
+      - Unified CLI Reference: CLI.md
+      - Devirtualizer Deep Dive: DEVIRT.md
+      - Glossary & Pitfalls: glossary.md

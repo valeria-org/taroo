@@ -128,4 +128,4 @@ taroo vmcfg target.dll my_export out/my_export --semantics
 ```
 
 For a minimal C++ walkthrough using `taroo::devirt` directly, see
-[examples/04_devirt_region.cpp](../examples/04_devirt_region.cpp).
+[`examples/04_devirt_region.cpp`](https://github.com/valeria-org/taroo/blob/main/examples/04_devirt_region.cpp).
