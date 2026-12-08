@@ -10,6 +10,31 @@ default). Turn it `OFF` if you only need binary lifting and recompilation.
 
 ---
 
+## What is VM devirtualization?
+
+A **VM protector** compiles parts of a native program into custom bytecode and
+interprets that bytecode at runtime with native **VM handlers** connected by a
+dispatcher loop. Standard function recovery (`taroo::discover` + `lift_clean`)
+sees only an indirect-jump tangle where virtual stack pushes (`sub rsp, ...`)
+straddle unaligned widths and every handler writes into VM bookkeeping state.
+
+Instead of trying to reconstruct C types up front, `taroo::devirt` treats the
+native handlers as a tiny interpreter:
+
+```mermaid
+flowchart LR
+    BC["Encrypted / encoded<br/>VM bytecode in image"] --> Disp["Native dispatcher<br/>+ VM handlers"]
+    Disp --> Eval["taroo::devirt<br/>ByteStore evaluation"]
+    Eval --> CFG["Recovered GuestCfg<br/>& BlockSemantics"]
+```
+
+By seeding concrete bookkeeping registers (such as `--set rsp=0x7ffe0008`),
+holding bytecode immutable in the image, and keeping symbolic input values in a
+byte-addressed `ByteStore`, constant VM dispatch collapses away and only the
+underlying guest program remains.
+
+---
+
 ## Five-Stage Devirtualization Pipeline
 
 ```mermaid

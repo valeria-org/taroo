@@ -23,6 +23,19 @@ argument list:
 
 ---
 
+## Common Recipes
+
+| Goal | Command |
+| --- | --- |
+| Decode hex bytes into RTL + Architectura bit facts | `taroo disasm --bit-facts --drop-flags x86-64 31 c0` |
+| Inspect a binary's headers, segments, imports, exports | `taroo info target.dll --all` |
+| Recompile a binary to clean LLVM IR (or scalar C23) | `taroo recompile target.dll -o clean.ll` *(add `--c` for C23)* |
+| Deobfuscate an MBA expression with bitwright | `taroo simplify --width 64 --deobfuscate "(x ^ y) + 2 * (x & y)"` |
+| Recover a VM handler's guest CFG as DOT + JSON | `taroo vmcfg target.dll my_export out/my_export --semantics` |
+| Differential-test random instructions or C functions | `taroo difftest x86-64 --random 10000` / `taroo analysis-difftest --seed 1 --cases 4` |
+
+---
+
 ## Command Summary
 
 | Group | Command | Purpose |
@@ -239,8 +252,7 @@ taroo ir-to-c <input.ll> -o <output.c>
 
 ## 4. Devirtualize (`commands/devirt.cpp`, `TAROO_BUILD_DEVIRT=ON`)
 
-See [docs/DEVIRT.md](docs/DEVIRT.md) for conceptual background and workflow
-examples.
+See [DEVIRT.md](DEVIRT.md) for conceptual background and workflow examples.
 
 ### `vmregion`
 Recovers the bounded static native CFG (`Region`) of a VM handler.

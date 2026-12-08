@@ -1,9 +1,10 @@
-// Example 01: Lift a single machine instruction into Architectura RTL,
-// inspect its bit-level register facts, and translate it to LLVM IR.
+// Example 01: Lift machine instructions into Architectura RTL, inspect their
+// bit-level register facts, and translate them to LLVM IR.
 //
-// Run with no arguments to lift a built-in x86-64 `add rax, rbx` and
-// `xor eax, eax`, or pass an arch and hex bytes:
-//   01_lift_instruction x86_64 48 01 d8
+// Takes no arguments and inspects three built-in instructions:
+//   - x86-64:  add rax, rbx   (48 01 d8)
+//   - x86-64:  xor eax, eax   (31 c0)
+//   - AArch64: add x0, x0, x1 (00 00 01 8b)
 
 #include "taroo/arch/register_file.hpp"
 #include "taroo/lift/module.hpp"
