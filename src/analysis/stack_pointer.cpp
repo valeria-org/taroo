@@ -183,13 +183,40 @@ SpValue StackPointerAnalysis::offset(const llvm::Value *value, int depth) const 
     if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
         // Phis do not count against the depth (a run of `if (x) f();` makes
         // a phi chain as long as the run; cycles end at phis_in_progress_),
-        // and are remembered within a round (phis feeding phis).
+        // and are remembered within a round (phis feeding phis). A phi
+        // resting on an optimistic cycle through an outer phi is remembered
+        // only while that phi is in progress: without that, every member of
+        // a loop's phi cycle is walked again along every path through it.
         if (auto memo = phi_memo_.find(phi); memo != phi_memo_.end()) return memo->second;
-        if (!phis_in_progress_.insert(phi).second) return SpValue{}; // cycle: optimistic
+        if (auto t = tentative_.find(phi); t != tentative_.end()) {
+            low_ = std::min(low_, t->second.low);
+            return t->second.value;
+        }
+        if (auto cycle = phis_in_progress_.find(phi); cycle != phis_in_progress_.end()) {
+            low_ = std::min(low_, cycle->second);
+            return SpValue{}; // cycle: optimistic
+        }
+        const std::size_t position = phi_stack_.size();
+        phi_stack_.push_back(phi);
+        phis_in_progress_.emplace(phi, position);
+        if (tentative_by_low_.size() <= position) tentative_by_low_.resize(position + 1);
+        const std::size_t outer_low = low_;
+        low_ = static_cast<std::size_t>(-1);
         SpValue result;
         for (const llvm::Value *in : phi->incoming_values()) result = result.meet(offset(in, 0));
+        const std::size_t rests_on = low_;
         phis_in_progress_.erase(phi);
-        if (phis_in_progress_.empty()) phi_memo_[phi] = result; // not one resting on an optimistic cycle
+        phi_stack_.pop_back();
+        for (const llvm::PHINode *member : tentative_by_low_[position]) tentative_.erase(member);
+        tentative_by_low_[position].clear();
+        if (rests_on == static_cast<std::size_t>(-1) || rests_on >= position) {
+            phi_memo_[phi] = result; // rests on no outer phi
+            low_ = outer_low;
+        } else {
+            tentative_.insert_or_assign(phi, Tentative{result, rests_on});
+            tentative_by_low_[rests_on].push_back(phi);
+            low_ = std::min(outer_low, rests_on);
+        }
         return result;
     }
     // Anything else: not SP-derived when no operand is; otherwise unknown.
