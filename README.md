@@ -3,7 +3,7 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square&logo=cplusplus)](https://en.cppreference.com/w/cpp/23)
 [![LLVM 21](https://img.shields.io/badge/LLVM-21-262D3A?style=flat-square&logo=llvm)](https://llvm.org/)
 [![Targets](https://img.shields.io/badge/ISA-x86--64%20%7C%20AArch64-4C71F2?style=flat-square)](#what-is-taroo)
-[![Architectura](https://img.shields.io/badge/Architectura-v0.2.0-8A2BE2?style=flat-square)](https://github.com/valeria-org/architectura)
+[![Architectura](https://img.shields.io/badge/Architectura-v0.3.0-8A2BE2?style=flat-square)](https://github.com/valeria-org/architectura)
 [![bitwright](https://img.shields.io/badge/bitwright-FFI%20v2-2EA44F?style=flat-square)](https://github.com/valeria-org/bitwright)
 
 **An educational, stage-by-stage LLVM 21 binary lifter, recompiler, and VM devirtualizer for x86-64 and AArch64.**
@@ -39,7 +39,7 @@ taroo implements the full lifting and recompilation stack from first principles 
 
 | Component | Role in taroo |
 | --- | --- |
-| **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.2.0, C ABI 4.12) | Decodes x86-64 and AArch64 instructions into a typed Register-Transfer Language (RTL), computes per-instruction bit facts (`RegisterBitAnalysis`), and provides the reference `archsem::Machine` interpreter used for differential testing. |
+| **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.3.0, C ABI 4.12) | Decodes x86-64 and AArch64 instructions into a typed Register-Transfer Language (RTL), computes per-instruction bit facts (`RegisterBitAnalysis`), and provides the reference `archsem::Machine` interpreter used for differential testing. |
 | **[bitwright](https://github.com/valeria-org/bitwright)** (`bitwright-ffi`, C ABI 2) | Simplifies bit-vector expressions — including mixed boolean-arithmetic (MBA) obfuscation such as `(x ^ y) + 2 * (x & y)` → `x + y` — and verifies equivalence. |
 | **LLVM 21** | Hosts the lifted IR, runs `-O2` scalar promotion and dead-flag elimination, parses ELF/Mach-O objects, and executes recompiled functions via ORC `LLJIT`. |
 
@@ -203,7 +203,7 @@ Every command supports `--help` (`taroo help <command>`) and both `--flag value`
 | CMake & Ninja | CMake 3.28+ | `CMakePresets.json` configures Ninja builds on Windows and Linux. |
 | Clang & LLD | 21.x | `clang-cl` + `lld-link` on Windows; `clang-21` + `lld` on Linux. |
 | LLVM | 21.x | Development package (`LLVM_DIR`). Tests also use `llvm-lipo`, `llvm-objcopy`, and off Windows `llvm-dlltool`. |
-| Rust & Cargo | 1.100+ | Builds `archsem-capi` (`v0.2.0`, C ABI `4.12`) and `bitwright-ffi` (`v0.32.37`, C ABI `2`). |
+| Rust & Cargo | 1.100+ | Builds `archsem-capi` (`v0.3.0`, C ABI `4.12`) and `bitwright-ffi` (`v0.32.43`, C ABI `2`). |
 | Git | any | CMake fetches `architectura`, `bitwright`, and `googletest` via `FetchContent` (override with `-DARCHSEM_DIR` / `-DBITWRIGHT_DIR`). |
 | Z3 *(optional)* | recent | Solver-checked constant proofs (`-DTAROO_WITH_Z3=ON`). Without Z3, 4 solver tests skip. |
 | MinGW GCC *(optional)* | recent | Builds 1 optional static-symbol loader fixture (`x86_64-w64-mingw32-gcc`); skips when absent. |

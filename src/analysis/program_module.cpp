@@ -11,6 +11,7 @@
 
 #include "taroo/analysis/signature.hpp"
 #include "taroo/analysis/stack_promotion.hpp"
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/function.hpp"
 #include "taroo/lift/module.hpp"
 #include "taroo/lift/optimize.hpp"
@@ -19,13 +20,16 @@
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 
 #include <algorithm>
 #include <format>
 #include <map>
+#include <optional>
 
 namespace taroo::analysis {
 
@@ -168,6 +172,53 @@ std::size_t emit_dispatcher(llvm::Module &module, const discover::Program &progr
     return cases.size();
 }
 
+namespace {
+
+// The State field a pointer addresses: a constant struct GEP into the State
+// type, from any State object (the argument, a function's local copy).
+std::optional<std::uint32_t> state_field(const llvm::Value *pointer, const llvm::StructType *state) {
+    const auto *gep = llvm::dyn_cast<llvm::GEPOperator>(pointer);
+    if (gep == nullptr || gep->getSourceElementType() != state || gep->getNumIndices() != 2 ||
+        !gep->hasAllConstantIndices())
+        return std::nullopt;
+    const auto *index = llvm::cast<llvm::ConstantInt>(gep->getOperand(2));
+    return static_cast<std::uint32_t>(index->getZExtValue());
+}
+
+// ProgramLiftOptions::assume_user_environment. A store of a load of the same
+// field is a copy between State objects (function entry/exit), not a write.
+std::size_t fold_user_environment(llvm::Module &module, const lift::StateLayout &layout) {
+    std::map<std::uint32_t, std::uint64_t> values;
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(layout.registers().arch()))
+        if (auto reg = layout.registers().find(env.reg)) values.emplace(*reg, env.value);
+    std::vector<llvm::LoadInst *> loads;
+    for (llvm::Function &fn : module)
+        for (llvm::Instruction &inst : llvm::instructions(fn)) {
+            if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                if (auto field = state_field(load->getPointerOperand(), layout.type()); field && values.contains(*field))
+                    loads.push_back(load);
+            } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                auto field = state_field(store->getPointerOperand(), layout.type());
+                if (!field || !values.contains(*field)) continue;
+                const auto *copied = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+                if (copied == nullptr || state_field(copied->getPointerOperand(), layout.type()) != field)
+                    values.erase(*field); // written: not invariant
+            }
+        }
+    std::size_t folded = 0;
+    for (llvm::LoadInst *load : loads) {
+        auto field = state_field(load->getPointerOperand(), layout.type());
+        auto it = values.find(*field);
+        if (it == values.end() || !load->getType()->isIntegerTy()) continue;
+        load->replaceAllUsesWith(llvm::ConstantInt::get(load->getType(), it->second));
+        load->eraseFromParent();
+        ++folded;
+    }
+    return folded;
+}
+
+} // namespace
+
 Result<ProgramModule> lift_program(llvm::LLVMContext &context, const discover::Program &program,
                                    const ProgramLiftOptions &options) {
     const image::BinaryImage &image = program.image();
@@ -194,6 +245,8 @@ Result<ProgramModule> lift_program(llvm::LLVMContext &context, const discover::P
         if (options.analysis_markers) (*fn)->addFnAttr(llvm::Attribute::NoInline);
         ++out.lifted;
     }
+
+    if (options.assume_user_environment) fold_user_environment(*out.module, layout);
 
     if (options.dispatcher) {
         emit_dispatcher(*out.module, program);

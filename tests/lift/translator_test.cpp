@@ -1,3 +1,4 @@
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/module.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/lift/translator.hpp"
@@ -142,9 +143,7 @@ TEST(Translator, AArch64MatchesReferenceMachine) {
 TEST(Translator, OpaqueX86MatchesReferenceMachine) {
     std::vector<std::vector<std::uint8_t>> encodings;
     for (std::string_view h : {
-             "0fa2",   // cpuid
              "0f31",   // rdtsc
-             "f390",   // pause
              "0f1808", // prefetchnta [rax]
              "0f01d0", // xgetbv
              "0fc7f0", // rdrand eax
@@ -155,7 +154,24 @@ TEST(Translator, OpaqueX86MatchesReferenceMachine) {
     options.states = 4;
     auto report = dt::run_difftest(options, dt::fixed_candidates(encodings));
     ASSERT_TRUE(report) << report.error().message;
-    expect_clean(*report, 6 * 4);
+    expect_clean(*report, 4 * 4);
+}
+
+// The reference machine stops at CPUID's serializing fence (C callers cannot
+// admit it, Architectura 0.3.0) and cannot replay PAUSE's preserved form:
+// both still lift, and the oracle reports a boundary, not a mismatch.
+TEST(Translator, CpuidAndPauseAreOracleBoundaries) {
+    dt::DiffOptions options;
+    options.arch = Arch::X86_64;
+    options.states = 4;
+    auto report = dt::run_difftest(options, dt::fixed_candidates({hex("0fa2"), hex("f390")}));
+    ASSERT_TRUE(report) << report.error().message;
+    EXPECT_EQ(report->lifted, 2u) << dt::format_report(*report);
+    EXPECT_EQ(report->failed, 0u) << dt::format_report(*report);
+    std::size_t boundaries = 0;
+    for (const auto &[reason, count] : report->skipped)
+        if (reason.starts_with("oracle exit boundary")) boundaries += count;
+    EXPECT_EQ(boundaries, 2u * 4u) << dt::format_report(*report);
 }
 
 // A slice of the random differential sweep (the CLI runs large ones).
@@ -228,7 +244,8 @@ double run_scalar_fp(std::string_view encoding, double a, double b, bool *strict
     lift::StateBuffer state(layout);
     state.set64(*file.find("zmm1"), std::bit_cast<std::uint64_t>(a));
     state.set64(*file.find("zmm2"), std::bit_cast<std::uint64_t>(b));
-    state.set64(*file.find("mxcsr"), 0x1f80);
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(Arch::X86_64))
+        state.set64(*file.find(env.reg), env.value);
     taroo::testing::JitMemory memory;
     symbol->toPtr<void *(*)(void *, void *)>()(state.data(), &memory);
     return std::bit_cast<double>(state.get64(*file.find("zmm0")));

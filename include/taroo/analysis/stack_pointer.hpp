@@ -131,8 +131,22 @@ private:
     mutable std::map<std::pair<const llvm::Function *, std::uint64_t>, bool> preserves_;
     std::map<const llvm::CallInst *, SpValue> returns_;
     std::map<const llvm::CallInst *, SpValue> calls_;
-    mutable std::set<const llvm::PHINode *> phis_in_progress_;
+    // The phi walk (offset): phis being evaluated, outermost first, and
+    // their stack positions; phi_memo_ holds results that rest on no
+    // in-progress phi, tentative_ those resting on the in-progress phi at
+    // stack position `low` (valid until that phi finishes, dropped from
+    // tentative_by_low_[low] then). low_ is the lowest position the current
+    // evaluation has rested on (npos: none).
+    struct Tentative {
+        SpValue value;
+        std::size_t low;
+    };
+    mutable std::vector<const llvm::PHINode *> phi_stack_;
+    mutable std::map<const llvm::PHINode *, std::size_t> phis_in_progress_;
     mutable std::map<const llvm::PHINode *, SpValue> phi_memo_;
+    mutable std::map<const llvm::PHINode *, Tentative> tentative_;
+    mutable std::vector<std::vector<const llvm::PHINode *>> tentative_by_low_;
+    mutable std::size_t low_ = static_cast<std::size_t>(-1);
 };
 
 } // namespace taroo::analysis

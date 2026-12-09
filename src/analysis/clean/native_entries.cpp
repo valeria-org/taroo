@@ -377,6 +377,9 @@ void Cleaner::define_native(std::uint64_t entry, llvm::Function *native) {
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx_, "entry", native));
     llvm::Value *state = b.CreateAlloca(layout_.type(), nullptr, "state");
     b.CreateMemSet(state, b.getInt8(0), layout_.size(), llvm::MaybeAlign(16));
+    // The control state a user thread starts with (SSE/AVX enabled, default
+    // MXCSR and x87 control word); left zero, every SSE instruction faults.
+    layout_.store_user_environment(b, state);
     // Code run natively reaches thread-local data through the host thread's
     // segment base. A Win64 image's gs base is the TEB, whose self pointer
     // is gs:[0x30].

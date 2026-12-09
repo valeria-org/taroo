@@ -18,6 +18,7 @@
 #include "native_region.hpp"
 
 #include "taroo/analysis/mba.hpp"
+#include "taroo/arch/abi.hpp"
 #include "taroo/lift/optimize.hpp"
 #include "taroo/lift/runtime.hpp"
 #include "taroo/lift/translator.hpp"
@@ -49,6 +50,13 @@ std::map<std::uint32_t, std::uint64_t> concrete_registers(
     for (const auto &[name, value] : by_name)
         if (auto reg = layout.registers().find(name)) out.emplace(*reg, value);
     return out;
+}
+
+std::map<std::uint32_t, std::uint64_t> with_user_environment(
+    const lift::StateLayout &layout, std::map<std::uint32_t, std::uint64_t> registers) {
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(layout.registers().arch()))
+        if (auto reg = layout.registers().find(env.reg)) registers.emplace(*reg, env.value);
+    return registers;
 }
 
 namespace {

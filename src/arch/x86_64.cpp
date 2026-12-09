@@ -55,6 +55,48 @@ constexpr std::uint32_t kA20m = 0x282;     // A20M, EFER_LMA
 constexpr std::uint32_t kAceControl = 0x290; // then ACE_KEY_BASE..+16
 constexpr std::uint32_t kCyrixSmhr = 0x2a1;
 constexpr std::uint32_t kUif = 0x2c0;
+constexpr std::uint32_t kApxGprBase = 16; // APX r16..r31
+constexpr std::uint32_t kBndBase = 0x2d0;  // MPX BND0..BND3
+
+// Single System-role state registers: MPX status/configuration, PKRU, CET and
+// FRED MSRs, interrupt shadows, XCR0, XFD, and the AMX tile configuration.
+struct StateRegister {
+    const char *name;
+    std::uint32_t cid;
+    std::uint16_t bits;
+};
+constexpr std::array<StateRegister, 30> kStateRegisters{{
+    {"bndstatus", 0x2d4, 64},
+    {"mpx_enabled", 0x2d5, 1},
+    {"bnd_in_use", 0x2d6, 1},
+    {"bndcfgu", 0x2d7, 64},
+    {"bndcfgs", 0x2d8, 64},
+    {"mpx_mawau", 0x2d9, 5},
+    {"mpx_xcr0_enabled", 0x2da, 1},
+    {"pkru", 0x2dc, 32},
+    {"ia32_u_cet", 0x2dd, 64},
+    {"ia32_s_cet", 0x2de, 64},
+    {"ia32_pl0_ssp", 0x2df, 64},
+    {"ia32_pl1_ssp", 0x2e0, 64},
+    {"ia32_pl2_ssp", 0x2e1, 64},
+    {"ia32_pl3_ssp", 0x2e2, 64},
+    {"max_linear_address_bits", 0x2e3, 8},
+    {"ia32_interrupt_ssp_table_addr", 0x2e4, 64},
+    {"ia32_fred_config", 0x2e6, 64},
+    {"ia32_fred_stklvls", 0x2e7, 64},
+    {"ia32_fred_rsp0", 0x2e8, 64},
+    {"ia32_fred_rsp1", 0x2e9, 64},
+    {"ia32_fred_rsp2", 0x2ea, 64},
+    {"ia32_fred_rsp3", 0x2eb, 64},
+    {"ia32_fred_ssp1", 0x2ec, 64},
+    {"ia32_fred_ssp2", 0x2ed, 64},
+    {"ia32_fred_ssp3", 0x2ee, 64},
+    {"sti_blocked", 0x2ef, 1},
+    {"single_step_pending", 0x2f0, 1},
+    {"xcr0", 0x2f1, 64},
+    {"ia32_xfd", 0x2f2, 64},
+    {"ia32_xfd_err", 0x2f3, 64},
+}};
 
 // ES, CS, SS, DS, FS, GS: the order of the segment-register cids.
 constexpr std::array<const char *, 6> kSegments{"es", "cs", "ss", "ds", "fs", "gs"};
@@ -185,6 +227,18 @@ RegisterFile make_x86_64_register_file() {
                  AliasRule::Exact);
     file.add("cyrix_smhr", System, kCyrixSmhr, 32, RegClass::Other, AliasRule::Exact);
     file.add("uif", System, kUif, 1, RegClass::Other, AliasRule::Exact);
+
+    // Intel APX r16..r31 (REX2 / extended EVEX). Appended so the state layout
+    // of the registers above keeps its offsets.
+    for (std::uint32_t i = 0; i < 16; ++i)
+        file.add(std::format("r{}", 16 + i), Physical, kApxGprBase + i, 64, RegClass::Gpr,
+                 AliasRule::GprNested);
+    // MPX bounds registers: a lower and a complemented upper qword each.
+    for (std::uint32_t i = 0; i < 4; ++i)
+        file.add(std::format("bnd{}", i), System, kBndBase + i, 128, RegClass::Other, AliasRule::Exact);
+    for (const StateRegister &reg : kStateRegisters)
+        file.add(reg.name, System, reg.cid, reg.bits, RegClass::Other, AliasRule::Exact);
+    file.add("tilecfg", System, 0x2f4, 512, RegClass::Tile, AliasRule::Exact);
 
     file.finalize();
     return file;

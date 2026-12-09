@@ -95,4 +95,11 @@ Result<llvm::Function *> lift_region(llvm::Module &module, const lift::StateLayo
 std::map<std::uint32_t, std::uint64_t> concrete_registers(
     const lift::StateLayout &layout, const std::map<std::string, std::uint64_t> &by_name);
 
+// `registers` plus the control state a thread starts with
+// (arch::user_mode_environment: SSE/AVX enabled in CR0/CR4/XCR0, default
+// MXCSR and x87 control word) where `registers` does not set it. Without
+// it, archsem's SSE and AVX semantics take their #UD/#NM paths.
+std::map<std::uint32_t, std::uint64_t> with_user_environment(
+    const lift::StateLayout &layout, std::map<std::uint32_t, std::uint64_t> registers);
+
 } // namespace taroo::devirt

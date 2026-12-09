@@ -9,6 +9,7 @@
 #include "taroo/lift/function.hpp"
 #include "taroo/pipeline.hpp"
 
+#include <format>
 #include <gtest/gtest.h>
 
 #include <llvm/AsmParser/Parser.h>
@@ -552,6 +553,43 @@ define void @sub_1000(ptr %state, ptr %mem) {
     EXPECT_FALSE(sp.offset(named(fn, "clobbered")).is_const());
 }
 
+// A loop whose phis feed each other along many paths (each block joins
+// the two before it, the last two join back into the first): the phis of
+// the cycle are walked once each, not once per path (exponential before).
+TEST(StackPointer, DensePhiCycleIsLinear) {
+    constexpr int kBlocks = 64;
+    std::string ir = "define void @sub_1000(ptr %state, ptr %mem) {\nentry:\n"
+                     "  %spp = getelementptr i8, ptr %state, i64 32\n  %sp0 = load i64, ptr %spp\n"
+                     "  br label %b0\n";
+    auto block = [](int k) { return std::format("b{}", k); };
+    for (int k = 0; k < kBlocks; ++k) {
+        ir += std::format("{}:\n", block(k));
+        if (k == 0)
+            ir += std::format("  %p0 = phi i64 [ %sp0, %entry ], [ %p{0}, %b{0} ], [ %p{1}, %b{1} ]\n", kBlocks - 2,
+                              kBlocks - 1);
+        else if (k == 1)
+            ir += "  %p1 = phi i64 [ %p0, %b0 ]\n";
+        else
+            ir += std::format("  %p{0} = phi i64 [ %p{1}, %b{1} ], [ %p{2}, %b{2} ]\n", k, k - 1, k - 2);
+        ir += std::format("  %c{} = load i1, ptr %mem\n", k);
+        if (k + 2 < kBlocks)
+            ir += std::format("  br i1 %c{0}, label %b{1}, label %b{2}\n", k, k + 1, k + 2);
+        else if (k + 2 == kBlocks)
+            ir += std::format("  br i1 %c{0}, label %b{1}, label %b0\n", k, k + 1);
+        else
+            ir += std::format("  br i1 %c{0}, label %b0, label %exit\n", k);
+    }
+    ir += std::format("exit:\n  store i64 %p{}, ptr %spp\n  ret void\n}}\n", kBlocks - 1);
+    llvm::LLVMContext context;
+    auto module = parse_ir(context, ir);
+    ASSERT_TRUE(module);
+    const llvm::Function &fn = *module->getFunction("sub_1000");
+    analysis::StackPointerAnalysis sp(fn, 0x1000, kTestSpField, 8);
+    analysis::SpValue last = sp.offset(named(fn, std::format("p{}", kBlocks - 1)));
+    ASSERT_TRUE(last.is_const());
+    EXPECT_EQ(last.value, 0);
+}
+
 // SP offsets wrap like guest addresses (no signed overflow).
 TEST(StackPointer, OffsetsWrap) {
     llvm::LLVMContext context;
@@ -648,6 +686,29 @@ TEST(Analysis, BaseZeroElfPointerOffsetIsNotImageGlobal) {
     llvm::raw_string_ostream os(ir);
     clean->module->print(os, nullptr);
     EXPECT_EQ(ir.find("@image"), std::string::npos) << ir;
+}
+
+// On a base-0 ELF shared object, null is not an image address: a failed
+// malloc's result stays null through @taroo.guest instead of becoming
+// @image (the null check after it was never taken).
+TEST(Analysis, BaseZeroElfGuestKeepsNull) {
+    // mov rax, [rdi]; mov rax, [rax]; ret
+    auto a = analyze_synth(build_synth_image(image::Format::ELF, Arch::X86_64, 0,
+                                             {{"deref2", 0x1000, {0x48, 0x8b, 0x07, 0x48, 0x8b, 0x00, 0xc3}}}));
+    ASSERT_TRUE(a->facts.functions.contains(0x1000));
+    llvm::LLVMContext clean_ctx;
+    auto clean = analysis::lift_clean(clean_ctx, *a->program, a->facts);
+    ASSERT_TRUE(clean);
+    const llvm::Function *guest = clean->module->getFunction("taroo.guest");
+    if (guest == nullptr || guest->isDeclaration()) GTEST_SKIP() << "no dynamic image addresses";
+    std::string body;
+    llvm::raw_string_ostream os(body);
+    guest->print(os);
+    // Before: `icmp ult i64 %0, <size>` (0 inside); now 0 is excluded, as
+    // `icmp ne i64 %0, 0` or, once optimized, `(%0 - 1) ult <size - 1>`.
+    EXPECT_EQ(body.find("icmp ult i64 %0,"), std::string::npos) << body;
+    EXPECT_TRUE(body.find("icmp ne i64 %0, 0") != std::string::npos || body.find("add i64 %0, -1") != std::string::npos)
+        << body;
 }
 
 // Regression (signature.cpp): a stack-loaded integer return value (`mov rax,

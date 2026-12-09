@@ -320,8 +320,8 @@ int cmd_vmcfg(std::span<char *const> raw_args) {
     taroo::lift::StateLayout layout(context, registers);
 
     auto &recovery = options.recovery;
-    recovery.eval.registers =
-        taroo::devirt::concrete_registers(layout, {{"rsp", options.entry_rsp}});
+    recovery.eval.registers = taroo::devirt::with_user_environment(
+        layout, taroo::devirt::concrete_registers(layout, {{"rsp", options.entry_rsp}}));
     taroo::devirt::ByteStore entry_memory(&*image);
     if (options.thread_environment &&
         !seed_thread_environment(*image, layout, options.entry_rsp, recovery, entry_memory))

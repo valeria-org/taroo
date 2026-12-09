@@ -297,7 +297,11 @@ void Cleaner::make_guest_helper() {
         llvm::Value *offset = b.CreateSub(address, b.getInt64(image.address));
         auto *hit = llvm::BasicBlock::Create(ctx_, "image", guest_);
         auto *other = llvm::BasicBlock::Create(ctx_, "host", guest_);
-        b.CreateCondBr(b.CreateICmpULT(offset, b.getInt64(image.size)), hit, other);
+        // Null stays null: an image based at 0 (an ELF shared object) would
+        // otherwise turn a failed malloc's result into @image.
+        llvm::Value *in_image = b.CreateICmpULT(offset, b.getInt64(image.size));
+        if (image.address == 0) in_image = b.CreateAnd(in_image, b.CreateICmpNE(address, b.getInt64(0)));
+        b.CreateCondBr(in_image, hit, other);
         llvm::IRBuilder<> hb(hit);
         hb.CreateRet(hb.CreateGEP(hb.getInt8Ty(), image.global, offset));
         b.SetInsertPoint(other);

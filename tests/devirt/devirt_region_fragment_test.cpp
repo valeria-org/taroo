@@ -586,8 +586,8 @@ TEST(DevirtRegionFragments, FailedWideAppendLeavesEarlierAndLaterNativeBodiesUsa
         devirt::NativeHandlerCache cold(*lifter, image);
         devirt::EvalOptions options;
         options.capture_semantics = options.capture_memory_effects = true;
-        options.registers = devirt::concrete_registers(layout,
-            {{"rcx",0xa000}, {"rdx",0xb000}, {"rsp",0x9008}, {"r10",1}});
+        options.registers = devirt::with_user_environment(layout, devirt::concrete_registers(layout,
+            {{"rcx",0xa000}, {"rdx",0xb000}, {"rsp",0x9008}, {"r10",1}}));
         devirt::ByteStore a(&image), b(&image);
         for (auto *memory : {&a, &b}) {
             memory->write(0xa000, 8, 0x123456789abcdef0ull);

@@ -142,9 +142,12 @@ TEST(SemLifter, ExecutableOnlyRejectsSpansCrossingDataSegments) {
 TEST(SemLifter, BitFactsSameRegisterZeroing) {
     constexpr std::array<std::uint8_t, 2> xor_eax_eax{0x31, 0xc0};
     constexpr std::array<std::uint8_t, 4> pxor_xmm0_xmm0{0x66, 0x0f, 0xef, 0xc0};
-    auto total_demanded = [](const sem::BitEffects &fx) {
+    // Demanded input bits, ignoring reads of the registers in `except`.
+    auto total_demanded = [](const sem::BitEffects &fx, std::initializer_list<std::string_view> except = {}) {
         std::uint64_t bits = 0;
-        for (const archsem_register_read_demand &r : fx.reads()) bits += r.demanded_bit_count;
+        for (const archsem_register_read_demand &r : fx.reads())
+            if (!r.reg.name || std::ranges::find(except, std::string_view(r.reg.name)) == except.end())
+                bits += r.demanded_bit_count;
         return bits;
     };
     for (bool optimize : {false, true}) {
@@ -172,7 +175,9 @@ TEST(SemLifter, BitFactsSameRegisterZeroing) {
         ASSERT_TRUE(p) << p.error().message;
         auto fp = sem::bit_effects(*p);
         ASSERT_TRUE(fp) << fp.error().message;
-        EXPECT_EQ(total_demanded(*fp), 0u) << sem::dump_bit_effects(*fp);
+        // No xmm0 bit is demanded; only the SSE-enable controls are (CR0.EM,
+        // CR0.TS, CR4.OSFXSR; Architectura 0.3.0).
+        EXPECT_EQ(total_demanded(*fp, {"cr0", "cr4"}), 0u) << sem::dump_bit_effects(*fp);
         EXPECT_FALSE(sem::dump_bit_effects(*fp).empty());
     }
 }

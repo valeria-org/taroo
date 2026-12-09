@@ -334,6 +334,13 @@ private:
             break;
         default: break;
         }
+        // Control state a user thread starts with (CR0/CR4/XCR0 enabling SSE
+        // and AVX): random values would fault most vector instructions.
+        for (const arch::EnvironmentValue &env : arch::user_mode_environment(options_.arch))
+            if (reg.name == env.reg) {
+                std::ranges::fill(limbs, 0);
+                limbs[0] = env.value;
+            }
         if (reg.bits % 64 != 0) limbs.back() &= (1ull << (reg.bits % 64)) - 1;
         return limbs;
     }

@@ -899,8 +899,9 @@ struct MachineRunner {
 
             const std::uint64_t sp = arch::abi_entry_sp(arch, kStackTop);
             set_reg(file.stack_pointer(), sp);
+            for (const arch::EnvironmentValue &env : arch::user_mode_environment(arch))
+                if (auto reg = file.find(env.reg)) set_reg(*reg, env.value);
             if (arch == Arch::X86_64) {
-                if (auto mxcsr = file.find("mxcsr")) set_reg(*mxcsr, 0x1f80); // round-to-nearest, all masked
                 write_u64(sp, kSentinelRet);
             } else if (auto lr = file.link_register()) {
                 set_reg(*lr, kSentinelRet);
@@ -1422,9 +1423,8 @@ Result<AnalysisDiffReport> run_analysis_difftest(const AnalysisDiffOptions &opti
                                 mem.attach(*img);
                                 const std::uint64_t sp = arch::abi_entry_sp(arch, kStackTop);
                                 state.set64(file.stack_pointer(), sp);
-                                if (arch == Arch::X86_64) {
-                                    if (auto mxcsr = file.find("mxcsr")) state.set64(*mxcsr, 0x1f80);
-                                }
+                                for (const arch::EnvironmentValue &env : arch::user_mode_environment(arch))
+                                    if (auto reg = file.find(env.reg)) state.set64(*reg, env.value);
                                 auto write_mem64 = [&](std::uint64_t addr, std::uint64_t val) {
                                     for (unsigned i = 0; i < 8; ++i)
                                         mem.put(addr + i, static_cast<std::uint8_t>(val >> (8 * i)));

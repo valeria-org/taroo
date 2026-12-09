@@ -7,7 +7,7 @@
 
 option(TAROO_WITH_BITWRIGHT "Link bitwright for bit-vector simplification" ON)
 set(TAROO_BITWRIGHT_REPOSITORY "https://github.com/valeria-org/bitwright.git")
-set(TAROO_BITWRIGHT_TAG "v0.32.37")
+set(TAROO_BITWRIGHT_TAG "v0.32.43")
 set(BITWRIGHT_DIR "" CACHE PATH "Local bitwright checkout; empty fetches the pinned release")
 
 add_library(taroo_bitwright INTERFACE)

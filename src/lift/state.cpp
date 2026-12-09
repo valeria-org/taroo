@@ -2,6 +2,8 @@
 
 #include "taroo/lift/state.hpp"
 
+#include "taroo/arch/abi.hpp"
+
 #include <llvm/ADT/APInt.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -38,6 +40,12 @@ std::uint64_t StateLayout::store_size_of(std::uint32_t reg) const {
 
 llvm::Type *StateLayout::field_type(std::uint32_t reg) const {
     return type_->getElementType(reg);
+}
+
+void StateLayout::store_user_environment(llvm::IRBuilderBase &builder, llvm::Value *state) const {
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(file_->arch()))
+        if (auto reg = file_->find(env.reg))
+            builder.CreateStore(llvm::ConstantInt::get(field_type(*reg), env.value), pointer(builder, state, *reg));
 }
 
 llvm::Value *StateLayout::pointer(llvm::IRBuilderBase &builder, llvm::Value *state,
