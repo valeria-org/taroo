@@ -83,3 +83,33 @@ TEST(BinaryImage, BuilderClampsSegmentsAtTopOfAddressSpace) {
     EXPECT_TRUE(img.is_mapped(0xffff'ffff'ffff'fffe));
     EXPECT_FALSE(img.is_mapped(0x10));
 }
+
+// is_code: a GNU ld AArch64 ELF maps its headers into the r-x segment, so
+// executable sections, when the image names any, decide; AArch64 also needs
+// 4-byte alignment. Without executable sections the segment decides.
+TEST(BinaryImage, IsCodeUsesExecutableSectionsAndAlignment) {
+    static const std::array<std::uint8_t, 0x80> bytes{};
+    {
+        ImageBuilder builder(Format::ELF, Arch::AArch64, "t");
+        builder.add_segment({"LOAD0", 0, 0x80, Perm::Read | Perm::Execute, bytes});
+        builder.add_section({".text", 0x40, 0x20, Perm::Read | Perm::Execute});
+        builder.add_section({".rodata", 0x60, 0x20, Perm::Read});
+        BinaryImage img = std::move(builder).build();
+        EXPECT_TRUE(img.is_executable(0x0));
+        EXPECT_FALSE(img.is_code(0x0));  // ELF header
+        EXPECT_FALSE(img.is_code(0x4));
+        EXPECT_TRUE(img.is_code(0x40));
+        EXPECT_TRUE(img.is_code(0x5c));
+        EXPECT_FALSE(img.is_code(0x42)); // misaligned
+        EXPECT_FALSE(img.is_code(0x60)); // read-only section in the r-x segment
+        EXPECT_FALSE(img.is_code(0x80)); // unmapped
+    }
+    {
+        ImageBuilder builder(Format::Raw, Arch::X86_64, "t");
+        builder.add_segment({"text", 0x1000, 0x80, Perm::Read | Perm::Execute, bytes});
+        BinaryImage img = std::move(builder).build();
+        EXPECT_TRUE(img.is_code(0x1000));
+        EXPECT_TRUE(img.is_code(0x1003)); // x86 has no alignment
+        EXPECT_FALSE(img.is_code(0x1080));
+    }
+}

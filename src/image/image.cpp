@@ -72,6 +72,18 @@ bool BinaryImage::is_executable(std::uint64_t address) const noexcept {
     return segment != nullptr && has(segment->perms, Perm::Execute);
 }
 
+bool BinaryImage::is_code(std::uint64_t address) const noexcept {
+    if (!is_executable(address)) return false;
+    if (arch_ == Arch::AArch64 && (address & 3) != 0) return false;
+    bool executable_sections = false;
+    for (const Section &section : sections_) {
+        if (!has(section.perms, Perm::Execute)) continue;
+        executable_sections = true;
+        if (address >= section.address && address - section.address < section.size) return true;
+    }
+    return !executable_sections;
+}
+
 bool BinaryImage::read(std::uint64_t address, std::span<std::uint8_t> out) const noexcept {
     while (!out.empty()) {
         const Segment *segment = segment_at(address);

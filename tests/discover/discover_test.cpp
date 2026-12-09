@@ -1,9 +1,11 @@
 #include "taroo/discover/program.hpp"
 #include "taroo/image/loader.hpp"
+#include "taroo/image/image.hpp"
 #include "taroo/testing/difftest.hpp"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
 #include <stdexcept>
 #include <set>
@@ -280,4 +282,51 @@ TEST(NoreturnImports, MatchesExactAndMachOUnderscoredNames) {
         EXPECT_TRUE(discover::is_noreturn_import(name)) << name;
     for (const char *name : {"printf", "_printf", "CxxThrowException", "Exit", "", "_"})
         EXPECT_FALSE(discover::is_noreturn_import(name)) << name;
+}
+
+namespace {
+// An AArch64 image laid out as GNU ld does: headers at 0 in the r-x segment,
+// .text at 0x40 with `mov x0, #4; mov x1, #0; ret`. `seed_header` also seeds
+// address 0, where nothing decodes.
+image::BinaryImage headers_in_text_image(bool seed_header) {
+    static const std::array<std::uint8_t, 0x50> bytes = [] {
+        std::array<std::uint8_t, 0x50> b{0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+        const std::array<std::uint32_t, 3> code{0xd2800080, 0xd2800001, 0xd65f03c0};
+        for (std::size_t i = 0; i < code.size(); ++i)
+            for (std::size_t j = 0; j < 4; ++j) b[0x40 + i * 4 + j] = static_cast<std::uint8_t>(code[i] >> (8 * j));
+        return b;
+    }();
+    image::ImageBuilder builder(image::Format::ELF, Arch::AArch64, "headers");
+    builder.add_segment({"LOAD0", 0, bytes.size(), image::Perm::Read | image::Perm::Execute, bytes});
+    builder.add_section({".text", 0x40, 0x10, image::Perm::Read | image::Perm::Execute});
+    builder.add_seed(0x40, image::SeedSource::Symbol);
+    if (seed_header) builder.add_seed(0x0, image::SeedSource::Symbol);
+    return std::move(builder).build();
+}
+} // namespace
+
+// Small constants (`mov x0, #4`) address the headers in the r-x segment;
+// they are not functions taken by address.
+TEST(CodeReferences, IgnoreHeadersInExecutableSegment) {
+    image::BinaryImage img = headers_in_text_image(false);
+    auto program = discover::discover_program(img);
+    ASSERT_TRUE(program) << program.error().message;
+    EXPECT_NE(program->function(0x40), nullptr);
+    for (std::uint64_t address : {0x0u, 0x4u})
+        EXPECT_EQ(program->function(address), nullptr) << std::hex << address;
+}
+
+// A seed where nothing decodes is a failed function, not an empty CFG that
+// later translation trips over.
+TEST(CodeReferences, UndecodableSeedFailsCleanly) {
+    image::BinaryImage img = headers_in_text_image(true);
+    auto program = discover::discover_program(img);
+    ASSERT_TRUE(program) << program.error().message;
+    const discover::FunctionInfo *header = program->function(0x0);
+    ASSERT_NE(header, nullptr);
+    EXPECT_FALSE(header->cfg);
+    EXPECT_FALSE(header->error.empty());
+    const discover::FunctionInfo *text = program->function(0x40);
+    ASSERT_NE(text, nullptr);
+    EXPECT_TRUE(text->cfg);
 }
