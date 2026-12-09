@@ -7,7 +7,7 @@
 include(FetchContent)
 
 set(TAROO_ARCHSEM_REPOSITORY "https://github.com/valeria-org/architectura.git")
-set(TAROO_ARCHSEM_TAG "2cec6a58b469831091438845a9ae133ef71ad746")
+set(TAROO_ARCHSEM_TAG "4dd733b46e679e7808961d076146b43af2fc25cf")
 set(ARCHSEM_DIR "" CACHE PATH "Local Architectura checkout; empty fetches the pinned commit")
 
 if(ARCHSEM_DIR)

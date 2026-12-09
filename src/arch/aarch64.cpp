@@ -33,14 +33,22 @@ constexpr std::uint32_t kAmxXBase = 0x600; // Apple AMX X, Y, Z register banks
 constexpr std::uint32_t kAmxYBase = 0x608;
 constexpr std::uint32_t kAmxZBase = 0x620;
 
+constexpr std::uint32_t kGxfBankBase = 0x6b0; // Apple GXF EL1 then EL2 banks
+constexpr std::uint32_t kGxfStackBase = 0x6ba;
+
 // Single System-role state registers (SME streaming state, PAC, Apple AMX,
-// TINDEX, MTE random tag generation).
+// TINDEX, MTE random tag generation, the address-translation result and
+// virtual SError controls, Apple GXF/APFLG/PRSV/AFP state, RCW masks).
 struct StateRegister {
     const char *name;
     std::uint32_t cid;
     std::uint16_t bits;
 };
-constexpr std::array<StateRegister, 9> kStateRegisters{{
+constexpr std::array<StateRegister, 24> kStateRegisters{{
+    {"par_el1", 0x2a0, 64},
+    {"hcr_el2", 0x2b0, 64},
+    {"vdisr_el2", 0x2b1, 64},
+    {"vsesr_el2", 0x2b2, 64},
     {"streaming", 0x501, 1},
     {"za_enabled", 0x502, 1},
     {"pacm", 0x503, 1},
@@ -50,7 +58,24 @@ constexpr std::array<StateRegister, 9> kStateRegisters{{
     {"tenter_return", 0x672, 64},
     {"rgsr_seed", 0x680, 16},
     {"rgsr_tag", 0x681, 4},
+    {"gxf_current_g", 0x6a0, 1},
+    {"gxf_pstate", 0x6a1, 64},
+    {"apple_apflg_enabled", 0x6d0, 1},
+    {"apple_apflg_flags", 0x6d1, 2},
+    {"aspsr_el1", 0x6d2, 64},
+    {"aspsr_el2", 0x6d3, 64},
+    {"rcwmask_el1", 0x6d4, 128},
+    {"rcwsmask_el1", 0x6d5, 128},
+    {"apple_prsv_enabled", 0x6d6, 1},
+    {"apple_afp_enabled", 0x6d7, 1},
+    {"afpcr_el0", 0x6d8, 2},
 }};
+
+// Apple GXF guarded-mode banks: per level entry, SPSR, ASPSR, ESR and ELR,
+// then the stack pointers a GXF stack-selection policy chooses between.
+constexpr std::array<const char *, 5> kGxfBankFields{"entry", "spsr", "aspsr", "esr", "elr"};
+constexpr std::array<const char *, 5> kGxfStacks{"gxf_sp_el0", "gxf_sp_el1", "gxf_sp_el1_guarded",
+                                                 "gxf_sp_el2", "gxf_sp_el2_guarded"};
 } // namespace
 
 RegisterFile make_aarch64_register_file() {
@@ -94,6 +119,13 @@ RegisterFile make_aarch64_register_file() {
     file.add("fpmr", System, kFpmr, 64, RegClass::FpControl, AliasRule::Exact);
     for (const StateRegister &reg : kStateRegisters)
         file.add(reg.name, System, reg.cid, reg.bits, RegClass::Control, AliasRule::Exact);
+    for (std::uint32_t level = 0; level < 2; ++level)
+        for (std::uint32_t i = 0; i < kGxfBankFields.size(); ++i)
+            file.add(std::format("gxf_{}_el{}", kGxfBankFields[i], level + 1), System,
+                     kGxfBankBase + level * kGxfBankFields.size() + i, 64, RegClass::Control,
+                     AliasRule::Exact);
+    for (std::uint32_t i = 0; i < kGxfStacks.size(); ++i)
+        file.add(kGxfStacks[i], System, kGxfStackBase + i, 64, RegClass::Control, AliasRule::Exact);
 
     file.set_zero_register(RegKey{kBank, Physical, kXzr});
     file.finalize();

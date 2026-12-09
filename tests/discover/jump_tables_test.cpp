@@ -907,7 +907,7 @@ TEST_P(JumpTablesCompiled, ExactTargetsMatchReferenceExecution) {
     // Set up reference archsem::Machine once for this binary.
     const Arch arch = img->arch();
     const arch::RegisterFile &rf = arch::RegisterFile::get(arch);
-    archsem::Lifter lifter(sem::to_archsem(arch));
+    archsem::Lifter lifter(sem::to_archsem(arch), sem::archsem_lifter_options(arch));
     archsem::MachineOptions mopts;
     mopts.zero_registers = true;
     mopts.zero_memory = true;

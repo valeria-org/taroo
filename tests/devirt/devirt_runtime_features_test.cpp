@@ -445,7 +445,7 @@ class X64ReferenceMachine {
 public:
     explicit X64ReferenceMachine(const image::BinaryImage &image)
         : file_(arch::RegisterFile::get(Arch::X86_64)),
-          lifter_(sem::to_archsem(Arch::X86_64)) {
+          lifter_(sem::to_archsem(Arch::X86_64), sem::archsem_lifter_options(Arch::X86_64)) {
         archsem::MachineOptions mopts;
         mopts.zero_registers = true;
         mopts.zero_memory = true;

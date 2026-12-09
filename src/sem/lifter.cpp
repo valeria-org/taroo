@@ -83,6 +83,27 @@ archsem::Arch to_archsem(Arch arch) noexcept {
     return archsem::Arch::X86_64;
 }
 
+std::optional<std::vector<std::string>> archsem_extensions(Arch arch) {
+    switch (arch) {
+    case Arch::X86_64: return std::nullopt;
+    case Arch::AArch64:
+        // AArch64's set before architectura#22. Leave out gcs, apple_* and
+        // rprfm until taroo models guarded control stacks, Apple CPUs and
+        // range prefetch.
+        return std::vector<std::string>{
+            "neon", "fp", "lse", "flagm", "flagm2", "hinte", "pauth_lr", "lsc64b",
+            "cflt", "sve_lrcpc", "xs", "tlbios", "tlbirange", "tlbiw", "tlbid", "d128",
+            "rme", "lrcpc", "lrcpc2", "lrcpc3", "lscp", "cpa", "pcdphint"};
+    }
+    return std::nullopt;
+}
+
+archsem::LifterOptions archsem_lifter_options(Arch arch, bool optimize) {
+    archsem::LifterOptions options(optimize);
+    options.extensions = archsem_extensions(arch);
+    return options;
+}
+
 Result<BitAnalysis> bit_analysis(const FragmentRef &fragment) {
     try {
         return fragment.bit_analysis();
@@ -132,12 +153,12 @@ Result<Lifter> Lifter::create(Arch arch, const LiftOptions &options) {
                                       ARCHSEM_ABI_VERSION, ARCHSEM_ABI_MINOR_VERSION,
                                       archsem_abi_version(), archsem_abi_minor_version()));
     try {
-        archsem::LifterOptions raw_options(options.optimize);
-        auto raw = std::make_unique<archsem::Lifter>(to_archsem(arch), raw_options);
+        auto raw = std::make_unique<archsem::Lifter>(to_archsem(arch),
+                                                     archsem_lifter_options(arch, options.optimize));
         std::unique_ptr<archsem::Lifter> unoptimized;
         if (options.optimize)
             unoptimized = std::make_unique<archsem::Lifter>(to_archsem(arch),
-                                                            archsem::LifterOptions(false));
+                                                            archsem_lifter_options(arch, false));
         return Lifter(arch, std::move(raw), std::move(unoptimized), options.optimize);
     } catch (const archsem::Error &error) {
         return make_error(to_error_code(error.status()), error.what());
