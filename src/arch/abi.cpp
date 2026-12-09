@@ -2,6 +2,7 @@
 
 #include "taroo/arch/abi.hpp"
 
+#include <array>
 #include <format>
 #include <initializer_list>
 
@@ -112,6 +113,23 @@ const Abi &Abi::get(CallingConv cc) {
     case CallingConv::Aapcs64: return aapcs64;
     }
     return sysv64;
+}
+
+std::span<const EnvironmentValue> user_mode_environment(Arch arch) noexcept {
+    static constexpr std::array<EnvironmentValue, 5> x86_64{{
+        // PE MP ET NE WP AM PG
+        {"cr0", 0x80050033},
+        // PAE PGE OSFXSR OSXMMEXCPT FSGSBASE OSXSAVE
+        {"cr4", 0x000506a0},
+        // x87 SSE AVX opmask ZMM_Hi256 Hi16_ZMM TILECFG TILEDATA APX
+        {"xcr0", 0x000e00e7},
+        // Round to nearest, every exception masked.
+        {"mxcsr", 0x1f80},
+        // Extended precision, round to nearest, every exception masked.
+        {"fpcw", 0x037f},
+    }};
+    if (arch == Arch::X86_64) return x86_64;
+    return {};
 }
 
 } // namespace taroo::arch

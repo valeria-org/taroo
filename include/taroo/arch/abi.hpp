@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -43,6 +44,19 @@ constexpr std::int64_t first_stack_param_offset(CallingConv cc) noexcept {
     return return_address_bytes(cc) + home_space_bytes(cc);
 }
 constexpr std::uint64_t stack_alignment(CallingConv) noexcept { return 16; }
+
+// A control or status register's value in a user thread of a 64-bit OS.
+struct EnvironmentValue {
+    std::string_view reg; // RegisterFile name
+    std::uint64_t value;
+};
+
+// What a 64-bit OS sets up for user code and lifted code otherwise sees as
+// zero: x86-64 enables x87/SSE/AVX/AVX-512/AMX/APX state (CR0, CR4, XCR0;
+// archsem faults SSE and AVX instructions without it) and starts MXCSR and
+// the x87 control word at their defaults. AArch64 needs none (FPCR 0 is the
+// default). Native entries and reference executions start from these.
+std::span<const EnvironmentValue> user_mode_environment(Arch arch) noexcept;
 
 // Callee entry SP below a 16-byte-aligned stack top (x86-64: top - 8; AArch64: top).
 constexpr std::uint64_t abi_entry_sp(Arch arch, std::uint64_t aligned_top) noexcept {

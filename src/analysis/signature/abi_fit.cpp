@@ -303,6 +303,7 @@ Result<llvm::Function *> emit_native_wrapper(llvm::Module &module, std::uint64_t
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     llvm::Value *state = b.CreateAlloca(layout.type(), nullptr, "state");
     b.CreateMemSet(state, b.getInt8(0), layout.size(), llvm::MaybeAlign(16));
+    layout.store_user_environment(b, state);
     b.CreateStore(fn->getArg(1), layout.pointer(b, state, file.stack_pointer()));
     // Integers zero-extended into their register; FP values in the low lane
     // of theirs (the rest stays zero).

@@ -5,6 +5,7 @@
 //   - Exact IEEE-754 scalar floating-point semantics compared against archsem::Machine
 //   - Architectural #DE fault exits (divide-by-zero vs. signed-overflow distinction)
 
+#include "taroo/arch/abi.hpp"
 #include "taroo/devirt/block_semantics.hpp"
 #include "taroo/devirt/explore.hpp"
 #include "taroo/devirt/guest_cfg.hpp"
@@ -372,7 +373,7 @@ Result<BlockProgram> recover_program(const image::BinaryImage &image, std::strin
 
     devirt::GuestRecoveryOptions opts = base_opts;
     opts.retain_block_entries = true;
-    opts.eval.registers = devirt::concrete_registers(layout, {{"rsp", kEntryRsp}});
+    opts.eval.registers = devirt::with_user_environment(layout, devirt::concrete_registers(layout, {{"rsp", kEntryRsp}}));
     opts.eval.return_address = kReturnAddress;
 
     devirt::ByteStore entry_mem(&image);
@@ -491,7 +492,8 @@ public:
         };
         set_reg("rsp", kEntryRsp);
         set_reg("rcx", arg_rcx);
-        set_reg("mxcsr", 0x1f80);
+        for (const arch::EnvironmentValue &env : arch::user_mode_environment(Arch::X86_64))
+            set_reg(env.reg, env.value);
         std::uint8_t ret_bytes[8];
         for (unsigned i = 0; i < 8; ++i) ret_bytes[i] = static_cast<std::uint8_t>(kReturnAddress >> (8 * i));
         m.write(kEntryRsp, ret_bytes, 8);

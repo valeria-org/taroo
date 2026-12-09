@@ -51,6 +51,11 @@ public:
     // Pointer to a parent register's field.
     llvm::Value *pointer(llvm::IRBuilderBase &builder, llvm::Value *state, std::uint32_t reg) const;
 
+    // Stores the control state a user thread starts with
+    // (arch::user_mode_environment: CR0/CR4/XCR0, MXCSR, FPCW) into `state`,
+    // for code that starts a state from zero.
+    void store_user_environment(llvm::IRBuilderBase &builder, llvm::Value *state) const;
+
     // Loads `slice` as an i<slice.bits>.
     llvm::Value *read(llvm::IRBuilderBase &builder, llvm::Value *state,
                       const arch::Slice &slice) const;

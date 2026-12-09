@@ -1,14 +1,14 @@
 # Architectura's C API (archsem-capi), imported as archsem::archsem.
 #
 # Architectura (https://github.com/valeria-org/architectura) is fetched at the
-# pinned commit below. Set ARCHSEM_DIR to build against a local checkout
+# release tag below. Set ARCHSEM_DIR to build against a local checkout
 # instead; it must provide C ABI 4.12 or a later 4.x minor.
 
 include(FetchContent)
 
 set(TAROO_ARCHSEM_REPOSITORY "https://github.com/valeria-org/architectura.git")
-set(TAROO_ARCHSEM_TAG "4dd733b46e679e7808961d076146b43af2fc25cf")
-set(ARCHSEM_DIR "" CACHE PATH "Local Architectura checkout; empty fetches the pinned commit")
+set(TAROO_ARCHSEM_TAG "v0.3.0")
+set(ARCHSEM_DIR "" CACHE PATH "Local Architectura checkout; empty fetches the pinned release")
 
 if(ARCHSEM_DIR)
     set(FETCHCONTENT_SOURCE_DIR_ARCHITECTURA "${ARCHSEM_DIR}")

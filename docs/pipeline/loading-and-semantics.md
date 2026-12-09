@@ -27,7 +27,7 @@ Every loader was hardened with **10-minute Clang + ASan libFuzzer campaigns** ([
 
 ### Decoding & bit facts (`taroo::sem`)
 
-[`sem::Lifter`](https://github.com/valeria-org/taroo/blob/main/include/taroo/sem/lifter.hpp) wraps Architectura (`archsem-capi` v0.2.0, C ABI 4.12) and converts any `archsem::Error` into `taroo::Result<T>`:
+[`sem::Lifter`](https://github.com/valeria-org/taroo/blob/main/include/taroo/sem/lifter.hpp) wraps Architectura (`archsem-capi` v0.3.0, C ABI 4.12) and converts any `archsem::Error` into `taroo::Result<T>`:
 
 - **RTL fragments (`sem::Fragment`):** explicit graph of `read_reg`, arithmetic/bitwise ops, `write_reg`, memory accesses, choices for undefined flags, and `Control` terminators (`Fallthrough`, `Branch`, `Call`, `Return`, `IndirectJump`, `Trap`, `Stop`).
 - **Register bit analysis (`sem::bit_effects`):** queries Architectura's `RegisterBitAnalysis` for demanded input bits and known zero/one output bits. Passing `BitDemand::drop_flags()` tells Architectura that status flags are dead after the instruction:

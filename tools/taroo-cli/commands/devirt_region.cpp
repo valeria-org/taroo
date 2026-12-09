@@ -190,7 +190,7 @@ int cmd_vmlift(std::span<char *const> raw_args) {
     auto module = taroo::lift::create_module(context, image->name(), image->arch());
     taroo::lift::StateLayout layout(context, taroo::arch::RegisterFile::get(image->arch()));
     taroo::devirt::RegionLiftOptions options;
-    options.concrete = taroo::devirt::concrete_registers(layout, by_name);
+    options.concrete = taroo::devirt::with_user_environment(layout, taroo::devirt::concrete_registers(layout, by_name));
     options.optimize = !parsed.args->has("--no-opt");
     options.deobfuscate = !parsed.args->has("--no-deobfuscate");
     options.fold_carry_loops = parsed.args->has("--fold-carry-loops");

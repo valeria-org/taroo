@@ -374,6 +374,8 @@ Result<llvm::Value *> FragmentTranslator::Impl::atomic_rmw(const Node &n) {
 }
 
 // Outputs: the old value, and whether it matched (and was replaced).
+// "writeback_on_failure" (x86 CMPXCHG*): a failed compare still writes the
+// old value back, so the access is a write either way.
 Result<void> FragmentTranslator::Impl::atomic_cmpxchg(const Node &n) {
     auto ops = inputs<3>(n); // address, expected, desired
     if (!ops) return std::unexpected(ops.error());
@@ -382,11 +384,15 @@ Result<void> FragmentTranslator::Impl::atomic_cmpxchg(const Node &n) {
     llvm::Value *addr = address(a);
     llvm::Value *old = load(addr, bits);
     llvm::Value *ok = b.CreateICmpEQ(old, fit(expected, bits));
-    auto done = when(ok, "cas.store", "cas.join", [&]() -> Result<void> {
-        store(addr, desired, bits);
-        return {};
-    });
-    if (!done) return std::unexpected(done.error());
+    if (n.op_name() == "writeback_on_failure") {
+        store(addr, b.CreateSelect(ok, fit(desired, bits), old), bits);
+    } else {
+        auto done = when(ok, "cas.store", "cas.join", [&]() -> Result<void> {
+            store(addr, desired, bits);
+            return {};
+        });
+        if (!done) return std::unexpected(done.error());
+    }
     auto outs = n.outputs();
     if (outs.size() > 0) define(outs[0], old);
     if (outs.size() > 1) define(outs[1], ok);

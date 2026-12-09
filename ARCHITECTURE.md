@@ -47,7 +47,7 @@ flowchart TD
 
 External foundations:
 
-- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.2.0, C ABI 4.12): instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`.
+- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.3.0, C ABI 4.12): instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`.
 - **[bitwright](https://github.com/valeria-org/bitwright)** (`bitwright-ffi`, C ABI 2): bit-vector simplification (including MBA deobfuscation) and equivalence verification.
 - **LLVM 21**: IR, `-O2` optimization pipeline, ELF/Mach-O readers, and ORC `LLJIT`.
 

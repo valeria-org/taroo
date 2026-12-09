@@ -42,6 +42,13 @@ struct ProgramLiftOptions {
     // Tick the runtime's block budget at every block (bounded execution for
     // testing: lift::FunctionOptions::block_budget).
     bool block_budget = false;
+    // Read the control state a user thread starts with
+    // (arch::user_mode_environment: CR0/CR4/XCR0 enabling SSE and AVX,
+    // MXCSR, the x87 control word) as constants, for each register no
+    // lifted function writes. Native entries start from the same values;
+    // without it every SSE instruction carries #UD/#NM exits that hide its
+    // results from signature recovery.
+    bool assume_user_environment = true;
 };
 
 // The result of lift_program.

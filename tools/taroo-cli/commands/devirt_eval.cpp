@@ -581,7 +581,8 @@ int cmd_vmeval(std::span<char *const> raw_args) {
     taroo::devirt::ByteStore memory(&*image);
     for (const auto &[address, count] : cfg->unknown_memory)
         memory.forget(address, count, "explicit symbolic memory input");
-    cfg->eval_options.registers = taroo::devirt::concrete_registers(layout, by_name);
+    cfg->eval_options.registers =
+        taroo::devirt::with_user_environment(layout, taroo::devirt::concrete_registers(layout, by_name));
 
     if (cfg->explore) return run_vmeval_explore(*lifter, *image, *entry, std::move(memory), *cfg);
     return run_vmeval_linear(*lifter, *image, *entry, std::move(memory), std::move(*cfg));
