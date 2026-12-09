@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <format>
 #include <map>
 #include <set>
 
@@ -256,6 +257,12 @@ private:
             auto function = lifter_.discover(image_, info.entry, discover);
             if (!function) {
                 out.error = function.error().message;
+                return false;
+            }
+            // Nothing decodes at the entry: archsem returns an empty partial
+            // function, which is no function at all.
+            if (function->blocks().empty()) {
+                out.error = std::format("0x{:x}: no decodable instruction at the entry", info.entry);
                 return false;
             }
             cfg.emplace(std::move(*function));
@@ -597,7 +604,7 @@ std::set<std::uint64_t> code_references(const image::BinaryImage &image,
                     if (auto address = successor.address()) own.insert(*address);
                 for (sem::Node node : fragment.nodes())
                     if (node.kind() == sem::NodeKind::Const && node.bits() == 64 &&
-                        image.is_executable(node.constant()) && !own.contains(node.constant()))
+                        image.is_code(node.constant()) && !own.contains(node.constant()))
                         references.insert(node.constant());
             }
     }
@@ -659,7 +666,7 @@ Result<Program> discover_program(const image::BinaryImage &image, const Discover
     // callbacks) that no discovered function already contains.
     if (options.code_pointers) {
         for (const auto &[slot, target] : image.pointers())
-            if (image.is_executable(target) && program.containing(target) == nullptr)
+            if (image.is_code(target) && program.containing(target) == nullptr)
                 discoverer.enqueue(target, FoundBy::CodePointer);
         discoverer.drain();
         index_blocks();

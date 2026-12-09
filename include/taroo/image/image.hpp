@@ -191,6 +191,11 @@ public:
     const Segment *segment_at(std::uint64_t address) const noexcept;
     bool is_mapped(std::uint64_t address) const noexcept { return segment_at(address) != nullptr; }
     bool is_executable(std::uint64_t address) const noexcept;
+    // Whether `address` can start an instruction: executable, inside an
+    // executable section when the image names any (an AArch64 ELF maps its
+    // headers into the r-x segment), and 4-byte aligned on AArch64. For
+    // heuristic candidates (constants, data pointers), not declared seeds.
+    bool is_code(std::uint64_t address) const noexcept;
 
     // Copies `out.size()` bytes starting at `address`, crossing adjacent
     // segments and zero-filling uninitialized tails. False if any byte is

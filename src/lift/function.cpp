@@ -32,6 +32,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <map>
@@ -110,6 +111,10 @@ public:
           file_(layout.registers()), function_(function), options_(options) {}
 
     Result<llvm::Function *> build(std::string_view name) {
+        if (std::ranges::none_of(function_.blocks(), [&](const sem::Block &block) {
+                return block.id() == function_.entry_block();
+            }))
+            return make_error(ErrorCode::InvalidArgument, "function has no entry block");
         std::string fn_name(name);
         fn_ = module_.getFunction(fn_name);
         if (fn_ != nullptr && !fn_->isDeclaration())
@@ -290,7 +295,12 @@ private:
     // jump out of the function. `next` is the PC the block function returned.
     Result<llvm::BasicBlock *> edge(const archsem::CfgTarget &target, llvm::Value *next) {
         switch (target.kind()) {
-        case TargetKind::Block: return blocks_.at(*target.block());
+        case TargetKind::Block: {
+            auto it = blocks_.find(*target.block());
+            if (it == blocks_.end())
+                return make_error(ErrorCode::LiftFailed, std::format("edge to unknown block {}", *target.block()));
+            return it->second;
+        }
         case TargetKind::Direct: return direct_exit(*target.address());
         case TargetKind::Indirect: return indirect_exit(next);
         }
