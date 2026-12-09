@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,19 @@ bool abi_compatible() noexcept;
 
 // taroo's architecture enum in archsem's terms.
 archsem::Arch to_archsem(Arch arch) noexcept;
+
+// The archsem decoder extensions taroo enables for `arch`. Unset options
+// enable every extension a library declares, so a newer Architectura would
+// silently change how ordinary code lifts (architectura#22 added GCS, Apple
+// and range-prefetch to AArch64's set: BL/RET then lift as guarded-stack
+// operations and scalar FP takes Apple AFP rules). taroo targets generic
+// guest code and supplies none of those guest bindings, so AArch64 is pinned
+// to the extensions it was validated with. x86-64 keeps every extension.
+std::optional<std::vector<std::string>> archsem_extensions(Arch arch);
+
+// LifterOptions for `arch` with archsem_extensions(arch) and `optimize`.
+// Every archsem::Lifter taroo builds goes through this.
+archsem::LifterOptions archsem_lifter_options(Arch arch, bool optimize = false);
 
 // Exception-free wrappers around archsem's register and repeat bit-fact
 // analyses (C ABI 4.12+): demanded input bits, known-zero/known-one output

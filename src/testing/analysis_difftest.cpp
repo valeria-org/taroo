@@ -766,7 +766,7 @@ struct MachineRunner {
     MachineRunner(const image::BinaryImage &image, analysis::CallingConv conv)
         : arch(image.arch()), cc(conv), file(arch::RegisterFile::get(arch)) {
         try {
-            lifter.emplace(sem::to_archsem(arch));
+            lifter.emplace(sem::to_archsem(arch), sem::archsem_lifter_options(arch));
         } catch (const archsem::Error &) {
             return;
         }
