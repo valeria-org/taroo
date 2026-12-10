@@ -7,7 +7,7 @@ taroo is written in C++23 and links two Rust libraries built automatically via C
 | **CMake & Ninja** | CMake 3.28+ | Configure and drive the parallel Ninja build. |
 | **Clang & LLD** | 21.x | Host compiler (`clang-cl` + `lld-link` on Windows; `clang-21` + `lld` on Linux) and cross-compiler for test fixtures. |
 | **LLVM** | 21.x | Development package (`LLVM_DIR`). Tests also use `llvm-lipo`, `llvm-objcopy`, and off Windows `llvm-dlltool`. |
-| **Rust & Cargo** | 1.100+ | Builds [Architectura](https://github.com/valeria-org/architectura) (`archsem-capi` v0.3.0, C ABI `4.12`) and [bitwright](https://github.com/valeria-org/bitwright) (`bitwright-ffi` v0.32.43, C ABI `2`). |
+| **Rust & Cargo** | 1.100+ | Builds [Architectura](https://github.com/valeria-org/architectura) (`archsem-capi` v0.3.0, C ABI `4.12`) and [bitwright](https://github.com/valeria-org/bitwright) (`bitwright-ffi` v0.32.45, C ABI `2`). |
 | **Git** | any | Fetches `architectura`, `bitwright`, and `googletest` via `FetchContent` (override with `-DARCHSEM_DIR` / `-DBITWRIGHT_DIR`). |
 | **Z3** *(optional)* | recent | Enables solver-checked constant proofs (`-DTAROO_WITH_Z3=ON`). |
 | **MinGW GCC** *(optional)* | recent | Builds one optional static-symbol PE fixture (`x86_64-w64-mingw32-gcc`); skipped if absent. |
