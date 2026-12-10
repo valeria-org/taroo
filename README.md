@@ -197,7 +197,7 @@ Every command supports `--help` (`taroo help <command>`) and both `--flag value`
 | CMake & Ninja | CMake 3.28+ | `CMakePresets.json` configures Ninja builds on Windows and Linux. |
 | Clang & LLD | 21.x | `clang-cl` + `lld-link` on Windows; `clang-21` + `lld` on Linux. |
 | LLVM | 21.x | Development package (`LLVM_DIR`). Tests also use `llvm-lipo`, `llvm-objcopy`, and off Windows `llvm-dlltool`. |
-| Rust & Cargo | 1.100+ | Builds `archsem-capi` (`v0.3.0`, C ABI `4.12`) and `bitwright-ffi` (`v0.32.43`, C ABI `2`). |
+| Rust & Cargo | 1.100+ | Builds `archsem-capi` (`v0.3.0`, C ABI `4.12`) and `bitwright-ffi` (`v0.32.45`, C ABI `2`). |
 | Git | any | CMake fetches `architectura`, `bitwright`, and `googletest` via `FetchContent` (override with `-DARCHSEM_DIR` / `-DBITWRIGHT_DIR`). |
 | Z3 *(optional)* | recent | Solver-checked constant proofs (`-DTAROO_WITH_Z3=ON`). Without Z3, 4 solver tests skip. |
 | MinGW GCC *(optional)* | recent | Builds 1 optional static-symbol loader fixture (`x86_64-w64-mingw32-gcc`); skips when absent. |
