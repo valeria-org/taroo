@@ -165,10 +165,15 @@ int cmd_fndifftest(std::span<char *const> raw_args) {
 int cmd_cleantest(std::span<char *const> raw_args) {
     constexpr std::string_view kUsage =
         "usage: taroo cleantest <file> [--arch <arch>] [--no-eh-frame] [--extent-scan]\n"
+        "                       [--c [--clang <path>] [--keep-c <out.c>]]\n"
         "\n"
-        "Differential-test clean native IR against the state-passing lift.";
-    constexpr std::array<OptionSpec, 1> kOptions = {{
+        "Differential-test clean native IR against the state-passing lift.\n"
+        "--c tests the clean IR's C translation (recompile --c) instead, compiled by clang.";
+    constexpr std::array<OptionSpec, 4> kOptions = {{
         {"--extent-scan", OptionKind::Flag},
+        {"--c", OptionKind::Flag},
+        {"--clang", OptionKind::Value},
+        {"--keep-c", OptionKind::Value},
     }};
     auto parsed = parse_file_args(raw_args, kOptions);
     if (parsed.help_requested) return print_help(kUsage);
@@ -190,7 +195,11 @@ int cmd_cleantest(std::span<char *const> raw_args) {
         return 1;
     }
     auto facts = taroo::analysis::analyze(*program, *analysis->module);
-    auto report = taroo::testing::run_clean_difftest(*program, facts);
+    taroo::testing::CleanDiffOptions test_options;
+    test_options.through_c = parsed.args->has("--c");
+    if (auto clang = parsed.args->value("--clang")) test_options.clang_path = std::string(*clang);
+    if (auto keep = parsed.args->value("--keep-c")) test_options.keep_c = std::string(*keep);
+    auto report = taroo::testing::run_clean_difftest(*program, facts, test_options);
     if (!report) {
         std::println(stderr, "error: {}", report.error().message);
         return 1;

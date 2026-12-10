@@ -540,13 +540,13 @@ int cmd_ir_clean(std::span<char *const> raw_args) {
     return 0;
 }
 
-// Fail-closed C23 backend over taroo::analysis::emit_c().
+// C23 backend over taroo::analysis::emit_c().
 int cmd_ir_to_c(std::span<char *const> raw_args) {
     constexpr std::string_view kUsage =
         "usage: taroo ir-to-c <input.ll> <output.c>\n"
         "       taroo ir-to-c <input.ll> -o <output.c>\n"
         "\n"
-        "Emit fail-closed C23 source from clean scalar LLVM IR.";
+        "Emit C23 source (Clang dialect) from LLVM IR; refuses what C cannot express faithfully.";
     constexpr std::array<OptionSpec, 1> kOptions = {{
         {"-o", OptionKind::Value, "--output"},
     }};

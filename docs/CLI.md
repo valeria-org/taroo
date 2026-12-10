@@ -29,7 +29,7 @@ argument list:
 | --- | --- |
 | Decode hex bytes into RTL + Architectura bit facts | `taroo disasm --bit-facts --drop-flags x86-64 31 c0` |
 | Inspect a binary's headers, segments, imports, exports | `taroo info target.dll --all` |
-| Recompile a binary to clean LLVM IR (or scalar C23) | `taroo recompile target.dll -o clean.ll` *(add `--c` for C23)* |
+| Recompile a binary to clean LLVM IR (or C23) | `taroo recompile target.dll -o clean.ll` *(add `--c` for C23)* |
 | Deobfuscate an MBA expression with bitwright | `taroo simplify --width 64 --deobfuscate "(x ^ y) + 2 * (x & y)"` |
 | Recover a VM handler's guest CFG as DOT + JSON | `taroo vmcfg target.dll my_export out/my_export --semantics` |
 | Differential-test random instructions or C functions | `taroo difftest x86-64 --random 10000` / `taroo analysis-difftest --seed 1 --cases 4` |
@@ -171,14 +171,14 @@ taroo analyze <file> [--arch <arch>] [--no-eh-frame] [--extent-scan]
 ### `recompile`
 One-step beginner driver built on `taroo::Pipeline`: loads `<binary>`, runs
 discovery, signature/stack analysis, and `lift_clean`, then emits clean LLVM IR
-(or scalar C23 with `--c`).
+(or C23 with `--c`).
 ```text
 taroo recompile <binary> [-o <out.ll|out.c>] [--c]
                          [--no-opt] [--no-deobfuscate] [--extent-scan]
                          [--arch <arch>] [--no-eh-frame]
 ```
 - `-o <path>` — Write output to `<path>` (default: `stdout`).
-- `--c` — Emit fail-closed C23 via `taroo::analysis::emit_c` instead of LLVM IR.
+- `--c` — Emit C23 (Clang dialect) via `taroo::analysis::emit_c` instead of LLVM IR. Refuses (exit 1) a module with constructs C cannot express faithfully.
 - `--no-opt` — Disable Stage-2 `-O2` and iterative load folding.
 - `--no-deobfuscate` — Disable `simplify_mba`.
 - `--extent-scan` — Enable jump-table extent scanning.
@@ -242,7 +242,7 @@ taroo ir-clean <input.ll> -o <output.ll> [--unary]
   `i64(i64)`.
 
 ### `ir-to-c`
-Fail-closed scalar integer SSA LLVM IR to C23 backend (`taroo::analysis::emit_c`).
+LLVM IR to C23 backend (`taroo::analysis::emit_c`); refuses constructs C cannot express faithfully.
 ```text
 taroo ir-to-c <input.ll> <output.c>
 taroo ir-to-c <input.ll> -o <output.c>
@@ -333,7 +333,12 @@ Differential-tests `lift_clean` native-signature IR against the state-passing
 lift across discovered functions in `<file>`.
 ```text
 taroo cleantest <file> [--arch <arch>] [--no-eh-frame] [--extent-scan]
+                       [--c [--clang <path>] [--keep-c <out.c>]]
 ```
+- `--c` — Test the clean IR's C translation (`recompile --c`) instead: the C is
+  compiled back to LLVM IR by clang (`-O2`) and compared the same way.
+- `--clang <path>` — The clang to use (default: `clang` on `PATH`).
+- `--keep-c <out.c>` — Also write the C that was tested.
 
 ### `analysis-difftest`
 Generates deterministic freestanding C programs (varied argument counts, stack

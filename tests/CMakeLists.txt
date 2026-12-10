@@ -233,6 +233,7 @@ add_executable(taroo-tests
     discover/discover_test.cpp
     discover/jump_tables_test.cpp
     analysis/analysis_test.cpp
+    analysis/emit_c_test.cpp
     analysis/analysis_difftest_test.cpp
     analysis/mba_intrinsics_test.cpp
     analysis/carry_loop_test.cpp

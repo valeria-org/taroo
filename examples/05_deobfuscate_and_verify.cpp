@@ -108,8 +108,14 @@ taroo::Result<std::uint64_t> call_u32_binop(llvm::orc::LLJIT &jit,
 }
 
 std::string extract_c_function(const std::string &c_source, std::string_view name) {
-    const std::string needle = std::format("{}(", name);
-    const std::size_t pos = c_source.find(needle);
+    // The definition: the line naming the function that opens a body.
+    const std::string needle = std::format(" {}(", name);
+    std::size_t pos = c_source.find(needle);
+    auto opens_body = [&](std::size_t at) {
+        const std::size_t eol = c_source.find('\n', at);
+        return eol != std::string::npos && std::string_view(c_source).substr(at, eol - at).ends_with(") {");
+    };
+    while (pos != std::string::npos && !opens_body(pos)) pos = c_source.find(needle, pos + 1);
     if (pos == std::string::npos) return {};
     const std::size_t start = c_source.rfind('\n', pos);
     const std::size_t begin = (start == std::string::npos) ? 0 : start + 1;
@@ -157,7 +163,7 @@ int main(int argc, char **argv) {
         std::println("{:<18}  {:>6}  {:>6}  {:>+7}", name, before, after, delta);
     }
 
-    // 2. Emit scalar C23 source and show recovered functions.
+    // 2. Emit C23 source and show recovered functions.
     auto c23 = pipe_clean->emit_c({.optimize = true, .deobfuscate = true});
     if (!c23) {
         std::println(stderr, "emit_c failed: {}", c23.error().message);

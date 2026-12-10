@@ -18,6 +18,10 @@
 // address, the state side's block budget, an opaque call, an indirect call
 // to no lifted function, a timeout, ...
 //
+// With CleanDiffOptions::through_c the clean side is the clean IR translated
+// to C (analysis::emit_c) and compiled back to LLVM IR by clang: the same
+// comparison then checks the C backend.
+//
 // Each clean call is isolated: on Windows it runs on a thread of its own,
 // elsewhere in a forked child process. A fault ends only that thread or
 // child, and a clean call past its timeout is abandoned. Only on Windows can
@@ -38,6 +42,9 @@ struct CleanDiffOptions {
     std::uint64_t seed = 1;
     std::size_t runs = 4; // argument sets per function (the second half with linked pointer buffers)
     std::size_t max_functions = 500;
+    bool through_c = false;  // run the clean IR's C translation, compiled by clang, instead
+    std::string clang_path = {}; // empty: "clang" on PATH
+    std::string keep_c = {};     // with through_c: also write the C there
 };
 
 // Counts and failure messages from one run. Every compared run ends in

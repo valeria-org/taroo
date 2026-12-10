@@ -93,17 +93,11 @@ Here is what happens as `sample_add` moves through taroo's pipeline:
    }
    ```
 
-3. **Emit scalar C23 (`taroo recompile sample-x64.dll --c`) or JIT-execute (`example_03_recompile_and_jit`)**
+3. **Emit C23 (`taroo recompile sample-x64.dll --c`) or JIT-execute (`example_03_recompile_and_jit`)**
 
    ```c
-   uint32_t sample_add(uint64_t argument0, uint64_t argument1) {
-     uint64_t v0;
-     uint32_t v1;
-
-   block0:
-     v0 = argument1 + argument0;
-     v1 = v0;
-     return v1;
+   u32 sample_add(u64 a0, u64 a1) {
+       return (u32)(a1 + a0);
    }
    ```
 
@@ -151,7 +145,7 @@ Every stage lives in its own small library under `src/` with matching public hea
 | 2. Semantics & ABI | `taroo::sem`, `taroo::arch` | Wraps Architectura RTL lifting and bit-fact queries (`BitEffects`), mapped onto canonical `RegisterFile` and `Abi` tables. |
 | 3. Discover | `taroo::discover` | Builds per-function CFGs in parallel, resolves switch jump tables, decodes PE SEH / C++ / Itanium unwind handlers, and infers `noreturn`. |
 | 4. Lift | `taroo::lift` | Translates RTL fragments and CFGs into state-passing LLVM IR (`ptr @sub(ptr noalias %state, ptr %mem)`). |
-| 5. Analyze & Clean | `taroo::analysis` | Runs stack-pointer lattice analysis, non-escaping stack promotion, interprocedural signature recovery, `lift_clean`, `simplify_mba`, and optional scalar C23 (`emit_c`). |
+| 5. Analyze & Clean | `taroo::analysis` | Runs stack-pointer lattice analysis, non-escaping stack promotion, interprocedural signature recovery, `lift_clean`, `simplify_mba`, and optional C23 (`emit_c`). |
 | 6. Devirtualize *(optional)* | `taroo::devirt` | Recovers bounded VM handler regions, evaluates them over a byte-addressed `ByteStore`, and reconstructs guest CFGs and block semantics. |
 | 7. Verify | `taroo::testing` | Runs ORC `LLJIT` differential tests comparing lifted instructions, functions, clean IR, and randomized generated C programs against `archsem::Machine`. |
 
@@ -184,7 +178,7 @@ $T info target.so --all                              # format, segments, exports
 $T discover target.so --list                         # function CFGs and jump tables
 $T analyze target.so --dot callgraph.dot             # signatures, stack frames, strings, call graph
 $T recompile target.so -o clean.ll                   # native-signature LLVM IR
-$T recompile target.so --c -o clean.c                # scalar C23 output
+$T recompile target.so --c -o clean.c                # C23 output
 
 $T difftest x86-64 --random 10000 --states 4         # instruction differential test
 $T analysis-difftest --seed 1 --cases 4              # randomized C analysis differential test

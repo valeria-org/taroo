@@ -192,11 +192,11 @@ Tests: `tests/lift/translator_test.cpp`, `tests/lift/function_test.cpp`, `tests/
 | Signature & ABI recovery (local scan, interprocedural fixpoint, ABI fitting) | [include/taroo/analysis/signature.hpp](include/taroo/analysis/signature.hpp), `src/analysis/signature/{signature_internal.hpp,scanner_internal.hpp,local_scan.cpp,scanner_uses.cpp,interprocedural.cpp,abi_fit.cpp}` |
 | Whole-program facts, xrefs, strings, and runtime helpers (`analyze`) | [include/taroo/analysis/facts.hpp](include/taroo/analysis/facts.hpp), [src/analysis/facts.cpp](src/analysis/facts.cpp) |
 | Clean native-signature IR lowering (native entries, `@image` global, memory lowering) | [include/taroo/analysis/clean.hpp](include/taroo/analysis/clean.hpp), `src/analysis/clean/{clean_internal.hpp,native_entries.cpp,image_global.cpp,memory_lowering.cpp}` |
-| Fail-closed scalar SSA-to-C23 backend (`emit_c`) | [include/taroo/analysis/emit_c.hpp](include/taroo/analysis/emit_c.hpp), [src/analysis/emit_c.cpp](src/analysis/emit_c.cpp) |
+| LLVM IR to C23 backend (`emit_c`) | [include/taroo/analysis/emit_c.hpp](include/taroo/analysis/emit_c.hpp), [src/analysis/emit_c.cpp](src/analysis/emit_c.cpp) |
 | MBA & predicate simplification (`simplify_mba`, `simplify_predicates`) and carry-loop folding | `include/taroo/analysis/{mba,carry_loop}.hpp`, `src/analysis/{mba,carry_loop}.cpp` |
 | Analysis DOT / JSON export (`taroo analyze`) | [include/taroo/analysis/export.hpp](include/taroo/analysis/export.hpp), [src/analysis/export.cpp](src/analysis/export.cpp) |
 
-Tests: `tests/analysis/{analysis_test,analysis_difftest_test,native_test,mba_intrinsics_test,carry_loop_test}.cpp`.
+Tests: `tests/analysis/{analysis_test,analysis_difftest_test,emit_c_test,native_test,mba_intrinsics_test,carry_loop_test}.cpp`.
 
 ---
 
