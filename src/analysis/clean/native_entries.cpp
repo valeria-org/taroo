@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <set>
+#include <vector>
 #include <string_view>
 
 namespace taroo::analysis::detail {
@@ -294,10 +296,47 @@ void Cleaner::store_param(llvm::IRBuilderBase &b, llvm::Value *state, const Para
     b.CreateStore(to_raw(b, value), field);
 }
 
+// Whether `fn` (a state-passing body) or a defined function it calls reads
+// the State's gs_base field.
+bool Cleaner::reads_gs_base(const llvm::Function *fn) const {
+    const std::uint64_t field = layout_.offset_of(*file_.find("gs_base"));
+    const llvm::DataLayout &dl = module_.getDataLayout();
+    std::set<const llvm::Function *> seen;
+    std::vector<const llvm::Function *> work{fn};
+    while (!work.empty()) {
+        const llvm::Function *f = work.back();
+        work.pop_back();
+        if (f == nullptr || f->isDeclaration() || !seen.insert(f).second) continue;
+        for (const llvm::Instruction &inst : llvm::instructions(*f)) {
+            if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                std::int64_t offset = 0;
+                const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, dl);
+                if (f->arg_size() == 0 || base != f->getArg(0) || static_cast<std::uint64_t>(offset) != field) continue;
+                // Copied into another State's gs_base (around a call) is no use.
+                const bool copied = llvm::all_of(load->users(), [&](const llvm::User *user) {
+                    const auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    std::int64_t to = 0;
+                    return store != nullptr && store->getValueOperand() == load &&
+                           llvm::GetPointerBaseWithConstantOffset(store->getPointerOperand(), to, dl) != nullptr &&
+                           static_cast<std::uint64_t>(to) == field;
+                });
+                if (!copied) return true;
+            } else if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                work.push_back(call->getCalledFunction());
+            }
+        }
+    }
+    return false;
+}
+
 // ── native entries ──
 llvm::Function *Cleaner::declare_native(std::uint64_t entry, const FunctionFacts &f) {
     std::string name = f.name.empty() ? lift::function_name(entry) : f.name;
-    if (module_.getFunction(name) != nullptr) name += std::format(".{:x}", entry);
+    // Imports are declared under their own names: a function named like one
+    // (an import thunk `FindTextW: jmp [__imp_FindTextW]` the loader did not
+    // recognize) would otherwise become its own callee, a loop.
+    const bool import_name = std::ranges::any_of(image_.imports(), [&](const image::Import &i) { return i.name == name; });
+    if (import_name || module_.getFunction(name) != nullptr) name += std::format(".{:x}", entry);
     return llvm::Function::Create(native_type(native_sigs_.at(entry)), llvm::Function::ExternalLinkage, name, module_);
 }
 
@@ -383,7 +422,9 @@ void Cleaner::define_native(std::uint64_t entry, llvm::Function *native) {
     // Code run natively reaches thread-local data through the host thread's
     // segment base. A Win64 image's gs base is the TEB, whose self pointer
     // is gs:[0x30].
-    if (x86_ && cc_ == CallingConv::Win64) {
+    // Only for a body that reads it (itself or a state-passing callee): the
+    // load is a real read of gs, which the original code may never make.
+    if (x86_ && cc_ == CallingConv::Win64 && reads_gs_base(body)) {
         llvm::Value *self = llvm::ConstantExpr::getIntToPtr(b.getInt64(kTebSelfOffset),
                                                             llvm::PointerType::get(ctx_, kGsAddressSpace));
         b.CreateStore(b.CreateLoad(i64(), self, "teb"), layout_.pointer(b, state, *file_.find("gs_base")));

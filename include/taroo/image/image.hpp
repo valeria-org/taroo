@@ -277,6 +277,8 @@ public:
     void add_section(Section section) { image_.sections_.push_back(std::move(section)); }
     void add_symbol(Symbol symbol) { image_.symbols_.push_back(std::move(symbol)); }
     void add_import(Import import) { image_.imports_.push_back(std::move(import)); }
+    // The imports added so far, to attach stubs found after them.
+    std::span<Import> imports() noexcept { return image_.imports_; }
     void add_export(Export exp) { image_.exports_.push_back(std::move(exp)); }
     void add_needed(std::string library) { image_.needed_.push_back(std::move(library)); }
     void add_pointer_slot(std::uint64_t slot) { image_.pointer_slots_.push_back(slot); }

@@ -68,6 +68,8 @@ macro(taroo_eh_fixture output triple source)       # any source at -O2
     taroo_fixture_from(${output} ${triple} 2 ${source} ${ARGN})
 endmacro()
 taroo_fixture(sample-x64.so x86_64-linux-gnu -fPIC -shared)
+# IBT: lld splits the PLT into .plt and .plt.sec (endbr64; bnd jmp [GOT]).
+taroo_fixture(sample-x64-ibt.so x86_64-linux-gnu -fPIC -shared -fcf-protection=full)
 taroo_fixture(sample-a64.so aarch64-linux-gnu -fPIC -shared)
 taroo_fixture(sample-x64.dll x86_64-pc-windows-msvc -shared -Wl,-noentry)
 taroo_fixture(sample-a64.dll aarch64-pc-windows-msvc -shared -Wl,-noentry)

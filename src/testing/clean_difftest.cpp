@@ -341,6 +341,9 @@ Outcome call_guarded(Trampoline fn, void *mem, std::uint64_t sp, const std::uint
         close(done[0]);
         const rlimit no_core{0, 0};
         setrlimit(RLIMIT_CORE, &no_core); // a faulting call is expected, not a crash
+        // Nor a reason to print a symbolized stack trace (the host's crash
+        // handler, inherited): the fault ends the child at once.
+        for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) signal(sig, SIG_DFL);
         record.out.store(fn(mem, sp, args));
         record.returned.store(true);
         _exit(0);
@@ -750,15 +753,6 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             }
             if (!image_bytes.empty()) std::memcpy(image_host, image_bytes.data(), image_bytes.size());
             std::uint64_t clean_out = 0, state_out = 0;
-            // The clean side allocates nothing, so abandoning it after a
-            // timeout leaks only its thread's stack. The state side
-            // (JitMemory) stops on its block budget.
-            clean_record().foreign_target.store(0);
-            clean_record().stop.store(0);
-            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args.data(), &clean_out,
-                                             kCleanTimeoutMs);
-            const std::uint64_t foreign = clean_record().foreign_target.load();
-            const std::uint64_t clean_stop_site = clean_record().stop.load();
             auto preset = [&](JitMemory &m) {
                 for (const auto &[host, guest] : host_to_guest) m.zeros.emplace_back(guest, guest + kScratch);
                 for (const auto &[address, value] : guest_qwords)
@@ -769,8 +763,23 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
             preset(memory);
             memory.ticks_left = kTickBudget;
             const std::uint64_t entry_sp = abi_entry_sp(image.arch(), kStackTop);
+            // The state side first: it stops on its block budget, and a run
+            // that used it up is skipped below anyway, so the clean side
+            // need not spend its timeout on the same loop.
             Outcome state_run =
                 call_guarded(state_symbol->toPtr<Trampoline>(), &memory, entry_sp, state_args.data(), &state_out, 0);
+            if (state_run == Outcome::Returned && memory.budget_out) {
+                ++report.skipped["block budget"];
+                continue;
+            }
+            // The clean side allocates nothing, so abandoning it after a
+            // timeout leaks only its thread's stack.
+            clean_record().foreign_target.store(0);
+            clean_record().stop.store(0);
+            Outcome clean_run = call_guarded(clean_symbol->toPtr<Trampoline>(), nullptr, 0, args.data(), &clean_out,
+                                             kCleanTimeoutMs);
+            const std::uint64_t foreign = clean_record().foreign_target.load();
+            const std::uint64_t clean_stop_site = clean_record().stop.load();
             if (clean_run == Outcome::TimedOut || state_run == Outcome::TimedOut) {
                 // A call that loops on these arguments likely loops on others
                 // too, each costing a timeout and a leaked thread stack: stop
