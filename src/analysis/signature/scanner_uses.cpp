@@ -548,6 +548,36 @@ std::optional<std::uint32_t> Scanner::vector_entry_copy(const llvm::Value *v) co
     return std::nullopt;
 }
 
+// The FP result load (fp_result_loads_) `v` copies whole or in its low
+// lanes, through the same packaging vector_entry_copy looks through.
+const llvm::LoadInst *Scanner::vector_result_copy(const llvm::Value *v) const {
+    for (int depth = 0; depth < kMaxValueDepth; ++depth) {
+        if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(v); load && fp_result_loads_.contains(load)) return load;
+        // The merge `(dst & HIGH) | (src & LOW)` a register copy makes: the
+        // copied part is in either operand.
+        if (const auto *or_op = llvm::dyn_cast<llvm::BinaryOperator>(v);
+            or_op && or_op->getOpcode() == llvm::Instruction::Or) {
+            for (const llvm::Value *operand : or_op->operands())
+                if (const llvm::LoadInst *found = vector_result_copy(operand)) return found;
+            return nullptr;
+        }
+        if (const llvm::Value *next = unwrap_return_packaging(v)) {
+            v = next;
+            continue;
+        }
+        if (const auto *and_op = llvm::dyn_cast<llvm::BinaryOperator>(v);
+            and_op && and_op->getOpcode() == llvm::Instruction::And) {
+            if (const auto *mask = llvm::dyn_cast<llvm::ConstantInt>(and_op->getOperand(1));
+                mask && mask->getValue().countr_one() >= 64) {
+                v = and_op->getOperand(0);
+                continue;
+            }
+        }
+        break;
+    }
+    return nullptr;
+}
+
 // What a store of `value` to argument register `reg` looks like.
 RegState Scanner::set_state(std::uint32_t reg, const llvm::Value *value) const {
     RegState s;
