@@ -25,6 +25,8 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -42,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -686,11 +689,20 @@ private:
         // Each block starts with a placeholder line, kept as a label when a
         // goto names it.
         used_labels_.clear();
-        for (std::size_t i = 0; i < order.size(); ++i) {
-            const llvm::BasicBlock *block = order[i];
-            const llvm::BasicBlock *next = i + 1 < order.size() ? order[i + 1] : nullptr;
-            if (i != 0) body_ << '\1' << labels_.at(block) << "\n";
-            emit_block(*block, next, reachable);
+        hoisted_.clear();
+        hoisted_decls_.str("");
+        if (!emit_structured(fn, order)) {
+            // Irreducible (or too deep to nest): the blocks in order, with gotos.
+            body_.str("");
+            used_labels_.clear();
+            hoisted_.clear();
+            hoisted_decls_.str("");
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                const llvm::BasicBlock *block = order[i];
+                const llvm::BasicBlock *next = i + 1 < order.size() ? order[i + 1] : nullptr;
+                if (i != 0) body_ << '\1' << labels_.at(block) << "\n";
+                emit_block(*block, next, reachable);
+            }
         }
         std::string body;
         std::istringstream lines(body_.str());
@@ -704,14 +716,336 @@ private:
 
         code_ << "\n" << (fn.hasLocalLinkage() ? "static " : "") << prototype(fn, true) << " {\n";
         if (needs_fenv_) code_ << "    #pragma STDC FENV_ACCESS ON\n";
-        code_ << phis.str() << body << "}\n";
+        code_ << phis.str() << hoisted_decls_.str() << body << "}\n";
     }
 
     std::set<std::string> used_labels_;
 
+    // ---- structured control flow -------------------------------------------
+    //
+    // Dominator-tree structuring (after Ramsey, "Beyond Relooper", 2022) for
+    // reducible CFGs. A block is emitted where its immediate dominator is:
+    // inline at the one edge into it when it has a single forward
+    // predecessor; otherwise (a merge block) after the code of its dominator,
+    // ordered by reverse post-order. Loop headers open `for (;;)`. Every path
+    // ends in an explicit transfer: an edge to the block that follows
+    // textually is left implicit; one back to the innermost loop's header is
+    // `continue`; one to the block after the innermost loop or switch is
+    // `break`; anything else is `goto`.
+
+    struct Shape {
+        std::map<const llvm::BasicBlock *, unsigned> rpo;
+        std::set<const llvm::BasicBlock *> headers, merges;
+        std::map<const llvm::BasicBlock *, std::vector<const llvm::BasicBlock *>> merge_children; // by rpo
+        std::map<const llvm::BasicBlock *, std::set<const llvm::BasicBlock *>> loop_blocks;     // by header
+    };
+    Shape shape_;
+
+    struct Flow {
+        const llvm::BasicBlock *fallthrough = nullptr; // emitted right after the current statement
+        const llvm::BasicBlock *loop = nullptr;        // innermost loop's header (`continue`)
+        const llvm::BasicBlock *loop_follow = nullptr; // what `break` reaches out of that loop
+        bool in_switch = false;                        // `break` belongs to a switch
+        const llvm::BasicBlock *switch_follow = nullptr;
+    };
+
+    bool backward(const llvm::BasicBlock *from, const llvm::BasicBlock *to) const {
+        return shape_.rpo.at(to) <= shape_.rpo.at(from);
+    }
+
+    // False for an irreducible CFG.
+    bool build_shape(const llvm::Function &fn, const std::vector<const llvm::BasicBlock *> &order) {
+        shape_ = {};
+        for (unsigned i = 0; i < order.size(); ++i) shape_.rpo[order[i]] = i;
+        llvm::DominatorTree dom(const_cast<llvm::Function &>(fn));
+        for (const llvm::BasicBlock *block : order) {
+            std::set<const llvm::BasicBlock *> forward;
+            for (const llvm::BasicBlock *pred : llvm::predecessors(block)) {
+                if (!shape_.rpo.contains(pred)) continue;
+                if (backward(pred, block)) {
+                    if (!dom.dominates(block, pred)) return false; // a loop entered other than at its header
+                    shape_.headers.insert(block);
+                } else {
+                    forward.insert(pred);
+                }
+            }
+            if (forward.size() >= 2) shape_.merges.insert(block);
+        }
+        // A merge block outside a loop its header dominates follows the
+        // loop; values it uses from inside are declared up front.
+        llvm::LoopInfo loops(dom);
+        for (const llvm::BasicBlock *header : shape_.headers) {
+            const llvm::Loop *loop = loops.getLoopFor(header);
+            if (loop == nullptr || loop->getHeader() != header) return false;
+            std::set<const llvm::BasicBlock *> &blocks = shape_.loop_blocks[header];
+            blocks.insert(loop->block_begin(), loop->block_end());
+            for (const llvm::BasicBlock *block : blocks)
+                for (const llvm::Instruction &inst : *block)
+                    for (const llvm::Use &use : inst.uses()) {
+                        const auto *user = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+                        if (user == nullptr) continue;
+                        // A phi reads its value at the end of the incoming block.
+                        const auto *phi = llvm::dyn_cast<llvm::PHINode>(user);
+                        const llvm::BasicBlock *at = phi ? phi->getIncomingBlock(use) : user->getParent();
+                        if (!blocks.contains(at)) hoisted_.insert(&inst);
+                    }
+        }
+        for (const llvm::BasicBlock *block : order) {
+            const llvm::DomTreeNode *node = dom.getNode(block);
+            std::vector<const llvm::BasicBlock *> &children = shape_.merge_children[block];
+            for (const llvm::DomTreeNode *child : node->children())
+                if (shape_.merges.contains(child->getBlock())) children.push_back(child->getBlock());
+            std::ranges::sort(children, {}, [&](const llvm::BasicBlock *b) { return shape_.rpo.at(b); });
+        }
+        return true;
+    }
+
+    bool emit_structured(const llvm::Function &fn, const std::vector<const llvm::BasicBlock *> &order) {
+        constexpr unsigned kMaxBlocks = 4000, kMaxDepth = 48;
+        if (order.size() > kMaxBlocks || !build_shape(fn, order)) return false;
+        // Values named or folded so far belong to this attempt only.
+        const auto names = names_;
+        const auto taken = taken_;
+        const auto temp = next_temp_;
+        depth_ = deepest_ = 0;
+        tree(order.front(), {});
+        if (deepest_ <= kMaxDepth) return true;
+        names_ = names;
+        taken_ = taken;
+        next_temp_ = temp;
+        pending_.clear();
+        depth_ = 0;
+        return false;
+    }
+
+    // Runs `emit` one level deeper and returns what it wrote.
+    template <typename F> std::string nested(F &&emit) {
+        std::ostringstream saved;
+        saved.swap(body_);
+        ++depth_;
+        deepest_ = std::max(deepest_, depth_);
+        emit();
+        --depth_;
+        saved.swap(body_);
+        return saved.str();
+    }
+
+    void tree(const llvm::BasicBlock *block, const Flow &flow) {
+        // Only merge blocks and loop headers can be goto targets.
+        if (shape_.merges.contains(block) || shape_.headers.contains(block)) body_ << '\1' << labels_.at(block) << "\n";
+        if (!shape_.headers.contains(block)) {
+            within(block, shape_.merge_children.at(block), flow);
+            return;
+        }
+        const std::set<const llvm::BasicBlock *> &blocks = shape_.loop_blocks.at(block);
+        std::vector<const llvm::BasicBlock *> inside, after;
+        for (const llvm::BasicBlock *merge : shape_.merge_children.at(block))
+            (blocks.contains(merge) ? inside : after).push_back(merge);
+        Flow loop{.fallthrough = block, .loop = block, .loop_follow = after.empty() ? flow.fallthrough : after.front()};
+        line("for (;;) {");
+        body_ << nested([&] { within(block, inside, loop); });
+        line("}");
+        for (std::size_t i = 0; i < after.size(); ++i) {
+            Flow next = flow;
+            if (i + 1 < after.size()) next.fallthrough = after[i + 1];
+            tree(after[i], next);
+        }
+    }
+
+    void within(const llvm::BasicBlock *block, std::span<const llvm::BasicBlock *const> merges, const Flow &flow) {
+        if (merges.empty()) {
+            for (const llvm::Instruction &inst : *block)
+                if (!llvm::isa<llvm::PHINode>(inst) && !inst.isTerminator()) emit_instruction(inst);
+            structured_terminator(*block, flow);
+            return;
+        }
+        Flow inner = flow;
+        inner.fallthrough = merges.back();
+        within(block, merges.first(merges.size() - 1), inner);
+        tree(merges.back(), flow);
+    }
+
+    void transfer(const llvm::BasicBlock &from, const llvm::BasicBlock *to, const Flow &flow) {
+        for (const std::string &copy : edge_copies(from, to)) line(copy);
+        if (to == flow.fallthrough) return;
+        if (backward(&from, to)) {
+            line(to == flow.loop ? "continue;" : go_to(to));
+            return;
+        }
+        if (shape_.merges.contains(to)) {
+            const bool breaks = flow.in_switch ? to == flow.switch_follow : flow.loop != nullptr && to == flow.loop_follow;
+            line(breaks ? "break;" : go_to(to));
+            return;
+        }
+        tree(to, flow);
+    }
+
+    // A statement that transfers control (whole tokens: `returned = 1;` is not
+    // a return).
+    static bool is_jump(std::string_view statement) {
+        return statement == "return;" || statement.starts_with("return ") || statement.starts_with("goto ") ||
+               statement == "continue;" || statement == "break;" || statement == "__builtin_unreachable();" ||
+               statement == "__builtin_trap();" || statement.starts_with("__attribute__((musttail)) return ");
+    }
+
+    // Whether the statements in `text` cannot complete normally.
+    static bool ends_in_jump(const std::string &text) {
+        std::string_view rest(text);
+        while (rest.ends_with('\n')) rest.remove_suffix(1);
+        const std::size_t start = rest.find_last_of('\n');
+        std::string_view last = start == std::string_view::npos ? rest : rest.substr(start + 1);
+        while (last.starts_with(' ')) last.remove_prefix(1);
+        return is_jump(last);
+    }
+
+    // A one-line branch body that may stand without braces.
+    static bool simple_statement(const std::string &text) {
+        std::string_view body(text);
+        while (body.ends_with('\n')) body.remove_suffix(1);
+        if (body.find('\n') != std::string_view::npos || body.find('\1') != std::string_view::npos) return false;
+        while (body.starts_with(' ')) body.remove_prefix(1);
+        return is_jump(body) && !body.starts_with("__");
+    }
+
+    static std::string trimmed(const std::string &text) {
+        std::string_view body(text);
+        while (body.ends_with('\n')) body.remove_suffix(1);
+        while (body.starts_with(' ')) body.remove_prefix(1);
+        return std::string(body);
+    }
+
+    void conditional(const std::string &condition, const std::string &body) {
+        if (simple_statement(body)) {
+            line("if (" + condition + ") " + trimmed(body));
+            return;
+        }
+        line("if (" + condition + ") {");
+        body_ << body;
+        line("}");
+    }
+
+    // `text` (one level deeper than the current statement) without that
+    // level, when it is a single if statement: an else branch to print as
+    // `else if`. Empty otherwise.
+    std::string else_if(const std::string &text) const {
+        const std::string own(4 * (depth_ + 2), ' ');
+        if (!text.starts_with(own + "if (")) return "";
+        std::istringstream lines(text);
+        std::string out, row, last;
+        bool first = true;
+        while (std::getline(lines, row)) {
+            if (!first && row.starts_with(own) && row.size() > own.size() && row[own.size()] != ' ' &&
+                !row.substr(own.size()).starts_with("}"))
+                return ""; // a second statement at that level
+            first = false;
+            last = row;
+            out += (row.starts_with(own) ? row.substr(own.size()) : row) + "\n";
+        }
+        if (last != own + "}") return "";
+        // The chained if closes at the current level.
+        std::string shifted;
+        std::istringstream again(out);
+        bool head = true;
+        while (std::getline(again, row)) {
+            shifted += head || row.starts_with('\1') ? row : std::string(4 * (depth_ + 1), ' ') + row;
+            shifted += "\n";
+            head = false;
+        }
+        return shifted;
+    }
+
+    void structured_terminator(const llvm::BasicBlock &block, const Flow &flow) {
+        const llvm::Instruction &inst = *block.getTerminator();
+        if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(&inst)) {
+            if (branch->isUnconditional() || branch->getSuccessor(0) == branch->getSuccessor(1)) {
+                transfer(block, branch->getSuccessor(0), flow);
+                return;
+            }
+            const std::string condition = wrap(value(branch->getCondition()), branch->getCondition()->getType(), 2);
+            const std::string negated = "!" + parenthesized(condition);
+            const std::string yes = nested([&] { transfer(block, branch->getSuccessor(0), flow); });
+            const std::string no = nested([&] { transfer(block, branch->getSuccessor(1), flow); });
+            if (yes.empty() && no.empty()) return;
+            if (yes.empty()) return conditional(negated, no);
+            if (no.empty()) return conditional(condition, yes);
+            // The branch that cannot complete goes under the if; the other
+            // follows unindented.
+            auto unnest = [](const std::string &text) {
+                std::string out;
+                std::istringstream lines(text);
+                for (std::string row; std::getline(lines, row);)
+                    out += (row.starts_with("    ") ? row.substr(4) : row) + "\n";
+                return out;
+            };
+            if (ends_in_jump(yes)) {
+                conditional(condition, yes);
+                body_ << unnest(no);
+            } else if (ends_in_jump(no)) {
+                conditional(negated, no);
+                body_ << unnest(yes);
+            } else if (depth_ >= 3 && flow.fallthrough != nullptr) {
+                // Deep already: the shorter branch jumps to where both meet,
+                // and the longer one follows unindented.
+                const std::string join =
+                    flow.fallthrough == flow.loop ? std::string("continue;") : go_to(flow.fallthrough);
+                const std::string indent(4 * (depth_ + 2), ' ');
+                const bool yes_shorter = std::ranges::count(yes, '\n') <= std::ranges::count(no, '\n');
+                conditional(yes_shorter ? condition : negated, (yes_shorter ? yes : no) + indent + join + "\n");
+                body_ << unnest(yes_shorter ? no : yes);
+            } else {
+                line("if (" + condition + ") {");
+                body_ << yes;
+                if (const std::string chained = else_if(no); !chained.empty()) {
+                    body_ << std::string(4 * (depth_ + 1), ' ') << "} else " << chained;
+                    return;
+                }
+                line("} else {");
+                body_ << no;
+                line("}");
+            }
+            return;
+        }
+        if (const auto *sw = llvm::dyn_cast<llvm::SwitchInst>(&inst)) {
+            Flow cases_flow = flow;
+            cases_flow.fallthrough = nullptr;
+            cases_flow.in_switch = true;
+            cases_flow.switch_follow = flow.fallthrough;
+            line("switch (" + assigned(sw->getCondition()) + ") {");
+            std::map<const llvm::BasicBlock *, std::vector<std::string>> cases;
+            std::vector<const llvm::BasicBlock *> case_order;
+            for (const auto &c : sw->cases()) {
+                if (!cases.contains(c.getCaseSuccessor())) case_order.push_back(c.getCaseSuccessor());
+                cases[c.getCaseSuccessor()].push_back("case " + constant(c.getCaseValue()).text + ":");
+            }
+            const llvm::BasicBlock *fallback = sw->getDefaultDest();
+            if (!cases.contains(fallback)) case_order.push_back(fallback);
+            cases[fallback].push_back("default:");
+            for (const llvm::BasicBlock *target : case_order) {
+                std::string labels;
+                for (const std::string &label : cases.at(target)) labels += (labels.empty() ? "" : " ") + label;
+                line(labels);
+                body_ << nested([&] { transfer(block, target, cases_flow); });
+            }
+            line("}");
+            return;
+        }
+        emit_terminator(inst, nullptr, {});
+    }
+
     std::string go_to(const llvm::BasicBlock *block) {
         used_labels_.insert(labels_.at(block));
         return "goto " + labels_.at(block) + ";";
+    }
+
+    // Values used past the end of the loop that defines them are declared
+    // at the top of the function.
+    std::set<const llvm::Instruction *> hoisted_;
+    std::ostringstream hoisted_decls_;
+
+    std::string local(const llvm::Instruction &inst, llvm::Type *t, const std::string &name) {
+        if (!hoisted_.contains(&inst)) return declaration(t, name);
+        hoisted_decls_ << "    " << declaration(t, name) << ";\n";
+        return name;
     }
 
     std::string declaration(llvm::Type *t, const std::string &name) {
@@ -929,7 +1263,10 @@ private:
         }
     }
 
-    void line(const std::string &text) { body_ << "    " << text << "\n"; }
+    unsigned depth_ = 0; // statement nesting inside the function body
+    unsigned deepest_ = 0;
+
+    void line(const std::string &text) { body_ << std::string(4 * (depth_ + 1), ' ') << text << "\n"; }
 
     void define(const llvm::Instruction &inst, const Expr &expr) {
         if (foldable(inst, expr)) {
@@ -937,7 +1274,7 @@ private:
             return;
         }
         const std::string name = inst.hasName() ? claim_local(inst.getName()) : fresh("v");
-        line(declaration(inst.getType(), name) + " = " + expr.text + ";");
+        line(local(inst, inst.getType(), name) + " = " + expr.text + ";");
         names_[&inst] = name;
     }
 
@@ -994,7 +1331,7 @@ private:
         if (const auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
             const std::string base = assigned(insert->getAggregateOperand());
             const std::string name = inst.hasName() ? claim_local(inst.getName()) : fresh("v");
-            line(declaration(inst.getType(), name) + " = " + base + ";");
+            line(local(inst, inst.getType(), name) + " = " + base + ";");
             line(name + member_path(insert->getAggregateOperand()->getType(), insert->getIndices()) + " = " +
                  assigned(insert->getInsertedValueOperand()) + ";");
             names_[&inst] = name;
@@ -1005,7 +1342,7 @@ private:
             const std::string element = assigned(insert->getOperand(1));
             const std::string at = assigned(insert->getOperand(2));
             const std::string name = inst.hasName() ? claim_local(inst.getName()) : fresh("v");
-            line(declaration(inst.getType(), name) + " = " + base + ";");
+            line(local(inst, inst.getType(), name) + " = " + base + ";");
             line(name + "[" + at + "] = " + element + ";");
             names_[&inst] = name;
             return;
@@ -1017,7 +1354,8 @@ private:
             const std::string pointer = operand(cmpxchg->getPointerOperand(), 1);
             const std::string expected = assigned(cmpxchg->getCompareOperand());
             const std::string desired = assigned(cmpxchg->getNewValOperand());
-            line(declaration(inst.getType(), name) + ";");
+            if (!hoisted_.contains(&inst)) line(declaration(inst.getType(), name) + ";");
+            else local(inst, inst.getType(), name);
             line(name + ".f0 = " + expected + ";");
             line(std::format("{}.f1 = __atomic_compare_exchange_n(({} *){}, &{}.f0, {}, {}, {}, {});", name, type(t),
                              pointer, name, desired, cmpxchg->isWeak() ? "true" : "false",
@@ -1059,7 +1397,7 @@ private:
             line(std::format("byte {}[{}] __attribute__((aligned({})));", name, size, align));
         } else {
             const std::uint64_t element = layout_.getTypeAllocSize(alloca.getAllocatedType());
-            line(std::format("byte *{} = __builtin_alloca_with_align({} * (uptr){}, {});", name, element,
+            line(std::format("{} = __builtin_alloca_with_align({} * (uptr){}, {});", local(alloca, alloca.getType(), name), element,
                              operand(alloca.getArraySize()), align * 8));
         }
         names_[&alloca] = name;
@@ -1112,7 +1450,7 @@ private:
         const std::string p = assigned(rmw.getPointerOperand());
         const std::string v = assigned(rmw.getValOperand());
         const std::string name = rmw.hasName() ? claim_local(rmw.getName()) : fresh("v");
-        line(std::format("{} = __atomic_{}(({} *){}, {}, {});", declaration(t, name), op, type(t),
+        line(std::format("{} = __atomic_{}(({} *){}, {}, {});", local(rmw, t, name), op, type(t),
                          parenthesize_cast_target(p), v, order(rmw.getOrdering())));
         names_[&rmw] = name;
     }
@@ -1183,7 +1521,7 @@ private:
             return;
         }
         const std::string name = call.hasName() ? claim_local(call.getName()) : fresh("v");
-        line(declaration(call.getType(), name) + " = " + text + ";");
+        line(local(call, call.getType(), name) + " = " + text + ";");
         names_[&call] = name;
     }
 
@@ -1550,6 +1888,11 @@ private:
             result.exact = false;
             return result;
         };
+        // x ^ -1 reads as ~x (!x for i1).
+        if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(rhs); c && opcode == llvm::Instruction::Xor && c->isMinusOne()) {
+            Expr a = value(lhs);
+            return {(bits == 1 ? "!" : "~") + wrap(a, t, 1), 1, true, a.reads_memory};
+        }
         // x + -c reads as x - c.
         if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(rhs);
             c && opcode == llvm::Instruction::Add && c->isNegative() && !c->getValue().isMinSignedValue()) {

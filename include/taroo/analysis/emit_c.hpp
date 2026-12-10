@@ -7,7 +7,9 @@
 // words in their initializers become address-sized fields), memory goes
 // through memcpy-based LOAD/STORE (any alignment, any aliasing), iN becomes
 // unsigned _BitInt(N) or uint32_t/uint64_t so arithmetic wraps at the IR
-// width, and the CFG stays as labels with phi nodes assigned on their edges.
+// width, and a reducible CFG becomes if/else, for (;;) loops with break and
+// continue, and switch, with phi nodes assigned on their edges. An irreducible
+// CFG (or one nested too deep) stays as labels and gotos.
 // Symbols keep their names (an asm label where the C name has to differ).
 //
 // Covers integer, floating-point, pointer, vector and aggregate values,
