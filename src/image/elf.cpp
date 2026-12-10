@@ -289,6 +289,43 @@ void add_plt_stubs(const ELF64LEObjectFile &obj, std::span<const std::uint8_t> f
     }
 }
 
+// x86-64 PLT entries LLVM's reader leaves out (the IBT layout: `.plt.sec`
+// and `.plt.got` entries `[endbr64] [bnd] jmp qword [rip + disp32]`):
+// an entry whose jump reads an import's GOT slot is that import's stub.
+void add_x86_64_plt_slot_stubs(const ELF64LEObjectFile &obj, std::span<const std::uint8_t> file,
+                               std::vector<Import> &imports) {
+    std::map<std::uint64_t, std::size_t> by_slot;
+    for (std::size_t i = 0; i < imports.size(); ++i)
+        if (imports[i].slot != 0 && !imports[i].stub) by_slot.emplace(imports[i].slot, i);
+    if (by_slot.empty()) return;
+    for (const llvm::object::SectionRef &section : obj.sections()) {
+        auto name = section.getName();
+        if (!ok(name) || !name->starts_with(".plt")) continue;
+        const auto *header = obj.getSection(section.getRawDataRefImpl());
+        if (!section_in_file(header, file.size()) || header->sh_type != ELF::SHT_PROGBITS) continue;
+        const std::span<const std::uint8_t> bytes =
+            file.subspan(static_cast<std::size_t>(header->sh_offset), static_cast<std::size_t>(header->sh_size));
+        constexpr std::size_t kEntry = 16;
+        for (std::size_t at = 0; at + kEntry <= bytes.size(); at += kEntry) {
+            std::size_t i = at;
+            if (bytes[i] == 0xf3 && bytes[i + 1] == 0x0f && bytes[i + 2] == 0x1e && bytes[i + 3] == 0xfa) i += 4;
+            if (bytes[i] == 0xf2) ++i; // bnd
+            if (i + 6 > at + kEntry || bytes[i] != 0xff || bytes[i + 1] != 0x25) continue;
+            const auto disp = static_cast<std::int32_t>(static_cast<std::uint32_t>(bytes[i + 2]) |
+                                                        static_cast<std::uint32_t>(bytes[i + 3]) << 8 |
+                                                        static_cast<std::uint32_t>(bytes[i + 4]) << 16 |
+                                                        static_cast<std::uint32_t>(bytes[i + 5]) << 24);
+            const std::uint64_t entry = header->sh_addr + at;
+            const std::uint64_t slot =
+                header->sh_addr + i + 6 + static_cast<std::uint64_t>(static_cast<std::int64_t>(disp));
+            auto it = by_slot.find(slot);
+            if (it == by_slot.end()) continue;
+            imports[it->second].stub = entry;
+            by_slot.erase(it);
+        }
+    }
+}
+
 // Maps every PT_LOAD segment and sets the image base. False when the
 // program headers do not parse.
 bool map_load_segments(const ELF64LEObjectFile &obj, std::span<const std::uint8_t> file, ImageBuilder &builder) {
@@ -694,6 +731,7 @@ Result<BinaryImage> load_elf(const ELF64LEObjectFile &obj, const LoadInput &in) 
 
     DynamicRelocations relocations = classify_dynamic_relocations(obj, in.file, arch, builder);
     add_plt_stubs(obj, in.file, relocations.imports);
+    if (arch == Arch::X86_64) add_x86_64_plt_slot_stubs(obj, in.file, relocations.imports);
     for (Import &import : relocations.imports) builder.add_import(std::move(import));
 
     add_dynamic_info(obj, in.file, relocations.relative, builder);

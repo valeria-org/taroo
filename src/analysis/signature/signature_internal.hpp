@@ -108,6 +108,10 @@ struct RegState {
     // vector register (`movapd xmm6, xmm3`).
     std::optional<std::pair<std::uint32_t, std::int64_t>> copy_of;
     std::optional<std::uint32_t> vector_copy_of;
+    // Set: a vector register copy of a call's FP result (`movapd xmm3, xmm0`
+    // after a call, kept across later calls): that load, whose callee (and
+    // prior callee) a read of this register reads the result of.
+    const llvm::LoadInst *result_copy = nullptr;
     // Set: true when the stored value is not consumed by any internal use
     // (only written to its return register / CPU flag fields).
     bool return_only = false;
@@ -174,6 +178,10 @@ struct LocalFacts {
     std::set<std::string> result_used;
     std::set<std::string> result_pointer;
     std::set<std::string> fp_result_used;
+    // A result read after a call to a callee that may keep the register:
+    // the callee called before it, whose result that is when it does.
+    std::map<std::string, std::set<std::string>> result_used_through;
+    std::map<std::string, std::set<std::string>> fp_result_used_through;
     // Arguments whose entry value may be the integer result (`return a`).
     std::set<std::uint32_t> returned_args;
     // Callee-saved registers not holding their entry value at some return;

@@ -252,7 +252,16 @@ bool StackPointerAnalysis::preserves(const llvm::Function *callee, std::uint64_t
         const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, found, layout_);
         return base == state && static_cast<std::uint64_t>(found) == field;
     };
-    for (const llvm::BasicBlock &block : *callee)
+    // A fault exit (stores, then the runtime's fault call, then ret) never
+    // returns to the caller: what it writes is no change the caller sees.
+    auto fault_exit = [](const llvm::BasicBlock &block) {
+        return llvm::any_of(block, [](const llvm::Instruction &inst) {
+            const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+            return call != nullptr && lift::runtime::is_call_to(call->getCalledFunction(), lift::runtime::kFault);
+        });
+    };
+    for (const llvm::BasicBlock &block : *callee) {
+        if (fault_exit(block)) continue;
         for (const llvm::Instruction &inst : block) {
             if (is_guest_call(inst)) {
                 if (!preserves(llvm::cast<llvm::CallInst>(inst).getCalledFunction(), field, depth + 1)) return false;
@@ -270,6 +279,7 @@ bool StackPointerAnalysis::preserves(const llvm::Function *callee, std::uint64_t
             if (load == nullptr || !at_field(store->getPointerOperand()) || !at_field(load->getPointerOperand()))
                 return false;
         }
+    }
     preserves_[{callee, field}] = true;
     return true;
 }

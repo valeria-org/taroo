@@ -367,6 +367,26 @@ TEST(Analysis, RuntimeHelpers) {
     EXPECT_FALSE(call.forwarded.empty());
 }
 
+// gcc -fipa-ra: ipa_caller reads ipa_half's double after a call to ipa_mix
+// (which leaves xmm0 alone), through a copy in xmm3 kept across ipa_scale
+// (whose SSE fault exits do not return): ipa_half returns a double.
+TEST(Analysis, IpaRaResultKeptAcrossLocalCalls) {
+    image::BinaryImage img = load_fixture("ipa_ra-x64.so");
+    auto program = discover::discover_program(img);
+    ASSERT_TRUE(program);
+    llvm::LLVMContext context;
+    analysis::ProgramLiftOptions options;
+    options.analysis_markers = true;
+    auto lifted = analysis::lift_program(context, *program, options);
+    ASSERT_TRUE(lifted);
+    auto facts = analysis::analyze(*program, *lifted->module);
+    const analysis::FunctionFacts &half = facts.functions.at(address_of(img, "ipa_half"));
+    ASSERT_TRUE(half.signature);
+    ASSERT_TRUE(half.signature->ret);
+    EXPECT_EQ(half.signature->ret->kind, analysis::ParamKind::Float);
+    EXPECT_EQ(half.signature->ret->bits, 64);
+}
+
 TEST(Analysis, AbiConformance) {
     image::BinaryImage img = load_fixture("abi-x64.dll");
     auto program = discover::discover_program(img);

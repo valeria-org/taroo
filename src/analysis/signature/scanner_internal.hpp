@@ -87,6 +87,7 @@ private:
     std::optional<std::uint32_t> spilled_arg_of(const llvm::Value *v) const;
     std::optional<std::pair<std::uint32_t, std::int64_t>> entry_copy(const llvm::Value *v) const;
     std::optional<std::uint32_t> vector_entry_copy(const llvm::Value *v) const;
+    const llvm::LoadInst *vector_result_copy(const llvm::Value *v) const;
     RegState set_state(std::uint32_t reg, const llvm::Value *value) const;
     bool saves_entry_register(const llvm::Value *v) const;
     std::map<std::int64_t, std::uint16_t> stack_arguments(const llvm::CallInst &call) const;
@@ -142,6 +143,9 @@ private:
     std::map<const llvm::LoadInst *, bool> assumed_;
     std::map<const llvm::LoadInst *, std::string> result_loads_;    // int result reg after a call
     std::map<const llvm::LoadInst *, std::string> fp_result_loads_; // FP result reg after a call
+    // The call before that one, when the register held its result at the
+    // later call (`call f; call g; use xmm0`: f's, if g keeps xmm0).
+    std::map<const llvm::LoadInst *, std::string> prior_result_loads_;
     // Loads of a register holding a copy of an argument's entry value (plus
     // a constant): `mov rdi, rdx` kept across a call.
     std::map<const llvm::LoadInst *, std::pair<std::uint32_t, std::int64_t>> copy_loads_;

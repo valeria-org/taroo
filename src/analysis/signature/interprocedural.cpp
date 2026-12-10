@@ -129,6 +129,25 @@ void detect_variadics(InterproceduralState &s) {
         }
 }
 
+// The callees whose `reg` result a caller reads: the last callee before the
+// read, or, when that one keeps `reg` (gcc -fipa-ra keeps a value live
+// across a local call it knows leaves the register alone), the callee
+// called before it.
+std::set<std::string> result_readers(const InterproceduralState &s, const std::set<std::string> &used,
+                                     const std::map<std::string, std::set<std::string>> &through, std::uint32_t reg) {
+    std::set<std::string> out;
+    for (const std::string &name : used) {
+        if (!keeps(s, name, reg)) {
+            out.insert(name);
+            continue;
+        }
+        if (auto prior = through.find(name); prior != through.end())
+            for (const std::string &before : prior->second)
+                if (!keeps(s, before, reg)) out.insert(before);
+    }
+    return out;
+}
+
 // Return registers a function hands back holding their entry value on
 // every path (never written, or only by callees that leave them alone):
 // no result, and a caller's value survives the call. Also identifies
@@ -189,12 +208,10 @@ void seed_function_facts(const discover::Program &program, InterproceduralState 
     std::set<std::uint64_t> called_int;
     std::set<std::uint64_t> called_fp;
     for (const auto &[entry, facts] : s.local) {
-        for (const std::string &name : facts.result_used)
-            if (auto callee = s.by_name.find(name); callee != s.by_name.end() && !keeps(s, name, s.ret))
-                called_int.insert(callee->second);
-        for (const std::string &name : facts.fp_result_used)
-            if (auto callee = s.by_name.find(name); callee != s.by_name.end() && !keeps(s, name, s.fret))
-                called_fp.insert(callee->second);
+        for (const std::string &name : result_readers(s, facts.result_used, facts.result_used_through, s.ret))
+            if (auto callee = s.by_name.find(name); callee != s.by_name.end()) called_int.insert(callee->second);
+        for (const std::string &name : result_readers(s, facts.fp_result_used, facts.fp_result_used_through, s.fret))
+            if (auto callee = s.by_name.find(name); callee != s.by_name.end()) called_fp.insert(callee->second);
     }
     for (const auto &[entry, facts] : s.local) {
         s.stack_params[entry] = facts.stack_params;
@@ -248,13 +265,11 @@ void seed_function_facts(const discover::Program &program, InterproceduralState 
     // pointer when they dereference the integer result), unless it keeps the
     // register (the caller reads its own value).
     for (const auto &[entry, facts] : s.local) {
-        for (const std::string &name : facts.result_used)
-            if (auto callee = s.by_name.find(name);
-                callee != s.by_name.end() && !s.returns[callee->second] && !keeps(s, name, s.ret))
+        for (const std::string &name : result_readers(s, facts.result_used, facts.result_used_through, s.ret))
+            if (auto callee = s.by_name.find(name); callee != s.by_name.end() && !s.returns[callee->second])
                 s.returns[callee->second] = s.ret;
-        for (const std::string &name : facts.fp_result_used)
-            if (auto callee = s.by_name.find(name);
-                callee != s.by_name.end() && !s.returns[callee->second] && !keeps(s, name, s.fret))
+        for (const std::string &name : result_readers(s, facts.fp_result_used, facts.fp_result_used_through, s.fret))
+            if (auto callee = s.by_name.find(name); callee != s.by_name.end() && !s.returns[callee->second])
                 s.returns[callee->second] = s.fret;
         for (const std::string &name : facts.result_pointer)
             if (auto callee = s.by_name.find(name); callee != s.by_name.end() && s.returns[callee->second] == s.ret)

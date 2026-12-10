@@ -126,6 +126,8 @@ LocalFacts Scanner::run() {
         std::set<const llvm::Value *> seen;
         if (!meaningful(load, rets_[0], seen, narrow)) continue;
         out.result_used.insert(callee);
+        if (auto prior = prior_result_loads_.find(load); prior != prior_result_loads_.end())
+            out.result_used_through[callee].insert(prior->second);
         std::vector<FieldAccess> fields;
         bool pointer = false;
         std::set<const llvm::Value *> seen2;
@@ -137,7 +139,10 @@ LocalFacts Scanner::run() {
             VectorUse use;
             std::set<const llvm::Value *> seen;
             vector_use(load, rets_[1], seen, use);
-            if (use.vector || use.scalar_bits != 0) out.fp_result_used.insert(callee);
+            if (!use.vector && use.scalar_bits == 0) continue;
+            out.fp_result_used.insert(callee);
+            if (auto prior = prior_result_loads_.find(load); prior != prior_result_loads_.end())
+                out.fp_result_used_through[callee].insert(prior->second);
         }
     }
     return out;
@@ -747,6 +752,18 @@ bool Scanner::transfer_load(const llvm::LoadInst &load, Regs &cur) {
             result_loads_[&load] = cur[*reg].callee;
         else if (rets_.size() > 1 && *reg == rets_[1])
             fp_result_loads_[&load] = cur[*reg].callee;
+        if (cur[*reg].prior == RegState::CallResult && !cur[*reg].prior_callee.empty())
+            prior_result_loads_[&load] = cur[*reg].prior_callee;
+        else
+            prior_result_loads_.erase(&load);
+    }
+    if (reg && cur[*reg].kind == RegState::Set && cur[*reg].result_copy) {
+        const llvm::LoadInst *source = cur[*reg].result_copy;
+        if (auto it = fp_result_loads_.find(source); it != fp_result_loads_.end()) {
+            fp_result_loads_[&load] = it->second;
+            if (auto prior = prior_result_loads_.find(source); prior != prior_result_loads_.end())
+                prior_result_loads_[&load] = prior->second;
+        }
     }
     if (reg && cur[*reg].kind == RegState::Set && cur[*reg].copy_of) copy_loads_[&load] = *cur[*reg].copy_of;
     if (reg && cur[*reg].kind == RegState::Set && cur[*reg].vector_copy_of)
@@ -818,8 +835,10 @@ void Scanner::transfer_store(const llvm::StoreInst &store, Regs &cur) {
     cur[*reg].maybe_entry = may_be_entry(value, *reg, seen);
     if (!vectors_.contains(*reg) && !preserved_bits_.contains(*reg))
         cur[*reg].copy_of = entry_copy(value);
-    else
+    else {
         cur[*reg].vector_copy_of = vector_entry_copy(value);
+        if (*reg != rets_.back()) cur[*reg].result_copy = vector_result_copy(value);
+    }
     seen.clear();
     may_be_results(value, seen, cur[*reg].maybe_results);
     if (*reg == rets_[0]) sources(value, facts_.returned_args);

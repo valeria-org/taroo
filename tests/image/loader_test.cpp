@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -264,6 +266,42 @@ TEST(Loader, GarbageIsDecodeError) {
 }
 
 // Real-world smoke test on the host OS binary, when present.
+// An IBT PLT (.plt.sec entries `endbr64; bnd jmp [GOT]`): the import's
+// stub is its .plt.sec entry, the one code calls.
+TEST(Loader, IbtPltSecEntriesAreStubs) {
+    BinaryImage img = load("sample-x64-ibt.so");
+    const Import *func = find_import(img, "ext_func");
+    ASSERT_NE(func, nullptr);
+    ASSERT_TRUE(func->stub.has_value()) << "PLT stub not resolved";
+    const Section *plt_sec = nullptr;
+    for (const Section &section : img.sections())
+        if (section.name == ".plt.sec") plt_sec = &section;
+    ASSERT_NE(plt_sec, nullptr);
+    EXPECT_GE(*func->stub, plt_sec->address);
+    EXPECT_LT(*func->stub, plt_sec->address + plt_sec->size);
+    EXPECT_EQ(img.name_for(*func->stub), "ext_func");
+}
+
+// PE import thunks (`jmp qword [rip + disp32]` at an IAT slot, as lld-link
+// and MinGW emit them) are their import's stub.
+TEST(Loader, PeImportThunksAreStubs) {
+    BinaryImage img = load("cxx_eh-x64.dll");
+    std::size_t stubs = 0;
+    for (const Import &import : img.imports()) {
+        if (!import.stub) continue;
+        ++stubs;
+        std::array<std::uint8_t, 6> bytes{};
+        ASSERT_TRUE(img.read(*import.stub, bytes));
+        EXPECT_EQ(bytes[0], 0xff);
+        EXPECT_EQ(bytes[1], 0x25);
+        std::int32_t disp = 0;
+        std::memcpy(&disp, &bytes[2], sizeof disp);
+        EXPECT_EQ(*import.stub + 6 + static_cast<std::uint64_t>(static_cast<std::int64_t>(disp)), import.slot);
+        EXPECT_EQ(img.import_at_stub(*import.stub), &import);
+    }
+    EXPECT_GT(stubs, 0u);
+}
+
 TEST(Loader, WindowsNotepad) {
     std::filesystem::path notepad = "C:/Windows/System32/notepad.exe";
     if (!std::filesystem::exists(notepad)) GTEST_SKIP() << "not on Windows";

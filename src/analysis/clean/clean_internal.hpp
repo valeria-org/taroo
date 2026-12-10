@@ -87,6 +87,7 @@ private:
     void store_param(llvm::IRBuilderBase &b, llvm::Value *state, const Param &p, llvm::Value *value, llvm::Value *sp);
 
     llvm::Function *declare_native(std::uint64_t entry, const FunctionFacts &f);
+    bool reads_gs_base(const llvm::Function *fn) const;
     bool expand_variadic(Signature &sig) const;
     std::uint64_t above_entry(const Signature &sig) const;
     // Bytes a call pushes for the return address (0 when it goes in a register).

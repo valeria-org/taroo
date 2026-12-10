@@ -15,6 +15,7 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <map>
 
 namespace taroo::image::detail {
 namespace {
@@ -209,6 +210,35 @@ void add_exports(const DataDirs &dirs, std::uint64_t base, ImageBuilder &builder
             builder.add_seed(exp.address, SeedSource::Export);
         }
         builder.add_export(std::move(exp));
+    }
+}
+
+// Import thunks (`jmp qword [rip + disp32]` straight at an IAT slot: what
+// MinGW emits per import, and MSVC for incremental linking) become their
+// import's stub, so calls to them are import calls, as through an ELF PLT.
+// The jump must land exactly on a slot; one stub per import (the first).
+void add_import_thunks(std::uint64_t base, ImageBuilder &builder) {
+    std::map<std::uint64_t, std::size_t> by_slot;
+    std::span<Import> imports = builder.imports();
+    for (std::size_t i = 0; i < imports.size(); ++i) by_slot.emplace(imports[i].slot, i);
+    if (by_slot.empty()) return;
+    for (const Segment &segment : builder.partial().segments()) {
+        if (!has(segment.perms, Perm::Execute) || segment.address < base) continue;
+        const std::span<const std::uint8_t> bytes = segment.data;
+        for (std::size_t at = 0; at + 6 <= bytes.size(); ++at) {
+            if (bytes[at] != 0xff || bytes[at + 1] != 0x25) continue;
+            const auto disp = static_cast<std::int32_t>(static_cast<std::uint32_t>(bytes[at + 2]) |
+                                                        static_cast<std::uint32_t>(bytes[at + 3]) << 8 |
+                                                        static_cast<std::uint32_t>(bytes[at + 4]) << 16 |
+                                                        static_cast<std::uint32_t>(bytes[at + 5]) << 24);
+            const std::uint64_t thunk = segment.address + at;
+            const std::uint64_t slot = thunk + 6 + static_cast<std::uint64_t>(static_cast<std::int64_t>(disp));
+            auto it = by_slot.find(slot);
+            if (it == by_slot.end()) continue;
+            Import &import = imports[it->second];
+            if (!import.stub) import.stub = thunk;
+            at += 5;
+        }
     }
 }
 
@@ -692,6 +722,7 @@ Result<BinaryImage> load_pe(const LoadInput &in) {
     add_tls_callbacks(dirs, base, builder);
     add_guard_cf_table(dirs, base, builder);
     add_coff_symbols(file, symtab_off, num_symbols, strtab, sections, base, builder);
+    if (arch == Arch::X86_64) add_import_thunks(base, builder);
 
     return std::move(builder).build();
 }
