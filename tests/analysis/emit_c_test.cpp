@@ -382,6 +382,90 @@ define i64 @aggregates(i64 %a, i64 %b) {
   ret i64 %r
 }
 
+; Nested loops: a switch in the inner one, an exit from inside the switch to
+; the outer loop's latch, a skip straight back to the outer header.
+define i64 @nested(i64 %a, i64 %b) {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i1, %outer_latch ], [ %i1, %skip ]
+  %acc = phi i64 [ %a, %entry ], [ %acc2, %outer_latch ], [ %acc, %skip ]
+  %i1 = add i64 %i, 1
+  %odd = and i64 %i, 1
+  %isodd = icmp ne i64 %odd, 0
+  br i1 %isodd, label %skip, label %inner_pre
+skip:
+  %done0 = icmp ugt i64 %i1, 9
+  br i1 %done0, label %exit, label %outer
+inner_pre:
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %inner_pre ], [ %j1, %inner_cont ]
+  %acc1 = phi i64 [ %acc, %inner_pre ], [ %acc3, %inner_cont ]
+  %k = and i64 %j, 3
+  switch i64 %k, label %case_def [
+    i64 0, label %case0
+    i64 1, label %case1
+  ]
+case0:
+  %c0 = mul i64 %acc1, 3
+  br label %inner_cont
+case1:
+  %c1 = xor i64 %acc1, %b
+  %big = icmp ugt i64 %c1, 1000000
+  br i1 %big, label %outer_latch, label %inner_cont
+case_def:
+  %cd = add i64 %acc1, %j
+  br label %inner_cont
+inner_cont:
+  %acc3 = phi i64 [ %c0, %case0 ], [ %c1, %case1 ], [ %cd, %case_def ]
+  %j1 = add i64 %j, 1
+  %more = icmp ult i64 %j1, %i1
+  br i1 %more, label %inner, label %outer_latch
+outer_latch:
+  %acc2 = phi i64 [ %c1, %case1 ], [ %acc3, %inner_cont ]
+  %done = icmp ugt i64 %i1, 9
+  br i1 %done, label %exit, label %outer
+exit:
+  %r = phi i64 [ %acc, %skip ], [ %acc2, %outer_latch ]
+  ret i64 %r
+}
+
+; A value named like a keyword: `returned = ...;` does not end a branch.
+define i64 @keyword_names(i64 %a, i64 %b) {
+entry:
+  %c = icmp ult i64 %a, %b
+  br i1 %c, label %m, label %other
+other:
+  %x = mul i64 %a, 7
+  br label %m
+m:
+  %returned = phi i64 [ 100, %entry ], [ %x, %other ]
+  %r = add i64 %returned, %b
+  ret i64 %r
+}
+
+; A loop with two entries (irreducible): emitted flat, with gotos.
+define i64 @irreducible(i64 %a, i64 %b) {
+entry:
+  %c = icmp ult i64 %a, %b
+  %n = and i64 %b, 15
+  br i1 %c, label %left, label %right
+left:
+  %i = phi i64 [ 0, %entry ], [ %j1, %right ]
+  %i1 = add i64 %i, 1
+  %t = icmp ugt i64 %i1, %n
+  br i1 %t, label %out, label %right
+right:
+  %j = phi i64 [ 5, %entry ], [ %i1, %left ]
+  %j1 = add i64 %j, 2
+  %u = icmp ugt i64 %j1, %n
+  br i1 %u, label %out, label %left
+out:
+  %r = phi i64 [ %i1, %left ], [ %j1, %right ]
+  ret i64 %r
+}
+
 declare i32 @llvm.fptosi.sat.i32.f64(double)
 declare i64 @llvm.fptoui.sat.i64.f64(double)
 declare double @llvm.copysign.f64(double, double)
@@ -406,7 +490,7 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 )IR";
 
 constexpr const char *kFunctions[] = {"narrow",    "wide16", "signed_ops", "swap_loop", "switches",  "bools",
-                                      "floats",    "bit_ops", "widths",    "memory",    "relocated", "aggregates"};
+                                      "floats",    "bit_ops", "widths",    "memory",    "relocated", "aggregates", "nested",    "irreducible", "keyword_names"};
 
 std::vector<std::uint64_t> interesting_values() {
     std::vector<std::uint64_t> values = {0,          1,          2,          3,          7,          31,
@@ -547,6 +631,47 @@ TEST(EmitC, ReadableScalarCode) {
     EXPECT_NE(c->find("r = a + b;"), std::string::npos) << *c;
     EXPECT_NE(c->find("r = a - 1u;"), std::string::npos) << *c;
     EXPECT_NE(c->find("return r;"), std::string::npos) << *c;
+}
+
+// Reducible control flow comes out as loops and ifs, without gotos.
+TEST(EmitC, StructuredControlFlow) {
+    llvm::LLVMContext context;
+    auto module = parse(R"(
+        define i32 @count(i32 %n, i32 %limit) {
+        entry:
+          br label %loop
+        loop:
+          %i = phi i32 [ 0, %entry ], [ %i1, %latch ]
+          %sum = phi i32 [ 0, %entry ], [ %sum1, %latch ]
+          %stop = icmp uge i32 %i, %n
+          br i1 %stop, label %done, label %body
+        body:
+          %odd = and i32 %i, 1
+          %isodd = icmp ne i32 %odd, 0
+          br i1 %isodd, label %add, label %sub
+        add:
+          %a = add i32 %sum, %i
+          br label %latch
+        sub:
+          %s = sub i32 %sum, 1
+          br label %latch
+        latch:
+          %sum1 = phi i32 [ %a, %add ], [ %s, %sub ]
+          %i1 = add i32 %i, 1
+          %over = icmp ugt i32 %sum1, %limit
+          br i1 %over, label %done, label %loop
+        done:
+          %r = phi i32 [ %sum, %loop ], [ %sum1, %latch ]
+          ret i32 %r
+        }
+    )", context);
+    ASSERT_NE(module, nullptr);
+    auto c = analysis::emit_c(*module);
+    ASSERT_TRUE(c) << c.error().message;
+    EXPECT_NE(c->find("for (;;) {"), std::string::npos) << *c;
+    EXPECT_NE(c->find("} else {"), std::string::npos) << *c;
+    EXPECT_NE(c->find("break;"), std::string::npos) << *c;
+    EXPECT_EQ(c->find("goto "), std::string::npos) << *c;
 }
 
 TEST(EmitC, SymbolsKeepTheirNames) {
