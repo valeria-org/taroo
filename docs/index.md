@@ -57,17 +57,11 @@ Watch how taroo transforms it step by step:
 
 === "3. Portable C23 (`taroo recompile --c`)"
 
-    Fail-closed scalar SSA lowers back to clean, standard C23:
+    The clean IR translates to C23 (Clang dialect) that compiles on its own:
 
     ```c
-    uint32_t sample_add(uint64_t argument0, uint64_t argument1) {
-      uint64_t v0;
-      uint32_t v1;
-
-    block0:
-      v0 = argument1 + argument0;
-      v1 = v0;
-      return v1;
+    u32 sample_add(u64 a0, u64 a1) {
+        return (u32)(a1 + a0);
     }
     ```
 

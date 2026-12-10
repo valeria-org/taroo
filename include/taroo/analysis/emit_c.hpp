@@ -1,11 +1,20 @@
 #pragma once
 
-// Fail-closed C23 backend for scalar recovered LLVM SSA.
+// LLVM IR to C23 (Clang dialect, GNU extensions).
 //
-// Translates defined functions of a clean scalar LLVM module into portable C23
-// (preserving the recovered CFG as labels and lowering phi nodes with parallel
-// copies). Refuses modules that still carry memory, vector, or floating-point
-// values rather than silently guessing semantics.
+// Translates a module (in practice lift_clean's output) into one C file that
+// compiles on its own with clang -std=c23: globals become byte arrays (address
+// words in their initializers become address-sized fields), memory goes
+// through memcpy-based LOAD/STORE (any alignment, any aliasing), iN becomes
+// unsigned _BitInt(N) or uint32_t/uint64_t so arithmetic wraps at the IR
+// width, and the CFG stays as labels with phi nodes assigned on their edges.
+// Symbols keep their names (an asm label where the C name has to differ).
+//
+// Covers integer, floating-point, pointer, vector and aggregate values,
+// atomics, direct and indirect calls, and the intrinsics lift_clean leaves.
+// Refuses, with ErrorCode::Unsupported, what it cannot translate faithfully
+// (inline asm calls, exception handling, indirectbr, static rounding modes,
+// ...) rather than guess.
 
 #include "taroo/core/error.hpp"
 

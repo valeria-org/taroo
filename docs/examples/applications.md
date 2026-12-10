@@ -26,14 +26,8 @@ ob_xor_mba               3       3       +0
 ob_xor_plain             3       3       +0
 
 === Recovered C23 Excerpt ===
-uint32_t ob_add_mba(uint64_t argument0, uint64_t argument1) {
-  uint64_t v0;
-  uint32_t v1;
-
-block0:
-  v0 = argument1 + argument0;
-  v1 = v0;
-  return v1;
+u32 ob_add_mba(u64 a0, u64 a1) {
+    return (u32)(a1 + a0);
 }
 
 === ORC JIT Behavioral Verification ===

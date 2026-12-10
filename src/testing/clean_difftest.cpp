@@ -20,6 +20,7 @@
 #include "taroo/testing/clean_difftest.hpp"
 
 #include "taroo/analysis/clean.hpp"
+#include "taroo/analysis/emit_c.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
 #include "taroo/arch/abi.hpp"
@@ -29,6 +30,12 @@
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/FileUtilities.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Program.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 
 #include <algorithm>
@@ -57,6 +64,7 @@
 #include <cstring>
 #include <functional>
 #include <format>
+#include <fstream>
 #include <map>
 #include <new>
 #include <optional>
@@ -591,6 +599,51 @@ std::uint64_t clean_result_as_guest(std::uint64_t value, const HostToGuest &map)
 
 } // namespace
 
+// `clean` translated to C (analysis::emit_c), compiled back to LLVM IR by
+// clang, in `context`.
+Result<std::unique_ptr<llvm::Module>> through_c(const llvm::Module &clean, llvm::LLVMContext &context,
+                                                const CleanDiffOptions &options) {
+    auto source = analysis::emit_c(clean);
+    if (!source) return std::unexpected(source.error());
+    if (!options.keep_c.empty()) {
+        std::ofstream kept(options.keep_c, std::ios::binary);
+        kept << *source;
+    }
+    llvm::SmallString<128> c_path, ir_path, err_path;
+    for (auto [path, suffix] : {std::pair{&c_path, "c"}, {&ir_path, "ll"}, {&err_path, "txt"}})
+        if (std::error_code ec = llvm::sys::fs::createTemporaryFile("taroo-clean", suffix, *path))
+            return make_error(ErrorCode::Internal, "temporary file: " + ec.message());
+    llvm::FileRemover remove_c(c_path), remove_ir(ir_path), remove_err(err_path);
+    {
+        std::ofstream out(c_path.c_str(), std::ios::binary);
+        out << *source;
+        if (!out) return make_error(ErrorCode::Internal, "cannot write " + std::string(c_path));
+    }
+    std::string exe = options.clang_path;
+    if (exe.empty()) {
+        auto found = llvm::sys::findProgramByName("clang");
+        if (!found) return make_error(ErrorCode::Internal, "could not find clang on PATH");
+        exe = *found;
+    }
+    // -ffp-contract=off: the IR's own floating-point operations, unfused.
+    // -fno-builtin: imports named like C library routines are only imports.
+    const std::vector<llvm::StringRef> argv = {exe, "-std=c23", "-O2", "-ffp-contract=off", "-fno-builtin",
+                                               "-S", "-emit-llvm", "-o", ir_path, c_path};
+    std::optional<llvm::StringRef> redirects[3] = {std::nullopt, llvm::StringRef(err_path),
+                                                   llvm::StringRef(err_path)};
+    std::string exec_error;
+    const int rc = llvm::sys::ExecuteAndWait(exe, argv, std::nullopt, redirects, 0, 0, &exec_error);
+    if (rc != 0) {
+        std::string text;
+        if (auto buffer = llvm::MemoryBuffer::getFile(err_path)) text = (*buffer)->getBuffer().substr(0, 2000).str();
+        return make_error(ErrorCode::Internal, std::format("clang failed on the C (rc={}): {}{}", rc, exec_error, text));
+    }
+    llvm::SMDiagnostic diagnostic;
+    std::unique_ptr<llvm::Module> module = llvm::parseIRFile(ir_path, diagnostic, context);
+    if (!module) return make_error(ErrorCode::Internal, "clang's IR: " + diagnostic.getMessage().str());
+    return module;
+}
+
 Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, const analysis::ProgramFacts &facts,
                                            const CleanDiffOptions &options) {
     static bool initialized = [] {
@@ -611,6 +664,13 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     clean_options.report_stops = true;
     auto clean = analysis::lift_clean(*clean_context, program, facts, clean_options);
     if (!clean) return std::unexpected(clean.error());
+    if (options.through_c) {
+        auto c_context = std::make_unique<llvm::LLVMContext>();
+        auto compiled = through_c(*clean->module, *c_context, options);
+        if (!compiled) return std::unexpected(compiled.error());
+        clean->module = std::move(*compiled); // the old module goes before its context
+        clean_context = std::move(c_context);
+    }
     llvm::Module &clean_module = *clean->module;
     std::vector<std::pair<std::uint64_t, std::string>> candidates =
         select_candidates(*clean, facts, options, report);

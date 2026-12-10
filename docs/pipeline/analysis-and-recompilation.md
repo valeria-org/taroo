@@ -35,9 +35,9 @@ Split into three focused modules:
 - **`image_global.cpp`** — Packs mapped binary segments into one `@image` global with relocated pointers fixed up.
 - **`memory_lowering.cpp`** — Lowers guest memory accesses to loads/stores off the local stack `alloca`, `@image` (when provenance is verified), pointer parameters, or fallback `@taroo.guest`.
 
-### 4. MBA deobfuscation & fail-closed C23 (`mba.cpp`, `emit_c.cpp`)
+### 4. MBA deobfuscation & C23 (`mba.cpp`, `emit_c.cpp`)
 - [`simplify_mba`](https://github.com/valeria-org/taroo/blob/main/include/taroo/analysis/mba.hpp) and `simplify_predicates` hand LLVM integer expressions to **bitwright**, folding OLLVM-style MBA expressions (`(a ^ b) + 2*(a & b)` → `a + b`) and opaque predicates (`7*y*y + 1 != 0`) using total bit-vector semantics that never introduce LLVM poison/UB.
-- [`emit_c`](https://github.com/valeria-org/taroo/blob/main/include/taroo/analysis/emit_c.hpp) translates clean scalar integer LLVM SSA into portable **C23** (`uint32_t`, `uint64_t`, `_BitInt(128)`), refusing modules that retain memory pointers, vectors, or floats rather than guessing semantics.
+- [`emit_c`](https://github.com/valeria-org/taroo/blob/main/include/taroo/analysis/emit_c.hpp) translates the clean module into **C23** (Clang dialect) that compiles on its own: the `@image` global as a byte array (relocated words as address-sized fields), memory through `LOAD`/`STORE`, integers as `unsigned _BitInt(N)` (`u8`, `u16`, `u24`, ...) or `u32`/`u64` so arithmetic wraps at the IR width, floating point, vectors, aggregates, atomics, direct and indirect calls, and the recovered control flow as labels. Single-use values fold into the expression that uses them. It refuses, rather than guesses, what has no faithful C form (inline asm calls, exception handling, `indirectbr`, ...). `taroo cleantest --c` runs the C, compiled by clang, against the state-passing lift.
 
 ---
 

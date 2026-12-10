@@ -674,8 +674,9 @@ TEST_P(CleanFixtures, OpaqueFlatteningWithExtentScan) {
 }
 
 // The clean IR against the state-passing lift, called with the same random
-// arguments (taroo cleantest).
-TEST(CleanDifftest, FixturesAgreeWithTheStateLift) {
+// arguments (taroo cleantest); with `through_c`, its C translation compiled
+// by clang (taroo cleantest --c).
+void clean_fixtures_agree(bool through_c) {
     for (const char *fixture : {"program-x64.so", "floats-x64.so", "types-x64.so", "args-x64.so", "strings-x64.so",
                                 "obf-x64.so", "flatten-x64.so", "callbacks-x64.so"
 #ifdef _WIN32
@@ -694,9 +695,16 @@ TEST(CleanDifftest, FixturesAgreeWithTheStateLift) {
         auto lifted = analysis::lift_program(context, *program, options);
         ASSERT_TRUE(lifted) << fixture;
         auto facts = analysis::analyze(*program, *lifted->module);
-        auto report = taroo::testing::run_clean_difftest(*program, facts);
+        taroo::testing::CleanDiffOptions test_options;
+        test_options.through_c = through_c;
+        test_options.clang_path = TAROO_CLANG_PATH;
+        auto report = taroo::testing::run_clean_difftest(*program, facts, test_options);
         ASSERT_TRUE(report) << fixture << ": " << report.error().message;
         EXPECT_EQ(report->failed, 0u) << fixture << "\n" << taroo::testing::format_report(*report);
         EXPECT_GT(report->compared, 0u) << fixture << "\n" << taroo::testing::format_report(*report);
     }
 }
+
+TEST(CleanDifftest, FixturesAgreeWithTheStateLift) { clean_fixtures_agree(false); }
+
+TEST(CleanDifftest, FixturesAgreeThroughC) { clean_fixtures_agree(true); }

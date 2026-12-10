@@ -939,33 +939,3 @@ TEST(Pipeline, RecompileFileAndEmitIr) {
     EXPECT_TRUE(owned->program.module->getModuleInlineAsm().empty());
 }
 
-TEST(Analysis, EmitCScalarSsaAndRejectFloat) {
-    llvm::LLVMContext ctx;
-    llvm::SMDiagnostic err;
-    auto mod = llvm::parseAssemblyString(R"(
-        define i32 @add_or_sub(i32 %a, i32 %b, i1 %flag) {
-        entry:
-          br i1 %flag, label %t, label %f
-        t:
-          %s = add i32 %a, %b
-          br label %done
-        f:
-          %d = sub i32 %a, %b
-          br label %done
-        done:
-          %r = phi i32 [ %s, %t ], [ %d, %f ]
-          ret i32 %r
-        }
-    )", err, ctx);
-    ASSERT_NE(mod, nullptr);
-    auto c = analysis::emit_c(*mod);
-    ASSERT_TRUE(c) << c.error().message;
-    EXPECT_NE(c->find("uint32_t add_or_sub("), std::string::npos);
-    EXPECT_NE(c->find("return "), std::string::npos);
-
-    auto fp_mod = llvm::parseAssemblyString("define float @f(float %x) { ret float %x }", err, ctx);
-    ASSERT_NE(fp_mod, nullptr);
-    auto fp_c = analysis::emit_c(*fp_mod);
-    EXPECT_FALSE(fp_c);
-    EXPECT_EQ(fp_c.error().code, ErrorCode::Unsupported);
-}
