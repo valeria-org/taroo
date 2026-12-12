@@ -918,6 +918,11 @@ TEST_P(JumpTablesCompiled, ExactTargetsMatchReferenceExecution) {
         if (info.is_zero_register()) continue;
         if (auto idx = rf.index_of(sem::key_of(info.reg()))) theirs[*idx] = info.reg();
     }
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(arch)) {
+        const auto index = rf.find(env.reg);
+        ASSERT_TRUE(index && theirs[*index]) << env.reg;
+        base.set(*theirs[*index], {env.value});
+    }
     for (const image::Segment &seg : img->segments())
         if (!seg.data.empty()) base.write(seg.address, seg.data.data(), seg.data.size());
     for (const auto &[slot, val] : img->pointers()) {

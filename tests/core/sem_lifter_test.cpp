@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 using namespace taroo;
@@ -179,6 +180,47 @@ TEST(SemLifter, BitFactsSameRegisterZeroing) {
         // CR0.TS, CR4.OSFXSR; Architectura 0.3.0).
         EXPECT_EQ(total_demanded(*fp, {"cr0", "cr4"}), 0u) << sem::dump_bit_effects(*fp);
         EXPECT_FALSE(sem::dump_bit_effects(*fp).empty());
+    }
+}
+
+TEST(SemLifter, Arm64BitFactsPreserveFullZRegisterDemand) {
+    constexpr std::array<std::uint8_t, 4> fmov_d8_1_25{0x08, 0x90, 0x6e, 0x1e};
+    for (bool optimize : {false, true}) {
+        SCOPED_TRACE(optimize);
+        auto lifter = sem::Lifter::create(Arch::AArch64, {.optimize = optimize});
+        ASSERT_TRUE(lifter) << lifter.error().message;
+        auto fragment = lifter->lift_instruction(fmov_d8_1_25, 0x1000);
+        ASSERT_TRUE(fragment) << fragment.error().message;
+        auto facts = sem::bit_effects(*fragment);
+        ASSERT_TRUE(facts) << facts.error().message;
+        auto writes = facts->writes();
+        auto parent = std::ranges::find_if(writes, [](const auto &w) { return w.reg.bits == 2048; });
+        ASSERT_NE(parent, writes.end()) << sem::dump_bit_effects(*facts);
+        ASSERT_EQ(parent->limb_count, 32u);
+
+        // FMOV D8 replaces the whole Q8, even when higher Z8 bits survive.
+        auto q = std::ranges::find_if(writes, [&](const auto &w) {
+            return w.reg.cid == parent->reg.cid && w.reg.bits == 128;
+        });
+        ASSERT_NE(q, writes.end()) << sem::dump_bit_effects(*facts);
+        ASSERT_EQ(q->limb_count, 2u);
+        EXPECT_EQ(q->known_zero[1], ~0ull);
+
+        // The guest may preserve lanes above its vector length. Observe just
+        // bit 2047 of Z8, beyond the old eight-limb analysis domain.
+        std::vector<std::uint64_t> mask(parent->limb_count);
+        mask.back() = 1ull << 63;
+        sem::BitDemand demand;
+        demand.set_register(parent->reg, mask);
+        auto narrowed = sem::bit_effects(*fragment, demand);
+        ASSERT_TRUE(narrowed) << narrowed.error().message;
+        auto reads = narrowed->reads();
+        auto old = std::ranges::find_if(reads, [](const auto &r) { return r.reg.bits == 2048; });
+        ASSERT_NE(old, reads.end()) << sem::dump_bit_effects(*narrowed);
+        ASSERT_EQ(old->limb_count, mask.size());
+        EXPECT_EQ(old->demanded_bit_count, 1u);
+        EXPECT_EQ(old->demanded[31], mask.back());
+        EXPECT_TRUE(sem::dump_bit_effects(*narrowed).contains("demanded=0x8" + std::string(511, '0')));
     }
 }
 
