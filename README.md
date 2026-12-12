@@ -28,6 +28,7 @@
 - [Runnable beginner examples](#runnable-beginner-examples)
 - [Repository layout](#repository-layout)
 - [Documentation map](#documentation-map)
+- [License](#license)
 
 ---
 
@@ -328,3 +329,7 @@ taroo/
 | [examples/README.md](examples/README.md) | Building, running, and modifying all 8 beginner examples & applications. |
 | [docs/CLI.md](docs/CLI.md) | Everyday CLI recipes and full flag documentation for all 23 commands. |
 | [docs/DEVIRT.md](docs/DEVIRT.md) | Conceptual intro and workflow for VM handler devirtualization. |
+
+## License
+
+taroo is available under the [MIT License](LICENSE). Dependencies retain their own licenses and notices.
