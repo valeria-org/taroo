@@ -87,9 +87,7 @@ std::optional<std::vector<std::string>> archsem_extensions(Arch arch) {
     switch (arch) {
     case Arch::X86_64: return std::nullopt;
     case Arch::AArch64:
-        // AArch64's set before architectura#22. Leave out gcs, apple_* and
-        // rprfm until taroo models guarded control stacks, Apple CPUs and
-        // range prefetch.
+        // No guarded-stack, Apple or range-prefetch guest bindings.
         return std::vector<std::string>{
             "neon", "fp", "lse", "flagm", "flagm2", "hinte", "pauth_lr", "lsc64b",
             "cflt", "sve_lrcpc", "xs", "tlbios", "tlbirange", "tlbiw", "tlbid", "d128",
@@ -169,9 +167,7 @@ Result<Fragment> Lifter::lift_instruction(std::span<const std::uint8_t> bytes,
                                           std::uint64_t address) const {
     if (bytes.empty()) return make_error(ErrorCode::InvalidArgument, "no bytes to lift");
     archsem::Result<Fragment> result = raw_->try_lift(bytes.data(), bytes.size(), address);
-    // Match discover()'s fallback: when archsem's fragment optimizer fails
-    // (e.g. AArch64 2048-bit SVE register writes exceeding MAX_BITS=512;
-    // valeria-org/architectura#19), retry with the unoptimized lifter.
+    // As in discover(), retry without optimization if the optimizer fails.
     if ((!result || !result.value) && unoptimized_ && result.status == archsem::Status::LiftFailed)
         result = unoptimized_->try_lift(bytes.data(), bytes.size(), address);
     if (!result || !result.value) return error_from(result, address);

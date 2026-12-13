@@ -47,7 +47,7 @@ flowchart TD
 
 External foundations:
 
-- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.3.0, C ABI 4.12): instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`.
+- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.6.0, C ABI 4.12) provides the instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`. taroo builds the wrapper without `symex` by default. Set `ARCHSEM_SYMEX=ON` to include the native symbolic report API. LLVM refinement and symbolic evaluation use the independent bitwright FFI.
 - **[bitwright](https://github.com/valeria-org/bitwright)** (`bitwright-ffi`, C ABI 2): bit-vector simplification (including MBA deobfuscation) and equivalence verification.
 - **LLVM 21**: IR, `-O2` optimization pipeline, ELF/Mach-O readers, and ORC `LLJIT`.
 
@@ -134,7 +134,7 @@ Tests: `tests/image/image_test.cpp`, `tests/image/loader_test.cpp`, `tests/image
 | `sem::Lifter`, `BitAnalysis`, `BitEffects`, `BitDemand`, `bit_effects`, `repeat_bit_effects` | [include/taroo/sem/lifter.hpp](include/taroo/sem/lifter.hpp), [src/sem/lifter.cpp](src/sem/lifter.cpp) |
 | Deterministic `canonical_choice`, readable `dump` / `dump_bit_effects`, register-table drift checker | `include/taroo/sem/{choice,dump,registers}.hpp`, `src/sem/{choice,dump,registers}.cpp` |
 
-`taroo::sem` catches all `archsem::Error` exceptions at the boundary and converts them into `taroo::Result<T>` (`std::expected<T, taroo::Error>`). `sem::Lifter::lift_instruction` falls back to unoptimized lifting if Architectura's fragment optimizer rejects an instruction (e.g., wide SVE vector writes tracked in `valeria-org/architectura#19`).
+`taroo::sem` catches all `archsem::Error` exceptions at the boundary and converts them into `taroo::Result<T>` (`std::expected<T, taroo::Error>`). `sem::Lifter::lift_instruction` retries without optimization on `LiftFailed`. Architectura's known-bit analysis now covers the full 2,048-bit SVE register width.
 
 Tests: `tests/core/arch_test.cpp`, `tests/core/sem_lifter_test.cpp`.
 

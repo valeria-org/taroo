@@ -15,6 +15,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <array>
 #include <functional>
 #include <random>
 
@@ -95,6 +96,33 @@ TEST(RegisterFile, AArch64) {
     EXPECT_EQ(file.stack_pointer(), reg(file, "sp"));
     EXPECT_EQ(file.link_register(), reg(file, "x30"));
     EXPECT_EQ(resolve(file, {1, RegRole::Flag, 0x81}, 0, 1).reg, reg(file, "z"));
+}
+
+// A zero index is a constant even before simplification, for both ordinary
+// loads and SME tile addressing. The base register must still be read.
+TEST(RegisterFile, AArch64ZeroMemoryIndicesAreConstants) {
+    auto lifter = sem::Lifter::create(Arch::AArch64, {.optimize = false});
+    ASSERT_TRUE(lifter) << lifter.error().message;
+    struct Load {
+        std::array<std::uint8_t, 4> bytes;
+        std::string_view base;
+    };
+    for (auto [bytes, base] : {
+             Load{{0x20, 0x78, 0x7f, 0xf8}, "x1"},  // ldr x0, [x1, xzr, lsl #3]
+             Load{{0x20, 0x58, 0x7f, 0xf8}, "x1"},  // ldr x0, [x1, wzr, uxtw #3]
+             Load{{0x07, 0x02, 0x1f, 0xe0}, "x16"}, // ld1b {za0h.b[w12, 7]}, p0/z, [x16]
+         }) {
+        auto fragment = lifter->lift_instruction(bytes, 0x1000);
+        ASSERT_TRUE(fragment) << fragment.error().message;
+        SCOPED_TRACE(fragment->disassembly());
+        bool reads_base = false;
+        for (sem::Node node : fragment->nodes()) {
+            if (node.kind() != sem::NodeKind::ReadReg) continue;
+            EXPECT_FALSE(a64().is_zero_register(sem::key_of(node.reg())));
+            if (node.reg().name() == base) reads_base = true;
+        }
+        EXPECT_TRUE(reads_base);
+    }
 }
 
 TEST(RegisterFile, KeysAreUnique) {

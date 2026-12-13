@@ -141,8 +141,18 @@ TEST(DevirtRegionCache, CapacityAndCachedFaultDoNotDropInstructionsOrEffects) {
     ASSERT_TRUE(ea);
     ASSERT_TRUE(eb);
     EXPECT_EQ(ea->stop, devirt::EvalStop::Returned);
+    EXPECT_EQ(eb->stop, ea->stop);
+    EXPECT_EQ(ea->registers.at(*layout.registers().find("rax")), 22u);
+    EXPECT_EQ(ma.read(0x8ff8, 8), 22u);
+    EXPECT_EQ(mb.read(0x8ff8, 8), 22u);
     EXPECT_EQ(eb->registers, ea->registers);
     ASSERT_EQ(eb->memory_accesses.size(), ea->memory_accesses.size());
+    if (!devirt::symbolic_evaluation_available()) {
+        EXPECT_FALSE(ea->memory_trace_complete);
+        EXPECT_FALSE(eb->memory_trace_complete);
+        EXPECT_TRUE(ea->memory_accesses.empty());
+        return;
+    }
     EXPECT_EQ(ea->memory_accesses.size(), 5u);
     for (std::size_t i = 0; i < ea->memory_accesses.size(); ++i) {
         const auto &x = ea->memory_accesses[i], &y = eb->memory_accesses[i];

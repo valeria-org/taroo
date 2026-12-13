@@ -224,6 +224,17 @@ public:
         base_->set_opaque([](const archsem::OpaqueCall &call,
                              std::vector<std::vector<std::uint64_t>> &outputs) {
             if (lift::is_hint_intrinsic(call.name)) return true;
+            // The opaque handler takes priority over guest bindings. Match
+            // the translator's non-SVE guest for writes to Q aliases of Z.
+            if (call.name == "aarch64.simd.write_extent" && call.arguments.empty() &&
+                outputs.size() == 1 && !outputs[0].empty()) {
+                outputs[0][0] = 128;
+                return true;
+            }
+            // Inlined AArch64 FP markers only update sticky FPSR exception
+            // bits, which compare_mask excludes under the default FPCR.
+            if (outputs.empty() && call.name.ends_with(".effects") && lift::is_inline_intrinsic(call.name))
+                return true;
             if (!has_opaque_model(call.name)) return false;
             std::vector<std::uint64_t> args, results(outputs.size(), 0);
             for (const auto &arg : call.arguments) args.push_back(arg.size() == 0 ? 0 : arg[0]);

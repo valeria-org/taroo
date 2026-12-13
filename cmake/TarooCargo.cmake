@@ -1,7 +1,7 @@
 # Build a Rust staticlib with Cargo and import it as an INTERFACE target.
 #
 #   taroo_cargo_staticlib(<target> MANIFEST <Cargo.toml> PACKAGE <pkg> LIB <libname>
-#                         INCLUDE <dir> [FEATURES <f>...])
+#                         INCLUDE <dir> [NO_DEFAULT_FEATURES] [FEATURES <f>...])
 #
 # Every Rust library is built with the static CRT (+crt-static on MSVC) to
 # match LLVM's /MT build.
@@ -31,7 +31,7 @@ endif()
 message(STATUS "Cargo: ${_cargo_version}")
 
 function(taroo_cargo_staticlib target)
-    cmake_parse_arguments(ARG "" "MANIFEST;PACKAGE;LIB;INCLUDE" "FEATURES" ${ARGN})
+    cmake_parse_arguments(ARG "NO_DEFAULT_FEATURES" "MANIFEST;PACKAGE;LIB;INCLUDE" "FEATURES" ${ARGN})
 
     if(TAROO_CARGO_PROFILE STREQUAL "dev")
         set(profile_dir "debug")
@@ -50,9 +50,12 @@ function(taroo_cargo_staticlib target)
     endif()
 
     set(features)
+    if(ARG_NO_DEFAULT_FEATURES)
+        list(APPEND features --no-default-features)
+    endif()
     if(ARG_FEATURES)
         list(JOIN ARG_FEATURES "," joined)
-        set(features --features "${joined}")
+        list(APPEND features --features "${joined}")
     endif()
 
     get_filename_component(manifest_dir "${ARG_MANIFEST}" DIRECTORY)

@@ -618,6 +618,15 @@ TEST(Devirt, ExternalCallsFollowTheirLibraryContract) {
     auto memory = seeded();
     auto result = call_through(4096, memory, options);
     ASSERT_TRUE(result);
+    if (!devirt::symbolic_evaluation_available()) {
+        // Resolving the imported pointer requires symbolic identity. A
+        // concrete run must stop before applying any library side effects.
+        EXPECT_EQ(result->stop, devirt::EvalStop::Unknown);
+        EXPECT_FALSE(result->import_slot);
+        EXPECT_FALSE(memory.read(0x8000, 1));
+        EXPECT_EQ(memory.read(reg("rsp"), 8), 0x7000u);
+        return;
+    }
     ASSERT_EQ(result->stop, devirt::EvalStop::Dispatch) << result->detail;
     EXPECT_EQ(result->next, 0x10010u);
     for (std::uint64_t at = 0x8000; at < 0x8010; ++at) EXPECT_EQ(memory.read(at, 1), 0x41u) << at;
@@ -661,7 +670,6 @@ TEST(Devirt, ExternalCallsFollowTheirLibraryContract) {
     ASSERT_TRUE(unmodeled);
     EXPECT_EQ(unmodeled->stop, devirt::EvalStop::Import);
 
-    if (!devirt::symbolic_evaluation_available()) return;
     // A clobbered register is an exact call value, not an entry input.
     const auto rcx = memory.semantic_value(reg("rcx"), 8);
     ASSERT_TRUE(rcx.exact());

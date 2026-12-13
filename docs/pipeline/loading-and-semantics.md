@@ -27,7 +27,7 @@ Every loader was hardened with **10-minute Clang + ASan libFuzzer campaigns** ([
 
 ### Decoding & bit facts (`taroo::sem`)
 
-[`sem::Lifter`](https://github.com/valeria-org/taroo/blob/main/include/taroo/sem/lifter.hpp) wraps Architectura (`archsem-capi` v0.3.0, C ABI 4.12) and converts any `archsem::Error` into `taroo::Result<T>`:
+[`sem::Lifter`](https://github.com/valeria-org/taroo/blob/main/include/taroo/sem/lifter.hpp) wraps Architectura (`archsem-capi` v0.6.0, C ABI 4.12) and converts any `archsem::Error` into `taroo::Result<T>`.
 
 - **RTL fragments (`sem::Fragment`):** explicit graph of `read_reg`, arithmetic/bitwise ops, `write_reg`, memory accesses, choices for undefined flags, and `Control` terminators (`Fallthrough`, `Branch`, `Call`, `Return`, `IndirectJump`, `Trap`, `Stop`).
 - **Register bit analysis (`sem::bit_effects`):** queries Architectura's `RegisterBitAnalysis` for demanded input bits and known zero/one output bits. Passing `BitDemand::drop_flags()` tells Architectura that status flags are dead after the instruction:
@@ -47,8 +47,14 @@ bit-facts:
   write af[+0,1b] zero=0x0 one=0x0 choice
 ```
 
-!!! note "Wide SVE fallback"
-    If Architectura's fragment optimizer rejects an unusually wide vector write (for example, SVE `i2048` writes tracked in [`valeria-org/architectura#19`](https://github.com/valeria-org/architectura/issues/19)), `sem::Lifter::lift_instruction` falls back cleanly to unoptimized lifting.
+!!! note "Wide register facts"
+    Known-bit masks and ranges cover up to 2,048 bits. Use each result's `limb_count` when reading the C API arrays. The separate `ExactBitVec` type still has a 512-bit limit.
+
+taroo's generic AArch64 profile leaves GCS, Apple extensions and range prefetch disabled. Ordinary calls, returns, flag updates and scalar FP operations need no guarded-stack or Apple guest state. Scalar SIMD writes that replace Q clear the inactive upper bits, while explicit lane inserts preserve the other lanes.
+
+For a custom Apple reference guest, `archsem::Machine::bind_apple_amx` accepts generations 1 through 5. taroo does not infer a CPU generation from the image format.
+
+On x86-64, standalone execution uses [`arch::user_mode_environment`](https://github.com/valeria-org/taroo/blob/main/src/arch/abi.cpp) to initialize CR0, CR4 and XCR0. Apply the same settings to a standalone reference machine before running SSE or AVX instructions, including string comparisons such as `PCMPISTRI` and `VPCMPISTRI`.
 
 ### Canonical registers & ABI tables (`taroo::arch`)
 

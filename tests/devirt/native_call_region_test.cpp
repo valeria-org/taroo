@@ -104,7 +104,15 @@ TEST(NativeCallRegion, RawInliningPreservesSymbolicCpuidIdentity) {
     auto result = devirt::evaluate(**fn, layout, memory, eval);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->stop, devirt::EvalStop::Returned) << result->detail;
-    EXPECT_EQ(result->registers.at(*layout.registers().find("rax")), 0u);
+    const auto rax = *layout.registers().find("rax");
+    if (!devirt::symbolic_evaluation_available()) {
+        // Without CPUID input identities, the difference remains unknown.
+        EXPECT_FALSE(result->registers.contains(rax));
+        EXPECT_FALSE(result->memory_trace_complete);
+        return;
+    }
+    ASSERT_TRUE(result->registers.contains(rax));
+    EXPECT_EQ(result->registers.at(rax), 0u);
     EXPECT_TRUE(result->semantic_gaps.empty());
     EXPECT_TRUE(result->memory_trace_complete);
 }

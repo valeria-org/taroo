@@ -6,6 +6,7 @@
 #include "taroo/analysis/facts.hpp"
 #include "taroo/analysis/program_module.hpp"
 #include "taroo/analysis/signature.hpp"
+#include "taroo/expr/bitwright.hpp"
 #include "taroo/image/loader.hpp"
 #include "taroo/testing/clean_difftest.hpp"
 #include "taroo/testing/jit_runtime.hpp"
@@ -578,9 +579,11 @@ TEST(CleanNativeTest, ImageBaseRelativeAddressing) {
 TEST_P(CleanFixtures, MbaAndOpaquePredicates) {
     CleanNative p(std::format("obf-{}", GetParam()));
     EXPECT_EQ(p.leftovers(), "");
-    // The additive MBA folded back to add/sub: no bitwise operators remain.
-    EXPECT_EQ(p.bitwise_ops("ob_add_mba"), 0u);
-    EXPECT_EQ(p.bitwise_ops("ob_sub_mba"), 0u);
+    // Check bitwright's rewrite when enabled. Execute both forms in every build.
+    if (expr::bitwright_available()) {
+        EXPECT_EQ(p.bitwise_ops("ob_add_mba"), 0u);
+        EXPECT_EQ(p.bitwise_ops("ob_sub_mba"), 0u);
+    }
     p.compile({"ob_add_plain", "ob_sub_plain", "ob_xor_plain", "ob_and_plain", "ob_add_mba", "ob_sub_mba",
                "ob_xor_mba", "ob_and_mba", "ob_opaque", "ob_opaque2", "ob_loop"});
     for (auto [a, b] : {std::pair{7u, 3u}, {0x80000000u, 0x7fffffffu}, {123456u, 654321u}, {0u, 0u}}) {
@@ -665,7 +668,9 @@ TEST_P(CleanFixtures, OpaqueFlatteningWithExtentScan) {
     CleanNative p(std::format("flatten-{}", GetParam()), /*extent_scan=*/true);
     // Fully de-flattened: bitwright folds the opaque index, and the jump-table
     // reads from read-only memory fold, so the dispatcher loop disappears.
-    EXPECT_EQ(p.block_count("cf_branch_flat"), 1u);
+    if (expr::bitwright_available()) {
+        EXPECT_EQ(p.block_count("cf_branch_flat"), 1u);
+    }
     p.compile({"cf_branch_plain", "cf_branch_flat"});
     for (auto [a, b] : {std::pair{9u, 4u}, {4u, 9u}, {7u, 7u}, {100u, 1u}}) {
         auto args = std::vector<std::uint64_t>{a, b};

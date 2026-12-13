@@ -2,6 +2,7 @@
 #include "taroo/lift/module.hpp"
 #include "taroo/lift/state.hpp"
 #include "taroo/lift/translator.hpp"
+#include "taroo/sem/registers.hpp"
 #include "taroo/testing/difftest.hpp"
 
 #include <gtest/gtest.h>
@@ -11,6 +12,8 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
+
+#include <algorithm>
 
 using namespace taroo;
 namespace dt = taroo::testing;
@@ -27,6 +30,21 @@ std::vector<std::uint8_t> hex(std::string_view text) {
 void expect_clean(const dt::DiffReport &report, std::size_t min_compared) {
     EXPECT_EQ(report.failed, 0u) << dt::format_report(report);
     EXPECT_GE(report.compared, min_compared) << dt::format_report(report);
+}
+
+// XCR0 has no short name in the C API. Use the same parent IDs as the JIT.
+void seed_x86_controls(archsem::Machine &machine) {
+    const auto &file = arch::RegisterFile::get(Arch::X86_64);
+    const auto parents = archsem::RegisterFile(archsem::Arch::X86_64).parents();
+    for (const arch::EnvironmentValue &env : arch::user_mode_environment(Arch::X86_64)) {
+        const auto index = file.find(env.reg);
+        ASSERT_TRUE(index) << env.reg;
+        auto parent = std::ranges::find_if(parents, [&](archsem::RegisterInfo info) {
+            return sem::key_of(info.reg()) == file.at(*index).key;
+        });
+        ASSERT_NE(parent, parents.end()) << env.reg;
+        machine.set(parent->reg(), {env.value});
+    }
 }
 
 } // namespace
@@ -103,6 +121,76 @@ TEST(Translator, X86MatchesReferenceMachine) {
     expect_clean(*report, 100);
 }
 
+TEST(Translator, X86StringCompareRequiresActiveSimdState) {
+    auto lifter = sem::Lifter::create(Arch::X86_64);
+    ASSERT_TRUE(lifter);
+    archsem::Machine base(archsem::Arch::X86_64, {.zero_registers = true});
+    seed_x86_controls(base);
+    base.set("rcx", ~0ull);
+    base.set("xmm1", {0x61, 0});
+    base.set("xmm2", {0x6162, 0});
+    // (V)PCMPISTRI xmm1, xmm2, 0: the first 'a' in "ba" is at index 1.
+    const auto legacy = hex("660f3a63ca00"), vex = hex("c4e37963ca00");
+    for (const auto &bytes : {legacy, vex}) {
+        auto fragment = lifter->lift_instruction(bytes, 0x1000);
+        ASSERT_TRUE(fragment) << fragment.error().message;
+        auto enabled = base.clone();
+        ASSERT_TRUE(enabled.execute(*fragment).ok());
+        EXPECT_EQ(enabled.get("rcx"), 1u);
+        EXPECT_EQ(enabled.get("cf"), 1u);
+
+        auto disabled = base.clone();
+        const unsigned enable_bit = bytes == vex ? 18 : 9; // OSXSAVE / OSFXSR
+        disabled.set("cr4:64", base.get("cr4:64") & ~(1ull << enable_bit));
+        auto fault = disabled.execute(*fragment);
+        EXPECT_EQ(fault.exit, archsem::Exit::Fault);
+        EXPECT_EQ(fault.detail, "#UD");
+        EXPECT_EQ(disabled.get("rcx"), ~0ull);
+
+        auto switched = base.clone();
+        switched.set("cr0:64", base.get("cr0:64") | (1ull << 3)); // TS
+        fault = switched.execute(*fragment);
+        EXPECT_EQ(fault.exit, archsem::Exit::Fault);
+        EXPECT_EQ(fault.detail, "#NM");
+        EXPECT_EQ(switched.get("rcx"), ~0ull);
+    }
+
+    dt::DiffOptions options;
+    options.optimize_ir = true;
+    auto report = dt::run_difftest(options, dt::fixed_candidates({legacy, vex}));
+    ASSERT_TRUE(report) << report.error().message;
+    EXPECT_EQ(report->passed, 2 * options.states) << dt::format_report(*report);
+}
+
+TEST(Translator, X86ApxExtendedEvexAddressesUpperGprs) {
+    auto lifter = sem::Lifter::create(Arch::X86_64);
+    ASSERT_TRUE(lifter);
+    const auto bytes = hex("62f9fa486f0c51"); // vmovdqu64 zmm1, [r17 + r18*2]
+    auto fragment = lifter->lift_instruction(bytes, 0x1000);
+    ASSERT_TRUE(fragment) << fragment.error().message;
+    EXPECT_EQ(fragment->length(), bytes.size());
+    archsem::Machine machine(archsem::Arch::X86_64, {.zero_registers = true});
+    seed_x86_controls(machine);
+    machine.set("r17", 0x2000);
+    machine.set("r18", 0x30);
+    machine.write(0x2060, std::vector<std::uint8_t>(64, 0xab));
+    ASSERT_TRUE(machine.execute(*fragment).ok());
+    EXPECT_EQ(machine.get_wide("zmm1"), std::vector<std::uint64_t>(8, 0xababababababababull));
+
+    const auto extract = hex("62fbfd0816d501"); // vpextrq r21, xmm2, 1
+    auto reg = lifter->lift_instruction(extract, 0x1000 + bytes.size());
+    ASSERT_TRUE(reg) << reg.error().message;
+    machine.set("xmm2", {0x1234, 0x5678});
+    ASSERT_TRUE(machine.execute(*reg).ok());
+    EXPECT_EQ(machine.get("r21"), 0x5678u);
+
+    dt::DiffOptions options;
+    options.optimize_ir = true;
+    auto report = dt::run_difftest(options, dt::fixed_candidates({bytes, extract}));
+    ASSERT_TRUE(report) << report.error().message;
+    EXPECT_EQ(report->passed, 2 * options.states) << dt::format_report(*report);
+}
+
 TEST(Translator, AArch64MatchesReferenceMachine) {
     std::vector<std::vector<std::uint8_t>> encodings;
     for (std::string_view h : {
@@ -135,6 +223,61 @@ TEST(Translator, AArch64MatchesReferenceMachine) {
     auto report = dt::run_difftest(options, dt::fixed_candidates(encodings));
     ASSERT_TRUE(report) << report.error().message;
     expect_clean(*report, 50);
+}
+
+TEST(Translator, AArch64GenericGuestNeedsNoAppleOrGuardedStackState) {
+    const auto &file = arch::RegisterFile::get(Arch::AArch64);
+    auto lifter = sem::Lifter::create(Arch::AArch64, {.optimize = false});
+    ASSERT_TRUE(lifter) << lifter.error().message;
+    for (std::string_view h : {
+             "200002ab", // adds x0, x1, x2
+             "5f4000d5", // axflag
+             "200c221e", // fcsel s0, s1, s2, eq
+             "2008221e", // fmul s0, s1, s2
+             "2058221e", // fmin s0, s1, s2
+             "2048221e", // fmax s0, s1, s2
+             "01000094", // bl +4
+             "c0035fd6", // ret
+         }) {
+        SCOPED_TRACE(h);
+        auto fragment = lifter->lift_instruction(hex(h), 0x1000);
+        ASSERT_TRUE(fragment) << fragment.error().message;
+        for (sem::Node node : fragment->nodes()) {
+            if (node.kind() == sem::NodeKind::ReadReg && node.reg().role() == sem::RegisterRole::System) {
+                auto index = file.index_of(sem::key_of(node.reg()));
+                ASSERT_TRUE(index) << node.reg().name();
+                const auto &name = file.at(*index).name;
+                EXPECT_FALSE(name.starts_with("apple_")) << name;
+                EXPECT_NE(name, "afpcr_el0");
+            }
+            if (node.kind() == sem::NodeKind::Intrinsic) {
+                EXPECT_FALSE(node.op_name().starts_with("aarch64.apple.")) << node.op_name();
+                EXPECT_FALSE(node.op_name().starts_with("aarch64.gcs.")) << node.op_name();
+            }
+        }
+    }
+}
+
+// Compare all limbs of the overlapping Z registers after -O2. Scalar writes
+// clear the rest of Q, while the D[1] insert must retain the old low lane.
+TEST(Translator, AArch64ScalarSimdWritesSurviveOptimization) {
+    std::vector<std::vector<std::uint8_t>> encodings;
+    for (std::string_view h : {
+             "200c221e", // fcsel s0, s1, s2, eq
+             "2040201e", // fmov s0, s1
+             "2000af9e", // fmov v0.d[1], x1
+             "20d8307e", // faddp s0, v1.2s
+             "200c403d", // ldr b0, [x1, #3]
+             "2008ff6c", // ldp d0, d2, [x1], #-16
+         })
+        encodings.push_back(hex(h));
+    dt::DiffOptions options;
+    options.arch = Arch::AArch64;
+    options.optimize_ir = true;
+    options.states = 4;
+    auto report = dt::run_difftest(options, dt::fixed_candidates(encodings));
+    ASSERT_TRUE(report) << report.error().message;
+    EXPECT_EQ(report->passed, encodings.size() * options.states) << dt::format_report(*report);
 }
 
 // Opaque x86 instructions: hints lower to nothing, environment reads go

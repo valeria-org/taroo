@@ -35,6 +35,7 @@
 #include <llvm/Support/KnownBits.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -1328,6 +1329,18 @@ private:
             emit_alloca(*alloca);
             return;
         }
+        // Clang's vector_size cannot represent a vector of pointers. When
+        // only scalar lanes escape, capture the integer addresses once and
+        // apply inttoptr at each extractelement (e.g. vectorized __chkstk).
+        if (const auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(&inst);
+            cast && llvm::isa<llvm::FixedVectorType>(cast->getType()) && cast->getAddressSpace() == 0 &&
+            std::all_of(cast->user_begin(), cast->user_end(),
+                        [](const llvm::User *user) { return llvm::isa<llvm::ExtractElementInst>(user); })) {
+            const std::string name = inst.hasName() ? claim_local(inst.getName()) : fresh("v");
+            line(local(inst, cast->getSrcTy(), name) + " = " + assigned(cast->getOperand(0)) + ";");
+            names_[&inst] = name;
+            return;
+        }
         if (const auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
             const std::string base = assigned(insert->getAggregateOperand());
             const std::string name = inst.hasName() ? claim_local(inst.getName()) : fresh("v");
@@ -1820,8 +1833,11 @@ private:
         }
         if (const auto *extract = llvm::dyn_cast<llvm::ExtractElementInst>(&inst)) {
             Expr base = value(extract->getVectorOperand());
-            return {wrap(base, extract->getVectorOperandType(), 0) + "[" + assigned(extract->getIndexOperand()) + "]",
-                    0, true, base.reads_memory};
+            std::string lane = wrap(base, extract->getVectorOperandType(), 0) +
+                               "[" + assigned(extract->getIndexOperand()) + "]";
+            if (llvm::isa<llvm::IntToPtrInst>(extract->getVectorOperand()))
+                return {"(" + type(t) + ")(uptr)" + lane, 1, true, base.reads_memory};
+            return {lane, 0, true, base.reads_memory};
         }
         if (const auto *shuffle = llvm::dyn_cast<llvm::ShuffleVectorInst>(&inst)) {
             std::string text = "__builtin_shufflevector(" + assigned(shuffle->getOperand(0)) + ", " +
