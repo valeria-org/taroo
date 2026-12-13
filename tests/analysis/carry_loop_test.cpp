@@ -1,6 +1,8 @@
 #include "taroo/analysis/mba.hpp"
+#if TAROO_HAS_DEVIRT
 #include "taroo/devirt/eval.hpp"
 #include "taroo/lift/state.hpp"
+#endif
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
@@ -55,6 +57,7 @@ std::string replace(std::string source, std::string_view from, std::string_view 
 }
 }
 
+#if TAROO_HAS_DEVIRT
 TEST(CarryLoop, ExactSummaryMatchesOriginalForLongCarryChainsAndRandomOperands) {
     llvm::LLVMContext context;
     auto before = parse(context, text), after = parse(context, text);
@@ -80,6 +83,7 @@ TEST(CarryLoop, ExactSummaryMatchesOriginalForLongCarryChainsAndRandomOperands) 
         EXPECT_EQ(recovered.read(0xdead00000000, 8), x + y);
     }
 }
+#endif
 
 TEST(CarryLoop, SupportsIndependentOperationOrdering) {
     auto source = replace(text,"  %next_value = xor i64 %value, %carry\n  %both = and i64 %carry, %value",
