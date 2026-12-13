@@ -20,6 +20,10 @@ int main(int argc, char **argv) {
         std::println(stderr, "usage: {} <binary-path> [export-name]", argv[0]);
         return 2;
     }
+    if (!taroo::devirt::symbolic_evaluation_available()) {
+        std::println(stderr, "Guest CFG recovery requires TAROO_WITH_BITWRIGHT=ON for indexed branches.");
+        return 77;
+    }
     const std::string_view entry_name = argc >= 3 ? argv[2] : "vmflow_branch";
 
     auto image = taroo::image::load_file(argv[1]);

@@ -79,8 +79,14 @@ void compare_lifting_and_effects(const image::BinaryImage &a, const image::Binar
     EXPECT_EQ(eb->stop, devirt::EvalStop::Returned);
     EXPECT_EQ(ea->registers.at(*layout.registers().find("rax")), expected);
     EXPECT_EQ(ea->registers, eb->registers);
-    ASSERT_EQ(ea->memory_accesses.size(), memory_events);
     ASSERT_EQ(ea->memory_accesses.size(), eb->memory_accesses.size());
+    if (!devirt::symbolic_evaluation_available()) {
+        EXPECT_FALSE(ea->memory_trace_complete);
+        EXPECT_FALSE(eb->memory_trace_complete);
+        EXPECT_TRUE(ea->memory_accesses.empty());
+        return;
+    }
+    ASSERT_EQ(ea->memory_accesses.size(), memory_events);
     for (std::size_t i = 0; i < memory_events; ++i) {
         const auto &x = ea->memory_accesses[i], &y = eb->memory_accesses[i];
         EXPECT_EQ(x.write, y.write);

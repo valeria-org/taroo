@@ -52,6 +52,9 @@ if(TAROO_BUILD_TESTS)
     if(TAROO_BUILD_DEVIRT)
         add_test(NAME Example.04DevirtRegion
             COMMAND example_04_devirt_region "${CMAKE_BINARY_DIR}/tests/fixtures/vmflow-x64.dll" vmflow_branch)
+        if(NOT TAROO_WITH_BITWRIGHT)
+            set_tests_properties(Example.04DevirtRegion PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
     endif()
     add_test(NAME Example.05DeobfuscateAndVerify
         COMMAND example_05_deobfuscate_and_verify "${CMAKE_BINARY_DIR}/tests/fixtures/obf-x64.dll")

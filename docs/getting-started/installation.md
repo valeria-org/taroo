@@ -67,4 +67,6 @@ simplifier and reference machine are available in either mode.
 
 To omit both Bitwright dependencies, configure with `-DARCHSEM_SYMEX=OFF` and
 `-DTAROO_WITH_BITWRIGHT=OFF`. The LLVM validation and expression simplification
-APIs then return `ErrorCode::Unsupported`.
+APIs then return `ErrorCode::Unsupported`. Concrete evaluation remains
+available when `TAROO_BUILD_DEVIRT=ON`. Symbolic memory traces and the
+guest control-flow recovery example require `TAROO_WITH_BITWRIGHT=ON`.
