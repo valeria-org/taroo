@@ -63,6 +63,7 @@ private:
     bool is_entry_value(const llvm::Value *v, std::uint32_t reg, int depth = 0) const;
     bool meaningful(const llvm::Value *v, std::uint32_t reg, std::set<const llvm::Value *> &seen,
                     bool &narrow) const;
+    bool packs_fault_state(const llvm::Instruction &shift) const;
     void vector_use(const llvm::Value *v, std::uint32_t reg, std::set<const llvm::Value *> &seen,
                     VectorUse &use) const;
     std::uint16_t float_bits(const llvm::Value *v, int depth = 0) const;

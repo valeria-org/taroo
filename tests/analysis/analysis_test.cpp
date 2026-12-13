@@ -778,6 +778,32 @@ TEST(Analysis, FloatAndIntReturnDisambiguation) {
     EXPECT_EQ(i.signature->ret->kind, analysis::ParamKind::Int) << i.prototype;
 }
 
+// UNPCKLPS packs two scalar inputs for CVTPS2PD. Only the MULPD fault
+// path needs the other lanes of the temporary packed register.
+TEST(Analysis, FaultStatePackingPreservesScalarArguments) {
+    auto a = analyze_synth(build_synth_image(
+        image::Format::ELF, Arch::X86_64, 0x10000,
+        {
+            // unpcklps xmm0, xmm1; cvtps2pd xmm1, xmm0; mulpd xmm1, xmm1; movapd xmm0, xmm1; ret
+            {"pack", 0x11000, {0x0f, 0x14, 0xc1, 0x0f, 0x5a, 0xc8, 0x66, 0x0f, 0x59, 0xc9,
+                               0x66, 0x0f, 0x28, 0xc1, 0xc3}},
+            // mulpd xmm0, xmm0; ret
+            {"packed", 0x11100, {0x66, 0x0f, 0x59, 0xc0, 0xc3}},
+        }));
+    const auto &pack = a->facts.functions.at(0x11000);
+    ASSERT_TRUE(pack.signature);
+    ASSERT_EQ(pack.signature->params.size(), 2u) << pack.prototype;
+    for (const auto &param : pack.signature->params) {
+        EXPECT_EQ(param.kind, analysis::ParamKind::Float) << pack.prototype;
+        EXPECT_EQ(param.bits, 32u) << pack.prototype;
+    }
+
+    const auto &packed = a->facts.functions.at(0x11100);
+    ASSERT_TRUE(packed.signature);
+    ASSERT_EQ(packed.signature->params.size(), 1u) << packed.prototype;
+    EXPECT_EQ(packed.signature->params[0].kind, analysis::ParamKind::Vector) << packed.prototype;
+}
+
 // Regression (signature.cpp): `f32` return width is measured at return points
 // (not poisoned by mid-function `double` writes) and propagates through tail calls.
 TEST(Analysis, FloatReturnWidthPropagatesThroughTailCall) {

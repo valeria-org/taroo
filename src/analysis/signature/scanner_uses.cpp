@@ -89,6 +89,29 @@ bool Scanner::meaningful(const llvm::Value *v, std::uint32_t reg, std::set<const
     return any;
 }
 
+// LLVM can sink the upper lanes of UNPCKLPS into a later FP fault exit.
+// Those shifts reconstruct the saved register image. Count them as vector
+// inputs only if their result also escapes that state flush.
+bool Scanner::packs_fault_state(const llvm::Instruction &shift) const {
+    const auto *block = shift.getParent();
+    const auto *last = block->getTerminator()->getPrevNonDebugInstruction();
+    if (!last || !rt::is_call_to(*last, rt::kFault)) return false;
+    const auto *part = &shift;
+    while (part->hasOneUse()) {
+        const auto *next = llvm::dyn_cast<llvm::Instruction>(*part->user_begin());
+        if (!next || next->getParent() != block) return false;
+        if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(next)) {
+            const auto dest = field_of(store->getPointerOperand());
+            return store->isSimple() && dest && layout_.registers().at(*dest).cls == arch::RegClass::Vector;
+        }
+        if (next->getOpcode() != llvm::Instruction::And && next->getOpcode() != llvm::Instruction::Or &&
+            next->getOpcode() != llvm::Instruction::ZExt)
+            return false;
+        part = next;
+    }
+    return false;
+}
+
 // How a vector register's entry value is used: the widest scalar lane
 // read (trunc to <= 64 bits), or as a whole vector. Uses that only carry
 // the untouched upper lanes into the new value (`and` with a mask whose
@@ -138,6 +161,9 @@ void Scanner::vector_use(const llvm::Value *v, std::uint32_t reg, std::set<const
                 vector_use(user, reg, seen, use);
                 continue;
             }
+        if (const auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(user);
+            shift && shift->getOpcode() == llvm::Instruction::Shl && packs_fault_state(*shift))
+            continue;
         use.vector = true;
     }
 }
