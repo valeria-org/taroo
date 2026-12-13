@@ -7,7 +7,7 @@ taroo is written in C++23 and links two Rust libraries built automatically via C
 | **CMake & Ninja** | CMake 3.28+ | Configure and drive the parallel Ninja build. |
 | **Clang & LLD** | 21.x | Host compiler (`clang-cl` + `lld-link` on Windows; `clang-21` + `lld` on Linux) and cross-compiler for test fixtures. |
 | **LLVM** | 21.x | Development package (`LLVM_DIR`). Tests also use `llvm-lipo`, `llvm-objcopy`, and off Windows `llvm-dlltool`. |
-| **Rust & Cargo** | 1.100+ | Builds [Architectura](https://github.com/valeria-org/architectura) (`archsem-capi` v0.4.0, C ABI `4.12`) and [bitwright](https://github.com/valeria-org/bitwright) (`bitwright-ffi` v0.32.45, C ABI `2`). |
+| **Rust & Cargo** | 1.100+ | Builds [Architectura](https://github.com/valeria-org/architectura) (`archsem-capi` v0.6.0, C ABI `4.12`) and [bitwright](https://github.com/valeria-org/bitwright) (`bitwright-ffi` v0.32.45, C ABI `2`). |
 | **Git** | any | Fetches `architectura`, `bitwright`, and `googletest` via `FetchContent` (override with `-DARCHSEM_DIR` / `-DBITWRIGHT_DIR`). |
 | **Z3** *(optional)* | recent | Enables solver-checked constant proofs (`-DTAROO_WITH_Z3=ON`). |
 | **MinGW GCC** *(optional)* | recent | Builds one optional static-symbol PE fixture (`x86_64-w64-mingw32-gcc`); skipped if absent. |
@@ -53,9 +53,18 @@ taroo is written in C++23 and links two Rust libraries built automatically via C
 | `TAROO_BUILD_EXAMPLES` | `ON` | Build all 8 beginner examples & showcase apps in `examples/`. |
 | `TAROO_BUILD_DEVIRT` | `ON` | Build `taroo_devirt`, devirt tests, and `vm*` commands. Set `OFF` for a leaner core lifter/recompiler build. |
 | `TAROO_BUILD_FUZZERS` | `OFF` | Build Clang + ASan libFuzzer harnesses (`fuzz_elf`, `fuzz_coff`, `fuzz_macho`) for loader fuzzing. |
-| `TAROO_WITH_BITWRIGHT` | `ON` | Link bitwright for MBA simplification and symbolic evaluation. |
+| `ARCHSEM_SYMEX` | `OFF` | Include Architectura's native symbolic reports and its internal Bitwright 0.34 dependency. |
+| `TAROO_WITH_BITWRIGHT` | `ON` | Link the separate bitwright FFI for LLVM validation, MBA simplification and symbolic evaluation. |
 | `TAROO_WITH_Z3` | `OFF` | Link Z3 for solver-checked constant proofs (`taroo vmeval --prove-constants`). |
 | `TAROO_RUST_TOOLCHAIN` | empty | Override rustup toolchain for Cargo builds (e.g. `1.100.0`). |
 | `TAROO_CARGO_PROFILE` | `release` | Cargo profile (`release` or `dev`). |
 | `ARCHSEM_DIR` / `BITWRIGHT_DIR` | empty | Point to local checkouts instead of `FetchContent`. |
 | `LLVM_DIR` | auto | Path to LLVM 21's `lib/cmake/llvm`. |
+
+Taroo invokes Cargo directly for `archsem-capi`. It passes `--no-default-features`
+and adds `--features symex` only when `ARCHSEM_SYMEX=ON`. The decoder, lifter,
+simplifier and reference machine are available in either mode.
+
+To omit both Bitwright dependencies, configure with `-DARCHSEM_SYMEX=OFF` and
+`-DTAROO_WITH_BITWRIGHT=OFF`. The LLVM validation and expression simplification
+APIs then return `ErrorCode::Unsupported`.

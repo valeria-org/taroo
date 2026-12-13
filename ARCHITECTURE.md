@@ -47,7 +47,7 @@ flowchart TD
 
 External foundations:
 
-- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.4.0, C ABI 4.12) provides the instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`. Cargo builds its default `symex` feature, but taroo uses bitwright directly for symbolic evaluation and never calls Architectura's symbolic executor.
+- **[Architectura](https://github.com/valeria-org/architectura)** (`archsem-capi` v0.6.0, C ABI 4.12) provides the instruction decoder, typed RTL lifter, bit-level known/demanded analysis (`RegisterBitAnalysis`), and `archsem::Machine`. taroo builds the wrapper without `symex` by default. Set `ARCHSEM_SYMEX=ON` to include the native symbolic report API. LLVM refinement and symbolic evaluation use the independent bitwright FFI.
 - **[bitwright](https://github.com/valeria-org/bitwright)** (`bitwright-ffi`, C ABI 2): bit-vector simplification (including MBA deobfuscation) and equivalence verification.
 - **LLVM 21**: IR, `-O2` optimization pipeline, ELF/Mach-O readers, and ORC `LLJIT`.
 

@@ -38,6 +38,10 @@ TEST(SemLifter, AbiCompatible) {
     EXPECT_GE(archsem_abi_minor_version(), 12u);
 }
 
+TEST(SemLifter, NativeSymexMatchesConfiguration) {
+    EXPECT_EQ(archsem_symex_available(), TAROO_EXPECT_ARCHSEM_SYMEX);
+}
+
 TEST(SemLifter, LiftsX64Add) {
     auto lifter = sem::Lifter::create(Arch::X86_64);
     ASSERT_TRUE(lifter) << lifter.error().message;

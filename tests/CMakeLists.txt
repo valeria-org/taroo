@@ -284,6 +284,8 @@ if(TAROO_BUILD_DEVIRT)
     target_link_libraries(taroo-tests PRIVATE taroo::devirt)
 endif()
 string(JOIN ";" _lld_dirs_joined ${_lld_dirs})
+set_property(SOURCE core/sem_lifter_test.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    TAROO_EXPECT_ARCHSEM_SYMEX=$<BOOL:${ARCHSEM_SYMEX}>)
 target_compile_definitions(taroo-tests PRIVATE
     TAROO_FIXTURE_DIR="${_fixture_dir}"
     TAROO_CLANG_PATH="${TAROO_CLANG}"

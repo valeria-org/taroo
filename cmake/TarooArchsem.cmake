@@ -7,8 +7,9 @@
 include(FetchContent)
 
 set(TAROO_ARCHSEM_REPOSITORY "https://github.com/valeria-org/architectura.git")
-set(TAROO_ARCHSEM_TAG "v0.4.0")
+set(TAROO_ARCHSEM_TAG "v0.6.0")
 set(ARCHSEM_DIR "" CACHE PATH "Local Architectura checkout; empty fetches the pinned release")
+option(ARCHSEM_SYMEX "Build Architectura's optional native symbolic executor" OFF)
 
 if(ARCHSEM_DIR)
     set(FETCHCONTENT_SOURCE_DIR_ARCHITECTURA "${ARCHSEM_DIR}")
@@ -36,9 +37,18 @@ if(NOT _archsem_VERSION STREQUAL "4" OR NOT _archsem_MINOR_VERSION OR _archsem_M
 endif()
 message(STATUS "Architectura: ${_archsem_dir} (C ABI ${_archsem_VERSION}.${_archsem_MINOR_VERSION})")
 
+# The C wrapper enables symex by default. Taroo uses its separate bitwright
+# library for LLVM validation and needs only the lifter and reference machine.
+set(_archsem_features)
+if(ARCHSEM_SYMEX)
+    list(APPEND _archsem_features symex)
+endif()
+message(STATUS "Architectura native symbolic execution: ${ARCHSEM_SYMEX}")
 taroo_cargo_staticlib(archsem
     MANIFEST "${_archsem_dir}/Cargo.toml"
     PACKAGE archsem-capi
     LIB archsem
-    INCLUDE "${_archsem_dir}/archsem-capi/include")
+    INCLUDE "${_archsem_dir}/archsem-capi/include"
+    NO_DEFAULT_FEATURES
+    FEATURES ${_archsem_features})
 add_library(archsem::archsem ALIAS archsem)
