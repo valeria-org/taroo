@@ -3,6 +3,7 @@
 // modules are JIT-compiled and called with the same argument pairs.
 
 #include "taroo/analysis/emit_c.hpp"
+#include "taroo/testing/jit_runtime.hpp"
 
 #include <gtest/gtest.h>
 
@@ -431,6 +432,25 @@ exit:
   ret i64 %r
 }
 
+; Optimized stack stores can calculate several addresses in one vector.
+define i64 @pointer_lanes(i64 %a, i64 %b) {
+  %left = alloca i64, align 8
+  %right = alloca i64, align 8
+  %x = ptrtoint ptr %left to i64
+  %y = ptrtoint ptr %right to i64
+  %first = insertelement <2 x i64> poison, i64 %x, i32 0
+  %addresses = insertelement <2 x i64> %first, i64 %y, i32 1
+  %ptrs = inttoptr <2 x i64> %addresses to <2 x ptr>
+  %p = extractelement <2 x ptr> %ptrs, i32 0
+  %q = extractelement <2 x ptr> %ptrs, i32 1
+  store i64 %a, ptr %p, align 8
+  store i64 %b, ptr %q, align 8
+  %l = load i64, ptr %left, align 8
+  %r = load i64, ptr %right, align 8
+  %result = sub i64 %l, %r
+  ret i64 %result
+}
+
 ; A value named like a keyword: `returned = ...;` does not end a branch.
 define i64 @keyword_names(i64 %a, i64 %b) {
 entry:
@@ -490,7 +510,8 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 )IR";
 
 constexpr const char *kFunctions[] = {"narrow",    "wide16", "signed_ops", "swap_loop", "switches",  "bools",
-                                      "floats",    "bit_ops", "widths",    "memory",    "relocated", "aggregates", "nested",    "irreducible", "keyword_names"};
+                                      "floats",    "bit_ops", "widths",    "memory",    "relocated", "aggregates",
+                                      "nested",    "irreducible", "keyword_names", "pointer_lanes"};
 
 std::vector<std::uint64_t> interesting_values() {
     std::vector<std::uint64_t> values = {0,          1,          2,          3,          7,          31,
@@ -519,6 +540,11 @@ std::unique_ptr<llvm::orc::LLJIT> jit(std::unique_ptr<llvm::Module> module, std:
         return nullptr;
     }
     (*jit)->getMainJITDylib().addGenerator(std::move(*generator));
+    // The static Windows CRT doesn't export the i128 division helpers.
+    if (auto error = taroo::testing::define_compiler_support(**jit)) {
+        ADD_FAILURE() << llvm::toString(std::move(error));
+        return nullptr;
+    }
     if (auto error = (*jit)->addIRModule(llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
         ADD_FAILURE() << llvm::toString(std::move(error));
         return nullptr;
@@ -568,7 +594,7 @@ struct Init {
 
 } // namespace
 
-class EmitCRoundTrip : public testing::TestWithParam<const char *> {};
+class EmitCRoundTrip : public ::testing::TestWithParam<const char *> {};
 
 // Every edge case gives the IR's result through C, unoptimized and optimized
 // (the optimizer exploits any undefined behaviour the C would have).
@@ -605,7 +631,7 @@ TEST_P(EmitCRoundTrip, MatchesTheIr) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(EmitC, EmitCRoundTrip, testing::Values("-O0", "-O2"));
+INSTANTIATE_TEST_SUITE_P(EmitC, EmitCRoundTrip, ::testing::Values("-O0", "-O2"));
 
 TEST(EmitC, ReadableScalarCode) {
     llvm::LLVMContext context;

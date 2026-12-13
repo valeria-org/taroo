@@ -272,6 +272,8 @@ std::vector<std::pair<std::string, std::uint64_t>> compiler_support_symbols() {
     add("cosf", static_cast<float (*)(float)>(&std::cos));
     add("tan", static_cast<double (*)(double)>(&std::tan));
     add("tanf", static_cast<float (*)(float)>(&std::tan));
+    add("trunc", static_cast<double (*)(double)>(&std::trunc));
+    add("truncf", static_cast<float (*)(float)>(&std::trunc));
     add("__udivti3", &rt_udivti3);
     add("__umodti3", &rt_umodti3);
     add("__divti3", &rt_divti3);
